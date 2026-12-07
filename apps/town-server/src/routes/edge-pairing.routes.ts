@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
+import { EdgeCommandDispatcher } from '../services/edge-command-dispatch.js';
 import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
 const PAIRING_TTL_MS = 10 * 60 * 1000;
@@ -179,6 +180,59 @@ export function registerEdgePairingRoutes(
       latest_metrics: row.latest_metrics ?? {},
     }));
     return { devices };
+  });
+
+  /**
+   * WP-07: forwards one whitelisted command to a connected device.
+   *
+   * Gated three ways: the command name must be forwardable, autonomy mode must
+   * permit remote action, and a zone-scoped command needs a live lease. The reply
+   * carries the requestId the device will echo back in EDGE_CMD_RES.
+   */
+  app.post('/api/edge/devices/:id/command', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z
+      .object({
+        command: z.string().trim().min(1).max(64),
+        args: z.record(z.unknown()).optional(),
+        zoneId: z.string().trim().min(1).max(64).optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const autonomy = String(
+      await ctx.configStore.getValue('global.autonomy_mode').catch(() => 'FULL_OPEN_SANDBOX'),
+    );
+    const dispatcher = new EdgeCommandDispatcher({
+      pool: ctx.pool,
+      autonomyMode: () => autonomy,
+      socketFor: (deviceId: string) => ctx.wsHub.edgeSocketFor(deviceId),
+      publishAlert: (kind: string, frame: Record<string, unknown>) =>
+        ctx.wsHub.publishAlert(kind, frame),
+    });
+
+    const outcome = await dispatcher.dispatch({
+      deviceId: id,
+      command: parsed.data.command,
+      args: parsed.data.args,
+      ...(parsed.data.zoneId ? { zoneId: parsed.data.zoneId } : {}),
+    });
+
+    if (!outcome.ok) {
+      const status =
+        outcome.error === 'DEVICE_NOT_CONNECTED'
+          ? 409
+          : outcome.error.startsWith('AUTONOMY_MODE') ||
+              outcome.error === 'NO_ACTIVE_LEASE' ||
+              outcome.error === 'COMMAND_NOT_FORWARDABLE'
+            ? 403
+            : 400;
+      return reply.code(status).send({ error: outcome.error, detail: outcome.detail });
+    }
+
+    return { ok: true, requestId: outcome.requestId, deviceId: id, command: parsed.data.command };
   });
 
   app.post('/api/edge/devices/:id/revoke', async (request, reply) => {

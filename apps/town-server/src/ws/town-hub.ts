@@ -36,6 +36,11 @@ export class TownWebSocketHub {
   private readonly ctx: TownServerContext;
   private readonly townClients = new Set<ConnectedTownClient>();
   private readonly edgeSockets = new Map<string, WebSocket>();
+
+  /** The live socket for one paired device, if it is connected right now. */
+  edgeSocketFor(deviceId: string): WebSocket | undefined {
+    return this.edgeSockets.get(deviceId);
+  }
   private readonly seenEdgeEventIds = new Set<string>();
   private webQueue: CyberPulseItem[] = [];
   private mobileQueue: CyberPulseItem[] = [];
@@ -393,6 +398,20 @@ export class TownWebSocketHub {
                 }),
               ],
             );
+          } else if (frame.type === 'EDGE_CMD_RES') {
+            // WP-07: a device answered a forwarded command. Publish the outcome so
+            // the console can show it; the output is scrubbed before it leaves.
+            const rendered =
+              typeof frame.output === 'string'
+                ? frame.output
+                : JSON.stringify(frame.output ?? null);
+            this.publishVisual('EDGE_CMD_RESULT', {
+              deviceId,
+              requestId: frame.requestId,
+              ok: frame.ok,
+              error: frame.error ?? null,
+              output: this.ctx.scrubber.scrub(rendered).slice(0, 4000),
+            });
           } else if (frame.type === 'EDGE_EVENT') {
             const dedupKey = `${deviceId}:${frame.idempotencyId}`;
             let duplicate = this.seenEdgeEventIds.has(dedupKey);

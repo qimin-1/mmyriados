@@ -1,21 +1,19 @@
 /**
- * AI Town edge daemon entrypoint.
+ * Node daemon entry point: pair once, then stay connected and serve commands.
  *
- * Modes:
- *   node dist/index.js pair <pairingCode>   exchange a code for a credential
- *   node dist/index.js run                  connect and report
- *
- * The daemon is deliberately read-only toward the host: it samples telemetry and
- * forwards events. Remote command execution is gated behind the town's lease and
- * autonomy policy and is not implemented here.
+ * The daemon reports flat telemetry, answers EDGE_CMD_REQ through a strict
+ * whitelist, and never assembles a shell string. Screen frames are pushed on the
+ * separate `town.screen.stream` channel by the server; here they are only
+ * produced on request.
  */
-import { EdgeClient } from './client.js';
 import { loadConfig } from './config.js';
 import { readCredential, writeCredential } from './credential.js';
-import type { EdgeHello, EdgeEventFrame, EdgeTelemetryFrame } from './protocol.js';
+import { EdgeClient } from './client.js';
+import { NodeDaemonExecutor } from './executor.js';
+import type { EdgeCmdResult, EdgeHello, EdgeTelemetryFrame } from './protocol.js';
 import { sampleTelemetry } from './telemetry.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 async function pair(code: string): Promise<void> {
   const config = loadConfig();
@@ -24,11 +22,7 @@ async function pair(code: string): Promise<void> {
   const res = await fetch(`${config.serverUrl}/api/edge/pair`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      pairingCode: code,
-      deviceId,
-      deviceType: 'LINUX_DAEMON',
-    }),
+    body: JSON.stringify({ pairingCode: code, deviceId, deviceType: 'LINUX_DAEMON' }),
     signal: AbortSignal.timeout(20_000),
   });
 
@@ -60,6 +54,8 @@ async function run(): Promise<void> {
     return;
   }
 
+  const executor = new NodeDaemonExecutor();
+
   const client = new EdgeClient({
     serverUrl: config.serverUrl,
     credential: `${cred.deviceId}:${cred.clientSecret}`,
@@ -73,13 +69,31 @@ async function run(): Promise<void> {
         deviceId: cred.deviceId,
         deviceType: cred.deviceType,
         version: VERSION,
-        capabilities: ['telemetry'],
-        permissionChecklist: {},
+        capabilities: ['telemetry', 'host_metrics', 'tail_file', 'capture_screen_frame'],
+        permissionHealth: {},
       };
       client.send(hello);
     },
-    onAck: (idempotencyId) => {
-      console.log(`acked event ${idempotencyId}`);
+    onAck: (idempotencyId, duplicate) => {
+      console.log(`acked ${idempotencyId}${duplicate ? ' (duplicate)' : ''}`);
+    },
+    onCommand: (request) => {
+      // Every command runs through the whitelist; an unknown name is refused by
+      // the executor rather than being forwarded anywhere.
+      void executor.execute({ command: request.command, args: request.args }).then((result) => {
+        const frame: EdgeCmdResult = {
+          type: 'EDGE_CMD_RES',
+          requestId: request.requestId,
+          ok: result.ok,
+          ...(result.output !== undefined ? { output: result.output } : {}),
+          ...(result.error !== undefined ? { error: result.error } : {}),
+        };
+        client.send(frame);
+        console.log(
+          `cmd ${request.command} -> ${result.ok ? 'ok' : 'refused/failed'}` +
+            (result.error ? ' (' + result.error.slice(0, 80) + ')' : ''),
+        );
+      });
     },
     onClose: (code, reason) => {
       console.error(`disconnected (${code}) ${reason}`);
@@ -93,15 +107,10 @@ async function run(): Promise<void> {
     const frame: EdgeTelemetryFrame = {
       type: 'EDGE_TELEMETRY',
       deviceId: cred.deviceId,
-      metrics: {
-        cpuCount: t.cpuCount,
-        loadAvg1: t.loadAvg1,
-        memTotalBytes: t.memTotalBytes,
-        memFreeBytes: t.memFreeBytes,
-        uptimeSeconds: t.uptimeSeconds,
-        platform: t.platform,
-        release: t.release,
-      },
+      cpuPercent: t.cpuPercent,
+      memoryUsedRatio: t.memoryUsedRatio,
+      diskUsedRatio: t.diskUsedRatio,
+      occurredAt: t.occurredAt,
     };
     client.send(frame);
   }, config.telemetryIntervalMs);
@@ -113,25 +122,6 @@ async function run(): Promise<void> {
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
-}
-
-/** Build an EDGE_EVENT frame; exported so callers can reuse the idempotency shape. */
-export function buildEvent(params: {
-  deviceId: string;
-  category: EdgeEventFrame['category'];
-  sender: string;
-  text: string;
-  idempotencyId: string;
-}): EdgeEventFrame {
-  return {
-    type: 'EDGE_EVENT',
-    deviceId: params.deviceId,
-    idempotencyId: params.idempotencyId,
-    category: params.category,
-    sender: params.sender,
-    text: params.text,
-    occurredAt: new Date().toISOString(),
-  };
 }
 
 const [, , command, arg] = process.argv;

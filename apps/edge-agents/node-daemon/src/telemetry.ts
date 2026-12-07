@@ -1,32 +1,46 @@
 /**
- * Host telemetry sampled without external dependencies.
+ * Samples host telemetry in the flat shape the server schema accepts.
  *
- * Portable by construction: unknown platforms report nulls rather than throwing,
- * so the daemon still connects on Windows/macOS.
+ * The previous version returned a nested `metrics` object; the schema wants
+ * `cpuPercent` / `memoryUsedRatio` / … at the top level.
  */
+import fs from 'node:fs';
 import os from 'node:os';
 
-export interface Telemetry {
-  cpuCount: number;
-  loadAvg1: number | null;
-  memTotalBytes: number;
-  memFreeBytes: number;
-  uptimeSeconds: number;
-  platform: string;
-  release: string;
+export interface HostSample {
+  cpuPercent: number;
+  memoryUsedRatio: number;
+  diskUsedRatio: number;
+  occurredAt: string;
 }
 
-export function sampleTelemetry(): Telemetry {
-  const cpus = os.cpus();
-  const load = os.loadavg();
+/** Reads the 1-minute load average as a share of the CPU count. */
+function cpuPercent(): number {
+  const [load1] = os.loadavg();
+  const cores = os.cpus().length || 1;
+  return Math.min(100, Math.max(0, Math.round(((load1 ?? 0) / cores) * 1000) / 10));
+}
+
+/** Reads disk usage of `/` from statfs when available. */
+function diskUsedRatio(): number {
+  try {
+    const stat = fs.statfsSync('/');
+    const total = Number(stat.blocks) || 0;
+    const free = Number(stat.bfree) || 0;
+    if (total <= 0) return 0;
+    return Math.round(((total - free) / total) * 1000) / 1000;
+  } catch {
+    return 0;
+  }
+}
+
+export function sampleTelemetry(): HostSample {
+  const total = os.totalmem() || 1;
+  const free = os.freemem();
   return {
-    cpuCount: cpus.length,
-    // loadavg is 0,0,0 on Windows; report null rather than a misleading zero.
-    loadAvg1: process.platform === 'win32' ? null : Number(load[0]!.toFixed(2)),
-    memTotalBytes: os.totalmem(),
-    memFreeBytes: os.freemem(),
-    uptimeSeconds: Math.round(os.uptime()),
-    platform: process.platform,
-    release: os.release(),
+    cpuPercent: cpuPercent(),
+    memoryUsedRatio: Math.round(((total - free) / total) * 1000) / 1000,
+    diskUsedRatio: diskUsedRatio(),
+    occurredAt: new Date().toISOString(),
   };
 }

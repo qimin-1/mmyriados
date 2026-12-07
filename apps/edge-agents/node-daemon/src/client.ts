@@ -2,10 +2,12 @@
  * Reverse WebSocket client with bounded exponential backoff.
  *
  * A device credential is sent in the Authorization header, never in the query
- * string, so it does not end up in proxy logs.
+ * string, so it does not end up in proxy logs. Inbound frames are dispatched to
+ * the two callbacks that exist: acks and command requests.
  */
 import WebSocket from 'ws';
-import type { UpstreamFrame } from './protocol.js';
+import { randomInt } from 'node:crypto';
+import { isCmdRequest, type EdgeCmdRequest, type UpstreamFrame } from './protocol.js';
 
 export interface EdgeClientOptions {
   serverUrl: string;
@@ -14,7 +16,8 @@ export interface EdgeClientOptions {
   reconnectBaseMs: number;
   reconnectMaxMs: number;
   onOpen: () => void;
-  onAck: (idempotencyId: string) => void;
+  onAck: (idempotencyId: string, duplicate: boolean) => void;
+  onCommand: (request: EdgeCmdRequest) => void;
   onClose: (code: number, reason: string) => void;
 }
 
@@ -39,29 +42,39 @@ export class EdgeClient {
     });
 
     socket.on('message', (raw) => {
+      let parsed: unknown;
       try {
-        const parsed: unknown = JSON.parse(raw.toString());
-        if (
-          typeof parsed === 'object' &&
-          parsed !== null &&
-          (parsed as { type?: unknown }).type === 'EDGE_ACK' &&
-          typeof (parsed as { idempotencyId?: unknown }).idempotencyId === 'string'
-        ) {
-          this.options.onAck((parsed as { idempotencyId: string }).idempotencyId);
-        }
+        parsed = JSON.parse(raw.toString());
       } catch {
-        // Ignore malformed downlink frames; the connection stays usable.
+        return;
+      }
+
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        (parsed as { type?: unknown }).type === 'EDGE_ACK'
+      ) {
+        const ack = parsed as { idempotencyId?: unknown; duplicate?: unknown };
+        if (typeof ack.idempotencyId === 'string') {
+          this.options.onAck(ack.idempotencyId, ack.duplicate === true);
+        }
+        return;
+      }
+
+      if (isCmdRequest(parsed)) {
+        this.options.onCommand(parsed);
       }
     });
 
-    socket.on('close', (code, reasonBuf) => {
-      this.socket = null;
-      this.options.onClose(code, reasonBuf.toString());
-      if (!this.closedByUs) this.scheduleReconnect();
+    socket.on('close', (code, reason) => {
+      if (this.closedByUs) return;
+      this.options.onClose(code, reason.toString());
+      this.scheduleReconnect();
     });
 
-    socket.on('error', () => {
-      // 'close' always follows; reconnect is handled there to avoid double timers.
+    socket.on('error', (err) => {
+      // Close fires right after; log only the reason so the loop stays readable.
+      console.error('ws error: ' + err.message);
     });
   }
 
@@ -73,18 +86,18 @@ export class EdgeClient {
 
   close(): void {
     this.closedByUs = true;
-    this.socket?.close(1000, 'daemon shutting down');
+    this.socket?.close();
     this.socket = null;
   }
 
   private scheduleReconnect(): void {
-    // Exponential backoff with a hard ceiling: a broken server must not cause a
-    // tight reconnect loop.
-    const delay = Math.min(
-      this.options.reconnectMaxMs,
-      this.options.reconnectBaseMs * 2 ** this.attempt,
-    );
     this.attempt += 1;
-    setTimeout(() => this.connect(), delay);
+    const base = this.options.reconnectBaseMs;
+    const cap = this.options.reconnectMaxMs;
+    const delay = Math.min(cap, base * 2 ** (this.attempt - 1));
+    // Jitter keeps a fleet of daemons from reconnecting in lockstep. This is a
+    // scheduling hint, not a secret, but randomInt keeps the CSPRNG rule simple.
+    const jitter = randomInt(0, Math.max(1, Math.floor(delay * 0.2)));
+    setTimeout(() => this.connect(), delay + jitter).unref?.();
   }
 }
