@@ -36,10 +36,16 @@ const INVOKE_OPEN = new RegExp(MARK + '\\s*invoke\\s+name="([^"]+)"\\s*>', 'gi')
 /** Closing tag of an invoke element. */
 const INVOKE_CLOSE = new RegExp('</' + PIPE + '+\\s*DSML\\s*' + PIPE + '+\\s*invoke\\s*>', 'gi');
 
-/** A complete parameter element with its value. */
+/**
+ * A complete parameter element with its value.
+ *
+ * Attributes after the quoted name are tolerated: some gateways emit
+ * `name="x" string="true"`, and requiring `>` right after the name made every
+ * parameter silently disappear.
+ */
 const PARAMETER = new RegExp(
   MARK +
-    '\\s*parameter\\s+name="([^"]+)"\\s*>([\\s\\S]*?)</' +
+    '\\s*parameter\\s+name="([^"]+)"([^>]*)>([\\s\\S]*?)</' +
     PIPE +
     '+\\s*DSML\\s*' +
     PIPE +
@@ -94,7 +100,12 @@ function parseParameters(body: string): Record<string, unknown> {
   for (const match of body.matchAll(PARAMETER)) {
     const key = match[1];
     if (!key) continue;
-    params[key] = coerce(match[2] ?? '');
+    const attributes = match[2] ?? '';
+    const raw = match[3] ?? '';
+    // When the gateway declares the parameter as a string, keep it verbatim:
+    // coercing a base64 blob that happens to look numeric would corrupt it.
+    const declaredString = /\bstring\s*=\s*"true"/i.test(attributes);
+    params[key] = declaredString ? raw : coerce(raw);
   }
   return params;
 }
@@ -108,8 +119,12 @@ function parseParameters(body: string): Record<string, unknown> {
 export function recoverToolCalls(text: string, idSeed: string): RecoveredToolCall[] {
   if (!text) return [];
 
-  // Split on the closing tag so each segment is one invoke body.
-  const segments = text.split(new RegExp(INVOKE_CLOSE.source, 'gi'));
+  // Split on the closing tag so each segment is one invoke body. The split
+  // always yields one more segment than there are closing tags, and that final
+  // segment has no terminator: it is a call cut off by the token limit, so its
+  // partially-written name and arguments must never be executed.
+  const allSegments = text.split(new RegExp(INVOKE_CLOSE.source, 'gi'));
+  const segments = allSegments.slice(0, Math.max(0, allSegments.length - 1));
 
   const calls: RecoveredToolCall[] = [];
   for (const segment of segments) {

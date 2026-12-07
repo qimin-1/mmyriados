@@ -130,10 +130,40 @@ export class AgentToolDispatcher {
         return { content: 'ERROR: tool payload was not valid JSON', productive: false };
       }
     }
-    const fields =
+    let fields: Record<string, unknown> =
       parsed && typeof parsed === 'object' && !Array.isArray(parsed)
         ? (parsed as Record<string, unknown>)
         : {};
+
+    // Unwrap one `arguments`/`payload` envelope. Gateways that put the whole call
+    // into a single parameter produce this shape; without unwrapping, every tool
+    // sees an empty argument set and reports its required fields as missing.
+    const keys = Object.keys(fields);
+    if (keys.length === 1) {
+      const onlyKey = keys[0]!;
+      const inner = fields[onlyKey];
+      if (
+        (onlyKey === 'arguments' || onlyKey === 'payload' || onlyKey === 'args') &&
+        inner &&
+        typeof inner === 'object' &&
+        !Array.isArray(inner)
+      ) {
+        fields = inner as Record<string, unknown>;
+      } else if (
+        (onlyKey === 'arguments' || onlyKey === 'payload' || onlyKey === 'args') &&
+        typeof inner === 'string'
+      ) {
+        // The envelope may itself hold a JSON string.
+        try {
+          const reparsed: unknown = JSON.parse(inner);
+          if (reparsed && typeof reparsed === 'object' && !Array.isArray(reparsed)) {
+            fields = reparsed as Record<string, unknown>;
+          }
+        } catch {
+          // Not JSON: leave it alone and let the tool report what it needs.
+        }
+      }
+    }
 
     return this.execute({
       toolName,

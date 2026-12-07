@@ -16,3 +16,5 @@ Thumbs.db
 *.tgz
 *.apk
 .drill-tmp/
+apps/town-server/*.probe.mjs
+*.probe.mjs

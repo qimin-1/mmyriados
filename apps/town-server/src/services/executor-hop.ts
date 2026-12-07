@@ -7,6 +7,7 @@
  */
 import type { ChatMessage, ToolDefinition } from '@ai-town/model-router';
 import { recoverToolCalls, stripMarkerToolCalls } from './marker-tool-calls.js';
+import { dropTruncatedTail, looksTruncatedToolCall } from './marker-truncation.js';
 import type { AgentIdentityRow, TaskIdentityRow } from './task-executor-repo.js';
 
 /** Longest tool result kept when replaying history to the model. */
@@ -35,6 +36,8 @@ export type HopResponse = {
   readonly toolCalls: readonly ToolCallLike[];
   readonly reasoning?: string;
   readonly tokens: number;
+  /** True when the hop ran out of tokens inside a tool marker. */
+  readonly truncated?: boolean;
 };
 
 /**
@@ -64,8 +67,30 @@ export function readHopResponse(
 
   const recovered = recoverToolCalls(text, idSeed);
   if (recovered.length === 0) {
-    const base: HopResponse = { content: text, toolCalls: [], tokens: raw.usage.totalTokens };
+    // A half-written call must not be shown to the owner as prose, and the loop
+    // needs to know it was a truncation rather than a decision.
+    const truncated = looksTruncatedToolCall(text);
+    const visible = truncated ? dropTruncatedTail(text) : text;
+    const base: HopResponse = {
+      content: visible,
+      toolCalls: [],
+      tokens: raw.usage.totalTokens,
+      ...(truncated ? { truncated: true } : {}),
+    };
     return reasoning && reasoning.length > 0 ? { ...base, reasoning } : base;
+  }
+
+  // A call whose arguments came back empty is the one failure mode that cannot be
+  // diagnosed from the result alone, so the raw marker text is logged once. The
+  // excerpt is bounded and is meant for the operator log, not for the model.
+  const emptyArgs = recovered.some((call) => {
+    const args = call.function.arguments;
+    return args === '{}' || args.length <= 2;
+  });
+  if (emptyArgs) {
+    console.log(
+      '[executor] empty-args marker excerpt: ' + JSON.stringify(text.slice(0, 600)),
+    );
   }
 
   const base: HopResponse = {

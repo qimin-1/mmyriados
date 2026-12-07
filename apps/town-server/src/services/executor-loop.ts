@@ -14,6 +14,7 @@ import type { AgentIdentityRow, TaskIdentityRow } from './task-executor-repo.js'
 import { executeToolCall, type CallDeps } from './executor-call.js';
 import type { ContextInput } from './executor-context.js';
 import { MAX_TOOL_OUTPUT, readHopResponse, type ToolCallLike } from './executor-hop.js';
+import { describeTrace, makeTraceEntry, type StepTraceEntry } from './step-trace.js';
 import { assistantTurn, systemTurn, toolResultTurn, userTurn } from './executor-messages.js';
 import { KERNEL_TOOL_DEFINITIONS } from './kernel-tools.js';
 import { canCallTool } from './tool-rbac.js';
@@ -22,7 +23,10 @@ import { stepCeilingSummary, stepStageLabel } from './task-executor-support.js';
 /** Hard ceiling on tool round trips (spec 2.3 hop-depth discipline). */
 const MAX_STEPS = 8;
 /** Default completion budget per hop. */
-const MAX_TOKENS_PER_HOP = 800;
+// A marker-style tool call is a multi-line XML block with JSON arguments, so a
+// hop needs enough room to finish one. At 800 the call was truncated mid-marker,
+// recovery found nothing, and every step burned until the ceiling.
+const MAX_TOKENS_PER_HOP = 4096;
 
 export interface LoopOutcome {
   readonly replyText: string;
@@ -92,6 +96,7 @@ export async function runToolLoop(
 
   let tokensUsed = 0;
   let replyText = '';
+  const trace: StepTraceEntry[] = [];
 
   for (let step = 0; step < MAX_STEPS; step += 1) {
     if (deps.isEmergencyStopped()) break;
@@ -107,20 +112,56 @@ export async function runToolLoop(
       },
     });
 
-    const raw = await deps.modelRouter.chatCompletion({
+    const quotaContext = {
+      zoneId: task.target_zone_id,
+      agentId: agent.agent_id,
+      taskId: task.task_id,
+      isSystemOverhead: false,
+    };
+
+    let raw = await deps.modelRouter.chatCompletion({
       routingTag: agent.routing_tag,
       messages,
       maxTokens: MAX_TOKENS_PER_HOP,
-      quotaContext: {
-        zoneId: task.target_zone_id,
-        agentId: agent.agent_id,
-        taskId: task.task_id,
-        isSystemOverhead: false,
-      },
+      quotaContext,
     });
 
     // Seed the recovered call ids with task+step so they are stable per hop.
-    const hop = readHopResponse(raw, `${task.task_id}-s${step}`);
+    let hop = readHopResponse(raw, `${task.task_id}-s${step}`);
+
+    // The entry is built after the calls run, so it can carry both what was asked
+    // for and what came back. A crash between the two still leaves the console
+    // line written below.
+    const argPreviews = hop.toolCalls.map((call) =>
+      deps.scrubber.scrub(call.function.arguments ?? ''),
+    );
+    console.log(
+      '[executor] ' + task.task_id + ' step ' + step + ': ' +
+        (hop.toolCalls.length === 0 ? 'no tool' : hop.toolCalls.map((c) => c.function.name).join(',')) +
+        (hop.truncated ? ' (truncated)' : ''),
+    );
+
+    // A call cut off mid-marker is not a decision to stop: retry this hop once
+    // with double the budget rather than spending a step on a half-written call.
+    if (hop.truncated && hop.toolCalls.length === 0) {
+      deps.publishPulse({
+        kind: 'THINKING' as const,
+        data: {
+          agentId: agent.agent_id,
+          zoneId: task.target_zone_id,
+          stageText: '工具调用被截断，加预算重试',
+          reasoningTokensDelta: 0,
+          rateTps: 0,
+        },
+      });
+      raw = await deps.modelRouter.chatCompletion({
+        routingTag: agent.routing_tag,
+        messages,
+        maxTokens: MAX_TOKENS_PER_HOP * 2,
+        quotaContext,
+      });
+      hop = readHopResponse(raw, `${task.task_id}-s${step}-retry`);
+    }
     tokensUsed += hop.tokens;
 
     if (hop.toolCalls.length === 0) {
@@ -133,6 +174,7 @@ export async function runToolLoop(
     messages.push(assistantTurn(hop.content, hop.toolCalls, hop.reasoning));
 
     let suspended = false;
+    const resultPreviews: string[] = [];
     for (const call of hop.toolCalls) {
       const outcome = await executeToolCall({ dispatcher: deps.dispatcher, scrubber: deps.scrubber }, call, {
         zoneId: task.target_zone_id,
@@ -140,6 +182,12 @@ export async function runToolLoop(
         taskId: task.task_id,
         role: agent.role as AgentRole,
       });
+      resultPreviews.push(deps.scrubber.scrub(outcome.content ?? ''));
+      console.log(
+        '[executor] ' + task.task_id + ' step ' + step + ' ' + call.function.name +
+          ' -> ' + (outcome.productive ? 'productive' : 'not-productive') + ': ' +
+          deps.scrubber.scrub(outcome.content ?? '').slice(0, 120),
+      );
 
       // Orb only for real execution: an errored or no-op tool reports none.
       if (outcome.orbType) {
@@ -159,14 +207,31 @@ export async function runToolLoop(
         break;
       }
     }
+    // Push one complete entry: which tools, with what arguments, what came back.
+    trace.push(
+      makeTraceEntry({
+        step,
+        toolNames: hop.toolCalls.map((call) => call.function.name),
+        toolCalls: hop.toolCalls.length,
+        contentChars: hop.content.length,
+        truncated: hop.truncated === true,
+        replyChars: 0,
+        argPreviews,
+        resultPreviews,
+      }),
+    );
 
     if (suspended) {
       return { replyText, tokensUsed, suspended: true };
     }
   }
 
-  // A loop that exhausted its steps still owes the reviewer a summary.
-  if (!replyText) replyText = stepCeilingSummary(MAX_STEPS);
+  // A loop that exhausted its steps still owes the reviewer a summary, and that
+  // summary should name what the steps actually did.
+  if (!replyText) {
+    console.log('[executor] ' + task.task_id + ' trace: ' + describeTrace(trace));
+    replyText = stepCeilingSummary(MAX_STEPS) + ' (' + describeTrace(trace) + ')';
+  }
 
   await deps.settle({ replyText, tokensUsed, agentRole: agent.role });
   return { replyText, tokensUsed, suspended: false };
