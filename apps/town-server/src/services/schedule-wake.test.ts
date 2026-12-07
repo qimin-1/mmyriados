@@ -42,7 +42,11 @@ describe('markScheduleOutcome', () => {
     expect(stmt!.sql).toContain('consecutive_noop_runs + 1');
     // The consumer must never clear the streak: that was the bug.
     expect(stmt!.sql).not.toContain('consecutive_noop_runs = 0');
-    expect(stmt!.values).toEqual(['sched-1']);
+    expect(stmt!.values[0]).toBe('sched-1');
+    // And the streak must actually change the interval, not just count.
+    expect(stmt!.sql).toContain('current_backoff_factor');
+    expect(stmt!.sql).toContain('LEAST');
+    expect(stmt!.values[1]).toBe(3);
   });
 
   it('clears the streak and the factor together on productive work', async () => {

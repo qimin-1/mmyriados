@@ -39,6 +39,9 @@ export interface ScheduledWakeResult {
 }
 
 /** Marks a schedule's wake as productive or not; the ticker reads the streak. */
+/** Consecutive empty runs before the interval doubles (spec default 3). */
+const NOOP_BACKOFF_THRESHOLD = 3;
+
 export async function markScheduleOutcome(
   pool: Pool,
   scheduleId: string,
@@ -55,11 +58,19 @@ export async function markScheduleOutcome(
     return;
   }
 
+  // Increment the streak and, once it reaches the threshold, double the factor.
+  // Without the second half the streak was recorded but never acted on, so a
+  // schedule that kept producing nothing kept running at full cadence.
   await pool.query(
     `UPDATE agent_schedules
-        SET consecutive_noop_runs = consecutive_noop_runs + 1
+        SET consecutive_noop_runs = consecutive_noop_runs + 1,
+            current_backoff_factor = CASE
+              WHEN consecutive_noop_runs + 1 >= $2
+                THEN LEAST(current_backoff_factor * 2, 16)
+              ELSE current_backoff_factor
+            END
       WHERE schedule_id = $1`,
-    [scheduleId],
+    [scheduleId, NOOP_BACKOFF_THRESHOLD],
   );
 }
 
