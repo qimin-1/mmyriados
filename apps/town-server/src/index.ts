@@ -1,6 +1,7 @@
 import { createDbPool, runMigrations } from '@ai-town/kernel-core';
 import { seedMunicipalTown } from '@ai-town/municipal-zones';
 import dotenv from 'dotenv';
+import fs from 'node:fs';
 import path from 'node:path';
 import { buildTownApp } from './app.js';
 import { createTownServerContext } from './context.js';
@@ -14,6 +15,8 @@ import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { FoundryAuthor } from './services/foundry-author.js';
 import { loadPiRpcClient } from './services/pi-rpc-client.js';
 import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
+import { createFeedReader } from './services/skill-feed-reader.js';
+import { discoverSkillCandidates } from './services/skill-discovery.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
 import { DepotNotifier } from './services/depot-notifier.js';
 import { MaintenanceTicker } from './services/maintenance-ticker.js';
@@ -121,14 +124,56 @@ async function main(): Promise<void> {
   });
 
 
-  // skill_hub: 12-hour hunt per spec (`0 */12 * * *`). Discovery is supplied by
-  // a candidate source; returning an empty list is a valid no-op hunt.
+  // skill_hub: the 12-hour hunt now reads real sources.
+  //
+  //   1. the local inbox  data/skills-arsenal/inbox/*.md
+  //   2. remote feeds listed in  skill_hub.feed_urls
+  //
+  // Every candidate still passes the security scanner before it is indexed, so a
+  // poisoned markdown file cannot reach an agent.
+  const skillInboxDir = path.join(ctx.dataDir, 'skills-arsenal', 'inbox');
+  fs.mkdirSync(skillInboxDir, { recursive: true });
+  const skillFeedReader = createFeedReader({
+    timeoutMs: 15_000,
+    onWarning: (detail: string) => {
+      ctx.wsHub.publishVisual('SKILL_FEED_WARNING', { detail: detail.slice(0, 200) });
+    },
+  });
   const skillHunt = new SkillHuntScheduler({
     pool,
     wsHub: ctx.wsHub,
     scanner: ctx.skillScanner,
-    cronExpr: '0 */12 * * *',
-    discover: async () => [],
+    cronExpr: String(
+      await ctx.configStore.getValue('skill_hub.auto_hunt_cron').catch(() => '0 */12 * * *'),
+    ),
+    discover: async () => {
+      const configured = await ctx.configStore
+        .getValue('skill_hub.feed_urls')
+        .catch(() => [] as string[]);
+      const feedUrls = Array.isArray(configured)
+        ? configured.filter((value): value is string => typeof value === 'string')
+        : [];
+      const candidates = await discoverSkillCandidates({
+        inboxDir: skillInboxDir,
+        feedUrls,
+        readFeed: skillFeedReader,
+        timeoutMs: 15_000,
+        onWarning: (detail: string) => {
+          ctx.wsHub.publishVisual('SKILL_FEED_WARNING', { detail: detail.slice(0, 200) });
+        },
+      });
+      return candidates.map((candidate) => ({
+        skillId: candidate.skillId,
+        displayName: candidate.displayName,
+        domainCategory: candidate.domainCategory,
+        briefTriggerDesc: candidate.briefTriggerDesc,
+        fullSkillMarkdown: candidate.fullSkillMarkdown,
+        ...(candidate.sourceRepoUrl ? { sourceRepoUrl: candidate.sourceRepoUrl } : {}),
+        ...(candidate.upstreamCommitSha
+          ? { upstreamCommitSha: candidate.upstreamCommitSha }
+          : {}),
+      }));
+    },
   });
   ctx.skillHunt = skillHunt;
   skillHunt.start();

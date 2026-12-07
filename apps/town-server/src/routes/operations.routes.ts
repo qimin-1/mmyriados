@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { withTransaction } from '@ai-town/kernel-core';
 import { approveOrRejectTaskTx, recordInspectionProbeTx } from '@ai-town/zone-gateway';
 import type { TownServerContext } from '../context.js';
 
@@ -286,6 +287,122 @@ export function registerOperationsRoutes(
 
   app.post('/api/tasks/:id/reject', async (request, reply) => {
     return decideTask(ctx, reply, request.params as { id: string }, request.body, 'REJECT');
+  });
+
+  /**
+   * Chain #8: a task needs the owner's eyes — a slider, a face check, a payment
+   * confirmation — and parks itself while the owner takes over the screen.
+   *
+   * Suspension, the pending approval row and the OTP window are one transaction,
+   * so a task can never be left suspended with no way to hand it back.
+   */
+  app.post('/api/tasks/:id/request-screen-assist', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z
+      .object({
+        reason: z.string().trim().min(1).max(300),
+        zoneId: z.string().trim().min(1).max(64).optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const taskRes = await ctx.pool.query<{
+      task_id: string;
+      target_zone_id: string;
+      assigned_agent_id: string | null;
+      status: string;
+    }>(
+      `SELECT task_id, target_zone_id, assigned_agent_id, status FROM tasks WHERE task_id = $1`,
+      [id],
+    );
+    const task = taskRes.rows[0];
+    if (!task) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Task ${id} not found` });
+    }
+    if (task.status === 'COMPLETED' || task.status === 'FAILED_ESCALATED') {
+      return reply
+        .code(409)
+        .send({ error: 'TASK_CLOSED', message: `Task ${id} is already ${task.status}` });
+    }
+
+    const zoneId = parsed.data.zoneId ?? task.target_zone_id;
+    await withTransaction(ctx.pool, async (client) => {
+      await client.query(
+        `UPDATE tasks
+            SET status = 'SUSPENDED_HUMAN_ASSIST',
+                otp_grant_until = NOW() + INTERVAL '5 minutes'
+          WHERE task_id = $1`,
+        [id],
+      );
+      if (task.assigned_agent_id) {
+        await client.query(
+          `UPDATE agents
+              SET lifecycle_state = 'SUSPENDED_HUMAN_ASSIST'
+            WHERE agent_id = $1 AND lifecycle_state <> 'SUSPENDED_HUMAN_ASSIST'`,
+          [task.assigned_agent_id],
+        );
+      }
+      await client.query(
+        `INSERT INTO approval_requests
+           (task_id, agent_id, zone_id, risk_category, action_summary,
+            frozen_call_args, status)
+         VALUES ($1, $2, $3, 'HUMAN_SCREEN_ASSIST', $4, $5::jsonb, 'PENDING')`,
+        [
+          id,
+          task.assigned_agent_id ?? 'owner',
+          zoneId,
+          parsed.data.reason,
+          JSON.stringify({ action: 'HUMAN_SCREEN_ASSIST', taskId: id, zoneId }),
+        ],
+      );
+    });
+
+    ctx.wsHub.publishAlert('HUMAN_SCREEN_ASSIST', {
+      taskId: id,
+      zoneId,
+      reason: parsed.data.reason,
+      otpWindowMinutes: 5,
+    });
+    ctx.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+      agentId: task.assigned_agent_id ?? 'unknown',
+      lifecycleState: 'SUSPENDED_HUMAN_ASSIST',
+      zoneId,
+      taskId: id,
+    });
+
+    return { ok: true, taskId: id, zoneId, otpWindowMinutes: 5 };
+  });
+
+  /**
+   * Chain #8: relays one live screen frame from an edge device into the 3D scene.
+   *
+   * Forwarded, never stored: a screen is transient by nature and persisting it
+   * would turn a relay into an archive of whatever happened to be on screen.
+   */
+  app.post('/api/screen/:zoneId/frame', async (request, reply) => {
+    const { zoneId } = request.params as { zoneId: string };
+    const parsed = z
+      .object({
+        mime: z.string().trim().min(3).max(64),
+        data: z.string().min(1),
+        clickReticle: z.object({ x: z.number(), y: z.number() }).nullable().optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    ctx.wsHub.publishScreen('SCREEN_FRAME', {
+      zoneId,
+      mime: parsed.data.mime,
+      base64OrUrl: parsed.data.data,
+      clickReticle: parsed.data.clickReticle ?? null,
+      receivedAt: new Date().toISOString(),
+    });
+
+    return { ok: true, zoneId, bytes: parsed.data.data.length };
   });
 
   app.post('/api/tasks/:id/screen-handoff-done', async (request, reply) => {

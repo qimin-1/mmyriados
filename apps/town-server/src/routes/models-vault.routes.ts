@@ -8,6 +8,8 @@ import {
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
+import { clearModelBindings } from '../services/model-fallback.js';
+import { registerModelNode, trySyncEndpointCascade } from '../services/vault-nexus-cascade.js';
 
 const CreateEndpointSchema = z.object({
   endpoint_id: z.string().min(1).max(64),
@@ -75,6 +77,43 @@ function isUniqueViolation(err: unknown): boolean {
   );
 }
 
+/**
+ * Chain #1: re-points the causal graph after an endpoint or secret changed.
+ *
+ * The cascade is fire-and-reported: a graph outage must not fail a config change
+ * the owner already made, and the probe budget is capped inside the service.
+ */
+async function cascadeEndpointChange(
+  ctx: TownServerContext,
+  input: {
+    endpointId: string;
+    baseUrl: string;
+    secretAlias: string;
+    reason: 'ENDPOINT_CREATED' | 'ENDPOINT_UPDATED' | 'ENDPOINT_REMOVED' | 'SECRET_ROTATED';
+  },
+): Promise<unknown> {
+  const model = await ctx.pool.query<{ config_version: string | number }>(
+    `SELECT config_version FROM api_endpoints WHERE endpoint_id = $1`,
+    [input.endpointId],
+  );
+  return trySyncEndpointCascade(
+    {
+      pool: ctx.pool,
+      nexus: ctx.nexus,
+      eventQueue: ctx.eventQueue,
+      wsHub: ctx.wsHub,
+      probeModel: async (modelId: string) => {
+        const probe = await ctx.modelRouter.probeModel(modelId, 8_000);
+        return { ok: probe.ok, detail: probe.ok ? 'probe-ok' : (probe.error ?? 'probe-failed') };
+      },
+    },
+    {
+      ...input,
+      configVersion: Number(model.rows[0]?.config_version ?? 1),
+    },
+  );
+}
+
 export function registerModelsVaultRoutes(
   app: FastifyInstance,
   ctx: TownServerContext,
@@ -92,6 +131,12 @@ export function registerModelsVaultRoutes(
     }
     try {
       const endpoint = await ctx.modelRouter.createEndpoint(parsed.data);
+      await cascadeEndpointChange(ctx, {
+        endpointId: endpoint.endpoint_id,
+        baseUrl: endpoint.base_url,
+        secretAlias: endpoint.api_key_vault_ref,
+        reason: 'ENDPOINT_CREATED',
+      });
       return reply.code(201).send({ endpoint });
     } catch (err) {
       if (isUniqueViolation(err)) {
@@ -114,7 +159,14 @@ export function registerModelsVaultRoutes(
     if (!endpoint) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: `Endpoint ${id} not found` });
     }
-    return { endpoint };
+    // Chain #1: the graph re-points and every rider is verified again.
+    const cascade = await cascadeEndpointChange(ctx, {
+      endpointId: endpoint.endpoint_id,
+      baseUrl: endpoint.base_url,
+      secretAlias: endpoint.api_key_vault_ref,
+      reason: 'ENDPOINT_UPDATED',
+    });
+    return { endpoint, cascade };
   });
 
   app.delete('/api/endpoints/:id', async (request, reply) => {
@@ -167,6 +219,12 @@ export function registerModelsVaultRoutes(
     }
     try {
       const model = await ctx.modelRouter.createModel(parsed.data);
+      // Chain #1: a new model joins the graph immediately, so blast-radius and
+      // verification already know about it before any endpoint change happens.
+      await registerModelNode(
+        { pool: ctx.pool, nexus: ctx.nexus },
+        { endpointId: model.endpoint_id, modelId: model.model_id },
+      ).catch(() => undefined);
       return reply.code(201).send({ model });
     } catch (err) {
       if (isUniqueViolation(err)) {
@@ -185,20 +243,30 @@ export function registerModelsVaultRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
+    // Chain #4: turning a model off strands every agent pinned to it, so the
+    // bindings are cleared first and the fallback is announced.
+    const fallback =
+      parsed.data.enabled === false
+        ? await clearModelBindings(ctx.pool, ctx.wsHub, id, 'MODEL_DISABLED')
+        : null;
+
     const model = await ctx.modelRouter.updateModel(id, parsed.data);
     if (!model) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: `Model ${id} not found` });
     }
-    return { model };
+    return fallback ? { model, fallback } : { model };
   });
 
   app.delete('/api/models/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
+    // Chain #4: clear the bindings while the rows still name this model, so the
+    // alert can list who was affected and where they fall back to.
+    const fallback = await clearModelBindings(ctx.pool, ctx.wsHub, id, 'MODEL_DELETED');
     const deleted = await ctx.modelRouter.deleteModel(id);
     if (!deleted) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: `Model ${id} not found` });
     }
-    return { ok: true, modelId: id };
+    return { ok: true, modelId: id, fallback };
   });
 
   app.post('/api/models/:id/probe', async (request, reply) => {
@@ -363,6 +431,26 @@ export function registerModelsVaultRoutes(
       allowedZoneIds: allowed,
       plaintextValue: parsed.data.plaintextValue,
     });
+
+    // Chain #1: a rotated secret re-points every endpoint that reads it, and each
+    // one is verified live afterwards instead of failing on the next real call.
+    const rotated = await ctx.pool.query<{ endpoint_id: string; base_url: string }>(
+      `SELECT endpoint_id, base_url FROM api_endpoints
+        WHERE api_key_vault_ref = $1 ORDER BY endpoint_id ASC`,
+      [parsed.data.secretAlias],
+    );
+    const cascades = [];
+    for (const row of rotated.rows) {
+      cascades.push(
+        await cascadeEndpointChange(ctx, {
+          endpointId: row.endpoint_id,
+          baseUrl: row.base_url,
+          secretAlias: parsed.data.secretAlias,
+          reason: 'SECRET_ROTATED',
+        }),
+      );
+    }
+
     return reply.code(201).send({
       ok: true,
       secret: {

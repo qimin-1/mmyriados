@@ -11,15 +11,9 @@ import { nextCronRunAfter } from '@ai-town/kernel-core';
 import type { SkillSecurityScanner } from '@ai-town/vault-security';
 import type { TownWebSocketHub } from '../ws/town-hub.js';
 
-export interface SkillCandidate {
-  skillId: string;
-  displayName: string;
-  domainCategory: string;
-  briefTriggerDesc: string;
-  fullSkillMarkdown: string;
-  sourceRepoUrl?: string;
-  upstreamCommitSha?: string;
-}
+import type { SkillCandidate } from './skill-candidate-parse.js';
+
+export type { SkillCandidate };
 
 export interface SkillHuntDeps {
   pool: Pool;

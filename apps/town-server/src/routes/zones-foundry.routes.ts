@@ -130,8 +130,31 @@ export function registerZonesFoundryRoutes(
     );
     const ownerTz = await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai');
     const resumedSchedules = await ctx.chrono.resumeZoneSchedules(ctx.pool, id, ownerTz);
+
+    // Chain #3: whatever queued up while this zone was paused is woken here.
+    // Without this the zone reports ONLINE while its backlog sits in QUEUED
+    // forever, because nothing else re-scans a zone that never changed state.
+    const parked = await ctx.pool.query<{ task_id: string; assigned_agent_id: string | null }>(
+      `SELECT task_id, assigned_agent_id FROM tasks
+        WHERE target_zone_id = $1 AND status = 'QUEUED'
+        ORDER BY priority DESC, created_at ASC
+        LIMIT 50`,
+      [id],
+    );
+    let wokenTasks = 0;
+    for (const row of parked.rows) {
+      if (!row.assigned_agent_id) continue;
+      await ctx.eventQueue.enqueueEvent(ctx.pool, {
+        eventType: 'TASK_DISPATCH',
+        targetAgentId: row.assigned_agent_id,
+        priority: 100,
+        urgent: true,
+        payload: { taskId: row.task_id, fromZoneResume: true, zoneId: id },
+      });
+      wokenTasks += 1;
+    }
     ctx.wsHub.publishVisual('ZONE_PROGRESS_UPDATED', { zoneId: id, runtimeStatus: nextStatus });
-    return { ok: true, zoneId: id, runtimeStatus: nextStatus, resumedSchedules };
+    return { ok: true, zoneId: id, runtimeStatus: nextStatus, resumedSchedules, wokenTasks };
   });
 
   app.post('/api/zones/:id/restart', async (request, reply) => {

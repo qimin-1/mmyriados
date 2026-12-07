@@ -43,6 +43,9 @@ export const SYSTEM_CONFIG_DEFAULTS = {
   'foundry.max_smoke_rounds': 5,
   'foundry.build_timeout_sec': 300,
   'skill_hub.auto_hunt_cron': '0 */12 * * *',
+  // Remote skill feeds read by the hunt. Empty by default: the local inbox is
+  // always scanned, and a URL here is an explicit opt-in to network egress.
+  'skill_hub.feed_urls': [] as string[],
   'audit.daily_cron': '0 4 * * *',
   'notify.quiet_hours': '23:30-08:00',
   // IM delivery channels (spec 8.2). Each entry names a vault alias; an
