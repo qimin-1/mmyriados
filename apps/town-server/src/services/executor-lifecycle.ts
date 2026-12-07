@@ -1,0 +1,289 @@
+/**
+ * Task executor, slot lifecycle half.
+ *
+ * One dispatch = own the zone slot, run the loop, settle or suspend, release.
+ * The loop itself lives in `executor-loop.ts` so each file stays reviewable and
+ * under the 800-line rail.
+ *
+ * The order that matters:
+ *   1. a full slot queues at the door and returns WITHOUT calling the model
+ *   2. the slot is released in `finally`, and the released waiter is woken
+ *   3. a paused zone holds the task without spending a token
+ *   4. a transient error goes to the healing ladder, never to FAILED_ESCALATED
+ */
+import type { QueuedEventRecord } from '@ai-town/kernel-core';
+import type { AgentRole } from '@ai-town/shared-types';
+import type { Pool } from 'pg';
+
+import type { AgentToolDispatcher } from './agent-tool-dispatcher.js';
+import { runAssembledLoop, type AssemblyDeps } from './executor-assembly.js';
+import type { LoopOutcome } from './executor-loop.js';
+import {
+  claimTask,
+  enterZone,
+  heartbeatLease,
+  loadAgent,
+  loadTask,
+  markAgentWaiting,
+  nextQueuedTaskFor,
+  parkTaskAtDoor,
+  zoneStatus,
+  type AgentIdentityRow,
+  type TaskIdentityRow,
+} from './task-executor-repo.js';
+
+/** Lease renewal cadence; the gateway TTL is 3x this. */
+const HEARTBEAT_MS = 15_000;
+
+export interface TaskExecutorDeps {
+  pool: Pool;
+  dispatcher: AgentToolDispatcher;
+  gateway: {
+    connectZone(input: {
+      agentId: string;
+      zoneId: string;
+      plane: 'ACTION';
+      taskId: string;
+    }): Promise<{
+      connected: boolean;
+      queued: boolean;
+      leaseId?: string;
+      expiresAt?: string;
+      waitingForZoneId?: string;
+    }>;
+    disconnectZone(input: {
+      leaseId: string;
+      agentId: string;
+      zoneId: string;
+      nextState?: string;
+    }): Promise<{ released: boolean; wokenAgentId: string | null }>;
+  };
+  modelRouter: AssemblyDeps['modelRouter'];
+  factExtractor: AssemblyDeps['factExtractor'];
+  selfHealing: { heal(taskId: string): Promise<unknown> };
+  wsHub: {
+    publishVisual(kind: string, frame: Record<string, unknown>): void;
+    publishAlert(kind: string, frame: Record<string, unknown>): void;
+    pushCyberPulse(item: {
+      kind: 'THINKING' | 'TRAFFIC' | 'MATRIX';
+      data: Record<string, unknown>;
+    }): void;
+  };
+  eventQueue: {
+    enqueueEvent(
+      pool: Pool,
+      input: {
+        eventType: string;
+        targetAgentId?: string;
+        coalesceKey?: string;
+        priority?: number;
+        urgent?: boolean;
+        payload: Record<string, unknown>;
+      },
+    ): Promise<{ eventId: string | number }>;
+  };
+  scrubber: { scrub(input: string): string };
+  isEmergencyStopped: () => boolean;
+  ownerTimezone?: string;
+  /** Abort controllers keyed by agent, so the abort route can cancel a live call. */
+  activeAbortControllers: Map<string, AbortController>;
+}
+
+export class TaskExecutor {
+  private readonly assembly: AssemblyDeps;
+
+  constructor(private readonly deps: TaskExecutorDeps) {
+    this.assembly = {
+      pool: deps.pool,
+      dispatcher: deps.dispatcher,
+      modelRouter: deps.modelRouter,
+      factExtractor: deps.factExtractor,
+      eventQueue: deps.eventQueue,
+      scrubber: deps.scrubber,
+      isEmergencyStopped: deps.isEmergencyStopped,
+      publishPulse: (item) => deps.wsHub.pushCyberPulse(item),
+      publishVisual: (kind, frame) => deps.wsHub.publishVisual(kind, frame),
+      publishAlert: (kind, frame) => deps.wsHub.publishAlert(kind, frame),
+      ...(deps.ownerTimezone ? { ownerTimezone: deps.ownerTimezone } : {}),
+    };
+  }
+
+  async handleBatch(events: QueuedEventRecord[]): Promise<void> {
+    for (const event of events) {
+      if (this.deps.isEmergencyStopped()) continue;
+      if (event.eventType !== 'TASK_DISPATCH') continue;
+
+      const payload = event.payload as { taskId?: string };
+      if (!payload.taskId) continue;
+
+      try {
+        await this.runTask(payload.taskId);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        this.deps.wsHub.publishAlert('TOAST_ERROR', {
+          reason: this.deps.scrubber.scrub('task dispatch failed: ' + reason).slice(0, 240),
+          taskId: payload.taskId,
+        });
+      }
+    }
+  }
+
+  async runTask(taskId: string): Promise<void> {
+    const task = await loadTask(this.deps.pool, taskId);
+    if (!task) return;
+    // Idempotency: a re-delivered event must not restart a finished task.
+    if (task.status !== 'QUEUED' && task.status !== 'DISPATCHED') {
+      return;
+    }
+
+    const agent = await this.resolveAgent(task);
+    if (!agent) return;
+
+    // A paused zone holds the task without spending a token (chain #3).
+    const status = await zoneStatus(this.deps.pool, task.target_zone_id);
+    if (status === 'DISABLED') {
+      this.announceParked(agent, task, 'zone paused; task stays queued');
+      return;
+    }
+    const claim = await this.deps.gateway.connectZone({
+      agentId: agent.agent_id,
+      zoneId: task.target_zone_id,
+      plane: 'ACTION',
+      taskId: task.task_id,
+    });
+
+    // Full slot: park at the door and return before any model call.
+    if (!claim.connected && claim.queued) {
+      await parkTaskAtDoor(this.deps.pool, task.task_id);
+      await markAgentWaiting(this.deps.pool, agent.agent_id, task.target_zone_id);
+      this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+        agentId: agent.agent_id,
+        lifecycleState: 'DISPATCHED',
+        waitingForZoneId: task.target_zone_id,
+        zoneId: task.target_zone_id,
+        taskId: task.task_id,
+      });
+      return;
+    }
+    const leaseId = claim.leaseId;
+    if (!leaseId) {
+      await this.failTask(task, 'gateway returned no lease');
+      return;
+    }
+
+    const heartbeat = this.startHeartbeat(leaseId);
+    this.deps.activeAbortControllers.set(agent.agent_id, new AbortController());
+
+    let nextState = 'IDLE';
+    try {
+      await claimTask(this.deps.pool, task.task_id);
+      await enterZone(this.deps.pool, agent.agent_id, task.target_zone_id, task.task_id);
+      this.deps.wsHub.publishVisual('SESSION_CONNECTING', {
+        agentId: agent.agent_id,
+        fromZoneId: agent.current_zone_id,
+        toZoneId: task.target_zone_id,
+        plane: 'ACTION',
+        bridgeColor: 'cyan',
+      });
+
+      const outcome: LoopOutcome = await runAssembledLoop(this.assembly, task, agent);
+
+      if (outcome.suspended) {
+        nextState = 'SUSPENDED_HUMAN_ASSIST';
+        return;
+      }
+      nextState = 'VERIFY_PENDING';
+    } catch (err) {
+      // Never park in FAILED_ESCALATED on a transient error: the healing ladder
+      // gets first refusal (spec 7.1 L1..L4).
+      await parkTaskAtDoor(this.deps.pool, task.task_id);
+      const reason = err instanceof Error ? err.message : String(err);
+      const stack = err instanceof Error ? (err.stack ?? '').split('\n').slice(0, 6).join(' | ') : '';
+      console.log('[runTask:error]', reason, '||', stack);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: this.deps.scrubber
+          .scrub('task failed, entering healing: ' + reason)
+          .slice(0, 240),
+        taskId: task.task_id,
+      });
+      await this.deps.selfHealing.heal(task.task_id).catch(() => null);
+    } finally {
+      heartbeat.stop();
+      this.deps.activeAbortControllers.delete(agent.agent_id);
+
+      const released = await this.deps.gateway
+        .disconnectZone({
+          leaseId,
+          agentId: agent.agent_id,
+          zoneId: task.target_zone_id,
+          nextState,
+        })
+        .catch(() => ({ released: false, wokenAgentId: null }));
+
+      // A waiter was woken by the release: hand it its task at highest priority.
+      if (released.wokenAgentId) {
+        await this.wakeWaiter(released.wokenAgentId, task.target_zone_id);
+      }
+    }
+  }
+
+  private async resolveAgent(task: TaskIdentityRow): Promise<AgentIdentityRow | null> {
+    if (!task.assigned_agent_id) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: 'task has no assigned agent',
+        taskId: task.task_id,
+      });
+      return null;
+    }
+
+    const agent = await loadAgent(this.deps.pool, task.assigned_agent_id);
+    if (!agent) {
+      await this.failTask(task, 'assigned agent missing');
+      return null;
+    }
+    return agent;
+  }
+
+  private announceParked(agent: AgentIdentityRow, task: TaskIdentityRow, note: string): void {
+    this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+      agentId: agent.agent_id,
+      lifecycleState: 'DISPATCHED',
+      zoneId: task.target_zone_id,
+      note,
+    });
+  }
+
+  private startHeartbeat(leaseId: string): { stop(): void } {
+    const timer = setInterval(() => {
+      void heartbeatLease(this.deps.pool, leaseId).catch(() => undefined);
+    }, HEARTBEAT_MS);
+    timer.unref?.();
+    return { stop: () => clearInterval(timer) };
+  }
+
+  /** Hands a woken waiter its queued task at highest priority. */
+  private async wakeWaiter(agentId: string, zoneId: string): Promise<void> {
+    const taskId = await nextQueuedTaskFor(this.deps.pool, agentId, zoneId);
+    if (!taskId) return;
+
+    await this.deps.eventQueue.enqueueEvent(this.deps.pool, {
+      eventType: 'TASK_DISPATCH',
+      targetAgentId: agentId,
+      priority: 100,
+      urgent: true,
+      payload: { taskId, fromSlotRelease: true },
+    });
+  }
+
+  private async failTask(task: TaskIdentityRow, reason: string): Promise<void> {
+    await parkTaskAtDoor(this.deps.pool, task.task_id);
+    this.deps.wsHub.publishAlert('TOAST_ERROR', {
+      reason: this.deps.scrubber.scrub(reason).slice(0, 200),
+      taskId: task.task_id,
+    });
+    await this.deps.selfHealing.heal(task.task_id).catch(() => null);
+  }
+}
+
+/** Re-exported so callers import the role type from one place. */
+export type { AgentRole };

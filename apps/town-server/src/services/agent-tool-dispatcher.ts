@@ -1,0 +1,546 @@
+/**
+ * Tool dispatcher: executes one kernel or zone tool for an agent.
+ *
+ * Split out of `task-executor.ts` because the executor must stay under the 800
+ * line rail, and because "what a tool does" changes for different reasons than
+ * "how a task runs".
+ *
+ * The dispatcher holds no SQL: every statement lives in a `tool-repo-*` module
+ * that takes typed arguments and binds them as parameters.
+ *
+ * Two behavioural rules:
+ *   * a tool returns text the model can read — never a raw object
+ *   * `orbType` is set only when the tool really did something observable, so
+ *     the 3D scene never fires a fake orb
+ */
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { nextCronRunAfter } from '@ai-town/kernel-core';
+import type { AgentRole } from '@ai-town/shared-types';
+import type { Pool } from 'pg';
+
+import { readTownContext } from './tool-repo-context.js';
+import {
+  appendCoreMemory,
+  findSkill,
+  insertAgentMessage,
+  replaceCoreMemory,
+  touchSkillBorrow,
+} from './tool-repo-memory.js';
+import {
+  archiveChildren,
+  archiveRoots,
+  disableSchedule,
+  insertSchedule,
+  insertTask,
+  listMySchedules,
+  taskSnapshot,
+} from './tool-repo-tasks.js';
+import {
+  resumeAgent,
+  suspendedAgentIds,
+  suspendTaskForHuman,
+  topupZoneQuota,
+} from './tool-repo-quota.js';
+
+export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCEPTION';
+
+export interface ToolExecutionInput {
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly agent: { agentId: string; role: AgentRole; zoneId: string; taskId: string };
+}
+
+export interface ToolExecutionResult {
+  /** Text handed back to the model as the `tool` message. */
+  readonly content: string;
+  /** Orb to fire, if the tool really did something observable. */
+  readonly orbType?: OrbType;
+  /** Set when the tool ended the turn (human assist, abort). */
+  readonly suspendTask?: boolean;
+  /** Counts as a productive step for schedule backoff purposes. */
+  readonly productive: boolean;
+}
+
+export interface DispatcherDeps {
+  pool: Pool;
+  scrubber: { scrub(input: string): string };
+  dataDir: string;
+  gateway: {
+    guardToolOutput(input: {
+      callId: string;
+      zoneId: string;
+      taskId?: string;
+      outputText: string;
+    }): Promise<{
+      truncated: boolean;
+      content?: string;
+      headText?: string;
+      tailText?: string;
+      depotUri?: string;
+      totalBytes: number;
+    }>;
+  };
+  depot: {
+    putArtifact(input: {
+      fileName: string;
+      mimeType: string;
+      producerZoneId: string;
+      producerTaskId?: string;
+      buffer: Buffer;
+      isPinned?: boolean;
+    }): Promise<{ artifactUri: string }>;
+  };
+  /** Concrete supervisor; its own option types are authoritative. */
+  supervisor: {
+    runCliTask(options: never): Promise<{
+      ok: boolean;
+      exitCode: number | null;
+      stdout: string;
+      stderr: string;
+    }>;
+  };
+  workspaceRoot: string;
+}
+
+/** Largest stdout the model sees inline; the rest goes to the depot. */
+const MAX_INLINE_OUTPUT = 64 * 1024;
+
+export class AgentToolDispatcher {
+  constructor(private readonly deps: DispatcherDeps) {}
+
+  /**
+   * Executes a tool from a model-supplied JSON payload.
+   *
+   * The loop calls this instead of assembling `ToolExecutionInput` itself: keeping
+   * the input shape construction inside the dispatcher means callers never have to
+   * know the field layout, and one place validates the payload.
+   */
+  async executeFromJson(
+    toolName: string,
+    payloadJson: string,
+    who: { agentId: string; role: AgentRole; zoneId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    let parsed: unknown = {};
+    if (payloadJson && payloadJson.length > 0) {
+      try {
+        parsed = JSON.parse(payloadJson);
+      } catch {
+        return { content: 'ERROR: tool payload was not valid JSON', productive: false };
+      }
+    }
+    const fields =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+
+    return this.execute({
+      toolName,
+      args: fields,
+      agent: { agentId: who.agentId, role: who.role, zoneId: who.zoneId, taskId: who.taskId },
+    });
+  }
+
+  async execute(input: ToolExecutionInput): Promise<ToolExecutionResult> {
+    const { toolName, args, agent } = input;
+
+    switch (toolName) {
+      case 'peek_town_context':
+        return this.peekTownContext();
+      case 'connect_zone':
+        return {
+          content: 'connect_zone: the executor already holds the slot for this task',
+          productive: false,
+        };
+      case 'disconnect_zone':
+        return {
+          content: 'disconnect_zone: the executor releases the slot when the task settles',
+          productive: false,
+        };
+      case 'send_agent_message':
+        return this.sendAgentMessage(args, agent);
+      case 'core_memory_append':
+        return this.coreMemoryAppend(args, agent);
+      case 'core_memory_replace':
+        return this.coreMemoryReplace(args, agent);
+      case 'borrow_skill':
+        return this.borrowSkill(args);
+      case 'save_depot_artifact':
+        return this.saveDepotArtifact(args, agent);
+      case 'dispatch_task':
+        return this.dispatchTask(args);
+      case 'create_agent_schedule':
+        return this.createSchedule(args, agent);
+      case 'cancel_agent_schedule':
+        return this.cancelSchedule(args);
+      case 'list_my_schedules':
+        return this.listSchedules(agent);
+      case 'browse_archive_tree':
+        return this.browseArchive(args);
+      case 'grant_reserve_quota':
+        return this.grantReserveQuota(args);
+      case 'request_human_screen_assist':
+        return this.requestHumanAssist(args, agent);
+      case 'inspect_state_probe':
+      case 'inspect_terminal_tail':
+      case 'inspect_workspace_diff':
+        return this.inspectProbe(toolName, args, agent);
+      default:
+        return this.runZoneTool(toolName, args, agent);
+    }
+  }
+
+  private async peekTownContext(): Promise<ToolExecutionResult> {
+    const snapshot = await readTownContext(this.deps.pool);
+    return { content: JSON.stringify(snapshot), productive: true };
+  }
+
+  private async sendAgentMessage(
+    args: Record<string, unknown>,
+    agent: { agentId: string },
+  ): Promise<ToolExecutionResult> {
+    const targetAgentId = String(args['targetAgentId'] ?? '');
+    const content = String(args['content'] ?? '');
+    if (!targetAgentId || !content) {
+      return { content: 'ERROR: targetAgentId and content are required', productive: false };
+    }
+
+    await insertAgentMessage(this.deps.pool, {
+      fromAgentId: agent.agentId,
+      toAgentId: targetAgentId,
+      content: this.deps.scrubber.scrub(content),
+      isUrgent: args['urgent'] === true,
+    });
+
+    return {
+      content: `message delivered to ${targetAgentId}`,
+      orbType: 'TOOL_CALL',
+      productive: true,
+    };
+  }
+
+  private async coreMemoryAppend(
+    args: Record<string, unknown>,
+    agent: { agentId: string },
+  ): Promise<ToolExecutionResult> {
+    const blockLabel = String(args['blockLabel'] ?? '');
+    const text = String(args['text'] ?? '');
+    if (!blockLabel || !text) {
+      return { content: 'ERROR: blockLabel and text are required', productive: false };
+    }
+
+    await appendCoreMemory(
+      this.deps.pool,
+      agent.agentId,
+      blockLabel,
+      this.deps.scrubber.scrub(text),
+    );
+    return {
+      content: `appended to core memory block "${blockLabel}"`,
+      orbType: 'TOOL_CALL',
+      productive: true,
+    };
+  }
+
+  private async coreMemoryReplace(
+    args: Record<string, unknown>,
+    agent: { agentId: string },
+  ): Promise<ToolExecutionResult> {
+    const blockLabel = String(args['blockLabel'] ?? '');
+    const content = String(args['content'] ?? '');
+    if (!blockLabel || content === '') {
+      return { content: 'ERROR: blockLabel and content are required', productive: false };
+    }
+
+    await replaceCoreMemory(
+      this.deps.pool,
+      agent.agentId,
+      blockLabel,
+      this.deps.scrubber.scrub(content),
+    );
+    return {
+      content: `replaced core memory block "${blockLabel}"`,
+      orbType: 'TOOL_CALL',
+      productive: true,
+    };
+  }
+
+  private async borrowSkill(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+    const skillId = String(args['skillId'] ?? '');
+    if (!skillId) return { content: 'ERROR: skillId is required', productive: false };
+
+    const skill = await findSkill(this.deps.pool, skillId);
+    if (!skill) return { content: `ERROR: skill ${skillId} not found`, productive: false };
+
+    // Only clean skills may be borrowed: a quarantined one is untrusted input.
+    if (skill.scanState !== 'VERIFIED_SAFE') {
+      return {
+        content: `ERROR: skill ${skillId} is ${skill.scanState}, not borrowable`,
+        productive: false,
+      };
+    }
+
+    await touchSkillBorrow(this.deps.pool, skillId);
+    return {
+      content:
+        `<skill id="${skillId}" name="${skill.displayName}">\n${skill.markdown}\n</skill>`,
+      orbType: 'PLAYBOOK',
+      productive: true,
+    };
+  }
+
+  private async saveDepotArtifact(
+    args: Record<string, unknown>,
+    agent: { zoneId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    const fileName = String(args['fileName'] ?? '');
+    const contentBase64 = String(args['contentBase64'] ?? '');
+    if (!fileName || !contentBase64) {
+      return { content: 'ERROR: fileName and contentBase64 are required', productive: false };
+    }
+
+    const buffer = Buffer.from(contentBase64, 'base64');
+    const artifact = await this.deps.depot.putArtifact({
+      fileName,
+      mimeType: String(args['mimeType'] ?? 'application/octet-stream'),
+      producerZoneId: agent.zoneId,
+      producerTaskId: agent.taskId,
+      buffer,
+      isPinned: args['isPinned'] === true,
+    });
+
+    return {
+      content: `artifact stored: ${artifact.artifactUri} (${buffer.byteLength} bytes, 0444)`,
+      orbType: 'DEPOT',
+      productive: true,
+    };
+  }
+
+  private async dispatchTask(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+    const title = String(args['title'] ?? '');
+    const targetZoneId = String(args['targetZoneId'] ?? '');
+    if (!title || !targetZoneId) {
+      return { content: 'ERROR: title and targetZoneId are required', productive: false };
+    }
+
+    const taskId = await insertTask(this.deps.pool, {
+      title: this.deps.scrubber.scrub(title),
+      targetZoneId,
+      assignedAgentId: args['assignedAgentId'] ? String(args['assignedAgentId']) : null,
+      priority: Number(args['priority'] ?? 50),
+      objectiveSpec: (args['objectiveSpec'] as Record<string, unknown>) ?? {},
+    });
+
+    return { content: `task created: ${taskId}`, orbType: 'TOOL_CALL', productive: true };
+  }
+
+  private async createSchedule(
+    args: Record<string, unknown>,
+    agent: { agentId: string },
+  ): Promise<ToolExecutionResult> {
+    const triggerMode = String(args['triggerMode'] ?? 'DELAY_ONCE');
+    const now = new Date();
+    const cronExpr = args['cronExpr'] ? String(args['cronExpr']) : null;
+    const delayMinutes = Number(args['delayMinutes'] ?? 30);
+
+    const nextRunAt =
+      triggerMode === 'CRON_REPEAT' && cronExpr
+        ? nextCronRunAfter(cronExpr, 'Asia/Shanghai', now)
+        : new Date(now.getTime() + delayMinutes * 60_000);
+
+    const scheduleId = await insertSchedule(this.deps.pool, {
+      creatorAgentId: agent.agentId,
+      targetAgentId: String(args['targetAgentId'] ?? agent.agentId),
+      zoneId: String(args['zoneId'] ?? 'zone.citadel'),
+      triggerMode,
+      cronExpr,
+      baseIntervalSec: cronExpr ? null : Math.max(300, delayMinutes * 60),
+      wakeReason: this.deps.scrubber.scrub(String(args['wakeReason'] ?? 'agent timer')),
+      maxRuns: args['maxRuns'] ? Number(args['maxRuns']) : null,
+      perRunTokenBudget: Number(args['perRunTokenBudget'] ?? 50_000),
+      nextRunAt,
+    });
+
+    return {
+      content: `schedule created: ${scheduleId} (next ${nextRunAt.toISOString()})`,
+      orbType: 'TOOL_CALL',
+      productive: true,
+    };
+  }
+
+  private async cancelSchedule(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+    const scheduleId = String(args['scheduleId'] ?? '');
+    if (!scheduleId) return { content: 'ERROR: scheduleId is required', productive: false };
+
+    const found = await disableSchedule(this.deps.pool, scheduleId);
+    return {
+      content: found
+        ? `schedule cancelled: ${scheduleId}`
+        : `ERROR: schedule ${scheduleId} not found`,
+      productive: found,
+    };
+  }
+
+  private async listSchedules(agent: { agentId: string }): Promise<ToolExecutionResult> {
+    const rows = await listMySchedules(this.deps.pool, agent.agentId);
+    return { content: JSON.stringify(rows), productive: false };
+  }
+
+  private async browseArchive(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+    const parentId = args['parentId'] ? String(args['parentId']) : null;
+    const rows = parentId
+      ? await archiveChildren(this.deps.pool, parentId)
+      : await archiveRoots(this.deps.pool);
+    return { content: JSON.stringify(rows), productive: false };
+  }
+
+  private async grantReserveQuota(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+    const zoneId = String(args['zoneId'] ?? '');
+    const extraTokens = Number(args['extraTokens'] ?? 0);
+    if (!zoneId || extraTokens <= 0) {
+      return { content: 'ERROR: zoneId and positive extraTokens are required', productive: false };
+    }
+
+    await topupZoneQuota(this.deps.pool, zoneId, extraTokens);
+
+    // Wake anything the extra budget can now resume (chain #2).
+    const suspended = await suspendedAgentIds(this.deps.pool);
+    for (const agentId of suspended) {
+      await resumeAgent(this.deps.pool, agentId);
+    }
+
+    return {
+      content: `granted ${extraTokens} tokens to ${zoneId}; ${suspended.length} suspended agent(s) resumed`,
+      orbType: 'TOOL_CALL',
+      productive: true,
+    };
+  }
+
+  private async requestHumanAssist(
+    args: Record<string, unknown>,
+    agent: { agentId: string; zoneId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    const reason = this.deps.scrubber.scrub(String(args['reason'] ?? '需要人工操作'));
+
+    await suspendTaskForHuman(this.deps.pool, agent.taskId, agent.agentId, agent.zoneId, reason);
+
+    return {
+      content: `task suspended for human assistance: ${reason}`,
+      orbType: 'INSPECTION',
+      suspendTask: true,
+      productive: true,
+    };
+  }
+
+  private async inspectProbe(
+    toolName: string,
+    args: Record<string, unknown>,
+    agent: { zoneId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    const targetTaskId = String(args['taskId'] ?? agent.taskId);
+    const workspace = path.join(this.deps.workspaceRoot, agent.zoneId, 'tasks', targetTaskId);
+
+    let evidence = '';
+    if (toolName === 'inspect_workspace_diff') {
+      try {
+        const entries = await fs.readdir(workspace, { withFileTypes: true });
+        evidence = entries.map((e) => `${e.isDirectory() ? 'd' : 'f'} ${e.name}`).join('\n');
+      } catch {
+        evidence = '(workspace empty or absent)';
+      }
+    } else if (toolName === 'inspect_terminal_tail') {
+      try {
+        const raw = await fs.readFile(path.join(workspace, 'stdout.log'), 'utf8');
+        evidence = raw.slice(-4000);
+      } catch {
+        evidence = '(no stdout.log in workspace)';
+      }
+    } else {
+      evidence = JSON.stringify(await taskSnapshot(this.deps.pool, targetTaskId));
+    }
+
+    return {
+      content: this.deps.scrubber.scrub(evidence).slice(0, 4000),
+      orbType: 'INSPECTION',
+      productive: true,
+    };
+  }
+
+  private async runZoneTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    agent: { zoneId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    const zoneDir = path.join(this.deps.dataDir, 'zones', agent.zoneId);
+
+    let tools: Array<Record<string, unknown>> = [];
+    try {
+      const parsed = JSON.parse(
+        await fs.readFile(path.join(zoneDir, 'tools.map.json'), 'utf8'),
+      ) as { tools?: Array<Record<string, unknown>> };
+      tools = parsed.tools ?? [];
+    } catch {
+      return { content: `ERROR: unknown tool "${toolName}"`, productive: false };
+    }
+
+    const tool = tools.find((entry) => entry['name'] === toolName);
+    if (!tool) return { content: `ERROR: unknown tool "${toolName}"`, productive: false };
+
+    const bin = String(tool['bin'] ?? '');
+    if (!bin) {
+      return { content: `ERROR: tool "${toolName}" declares no bin`, productive: false };
+    }
+
+    const binPath = path.join(zoneDir, bin);
+    const workspace = path.join(this.deps.workspaceRoot, agent.zoneId, 'tasks', agent.taskId);
+    await fs.mkdir(workspace, { recursive: true });
+
+    const callId = createHash('sha256')
+      .update(`${agent.taskId}:${toolName}:${Date.now()}`)
+      .digest('hex')
+      .slice(0, 16);
+
+    // Arguments travel as one JSON blob on argv; the supervisor spawns with
+    // `shell: false`, so no shell metacharacter can ever be interpreted.
+    const run = await this.deps.supervisor.runCliTask({
+      zoneId: agent.zoneId,
+      jobId: callId,
+      bin: binPath,
+      args: [JSON.stringify(args)],
+      cwd: workspace,
+      envOptions: {
+        zoneId: agent.zoneId,
+        allowedSecretAliases: [],
+        taskHomeDir: workspace,
+      },
+      timeoutMs: 120_000,
+    } as never);
+
+    const guarded = await this.deps.gateway.guardToolOutput({
+      callId,
+      zoneId: agent.zoneId,
+      taskId: agent.taskId,
+      outputText: run.stdout || run.stderr,
+    });
+
+    const body = guarded.truncated
+      ? `${guarded.headText ?? ''}\n... [truncated: ${guarded.depotUri ?? 'n/a'}] ...\n${guarded.tailText ?? ''}`
+      : (guarded.content ?? '');
+
+    return {
+      content:
+        `<UNTRUSTED_TOOL_OUTPUT exitCode="${run.exitCode}">\n` +
+        `${body.slice(0, MAX_INLINE_OUTPUT)}\n</UNTRUSTED_TOOL_OUTPUT>`,
+      orbType: 'TOOL_CALL',
+      productive: run.ok,
+    };
+  }
+}
+
+/** Guards a resolved path to stay inside its root (used for zone tool dirs). */
+export function isInsideZoneDir(candidate: string, zoneRoot: string): boolean {
+  const root = path.resolve(zoneRoot);
+  const target = path.resolve(candidate);
+  return target === root || target.startsWith(root + path.sep);
+}

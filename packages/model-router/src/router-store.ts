@@ -15,6 +15,7 @@ import type {
   ModelUpdateInput,
   UpstreamModelInfo,
 } from './types.js';
+import { normalizeEndpointBaseUrl } from './normalize-base-url.js';
 
 export function mapEndpointRow(row: Record<string, unknown>): EndpointRecord {
   return {
@@ -83,7 +84,7 @@ export class ModelRouterStore {
         input.endpoint_id,
         input.display_name,
         input.protocol_type,
-        input.base_url,
+        normalizeEndpointBaseUrl(input.base_url),
         input.api_key_vault_ref,
         input.max_concurrency ?? 5,
         input.stagger_jitter_ms ?? 1000,
@@ -121,7 +122,7 @@ export class ModelRouterStore {
     };
     if (patch.display_name !== undefined) push('display_name', patch.display_name);
     if (patch.protocol_type !== undefined) push('protocol_type', patch.protocol_type);
-    if (patch.base_url !== undefined) push('base_url', patch.base_url);
+    if (patch.base_url !== undefined) push('base_url', normalizeEndpointBaseUrl(patch.base_url));
     if (patch.api_key_vault_ref !== undefined) push('api_key_vault_ref', patch.api_key_vault_ref);
     if (patch.max_concurrency !== undefined) push('max_concurrency', patch.max_concurrency);
     if (patch.stagger_jitter_ms !== undefined) push('stagger_jitter_ms', patch.stagger_jitter_ms);

@@ -1,0 +1,360 @@
+/**
+ * Dispatches every queued event to real work.
+ *
+ * Before this, only `TASK_DISPATCH` was consumed and everything else fell into a
+ * log line plus `markDone` — which is how `REVIEW_REQUEST`, `SCHEDULE_DUE` and
+ * `NEXUS_CASCADE` silently never ran.
+ *
+ * Each handler is explicit, and an unknown event type is reported rather than
+ * swallowed, so a typo in an enqueue call shows up immediately.
+ */
+import type { Pool } from 'pg';
+
+import type { TaskExecutor } from './executor-lifecycle.js';
+import type { ReviewerRunner } from './reviewer-runner.js';
+
+/** Payload shapes the handlers read; kept permissive on purpose. */
+type Payload = Record<string, unknown>;
+
+export interface QueuedEvent {
+  readonly eventId: string | number;
+  readonly eventType: string;
+  readonly targetAgentId?: string | null;
+  readonly payload: Payload;
+}
+
+export interface DispatcherDeps {
+  pool: Pool;
+  taskExecutor: Pick<TaskExecutor, 'runTask'>;
+  reviewerRunner: Pick<ReviewerRunner, 'runReview'>;
+  supervisor: { stopZone(zoneId: string, reason: string): Promise<unknown> };
+  nexus: { probeNode?(nodeId: string): Promise<unknown> };
+  wsHub: {
+    publishVisual(kind: string, frame: Record<string, unknown>): void;
+    publishAlert(kind: string, frame: Record<string, unknown>): void;
+  };
+  eventQueue: {
+    enqueueEvent(
+      pool: Pool,
+      input: {
+        eventType: string;
+        targetAgentId?: string;
+        priority?: number;
+        payload: Payload;
+      },
+    ): Promise<{ eventId: string | number }>;
+  };
+  scrubber: { scrub(value: string): string };
+  /** Reports a scheduled wake's productivity back to its schedule row. */
+  markScheduleOutcome(scheduleId: string, productive: boolean): Promise<void>;
+  /** Runs one scheduled wakeup and reports whether it produced anything. */
+  runScheduledWake(input: {
+    agentId: string;
+    zoneId: string;
+    wakeReason: string;
+    tokenBudget: number;
+    kind: string;
+  }): Promise<{ productive: boolean }>;
+  /** Re-indexes available skills after a listing event. */
+  refreshSkillIndex(): Promise<{ indexed: number }>;
+}
+
+export interface DispatchOutcome {
+  readonly eventId: string | number;
+  readonly eventType: string;
+  readonly handled: boolean;
+  readonly detail?: string;
+}
+
+export class EventDispatcher {
+  constructor(private readonly deps: DispatcherDeps) {}
+
+  /** Consumes a claimed batch; each event is reported before it is marked done. */
+  async dispatchBatch(events: readonly QueuedEvent[]): Promise<DispatchOutcome[]> {
+    const outcomes: DispatchOutcome[] = [];
+    for (const event of events) {
+      outcomes.push(await this.dispatchOne(event));
+    }
+    return outcomes;
+  }
+
+  async dispatchOne(event: QueuedEvent): Promise<DispatchOutcome> {
+    try {
+      const detail = await this.route(event);
+      return {
+        eventId: event.eventId,
+        eventType: event.eventType,
+        handled: true,
+        ...(detail ? { detail } : {}),
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: this.deps.scrubber
+          .scrub(`${event.eventType} handling failed: ${reason}`)
+          .slice(0, 240),
+        eventId: event.eventId,
+      });
+      // Reported as unhandled so the caller can decide to retry or dead-letter.
+      return {
+        eventId: event.eventId,
+        eventType: event.eventType,
+        handled: false,
+        detail: reason.slice(0, 200),
+      };
+    }
+  }
+
+  private async route(event: QueuedEvent): Promise<string> {
+    switch (event.eventType) {
+      case 'TASK_DISPATCH':
+        return this.onTaskDispatch(event);
+      case 'QUOTA_RESTORED':
+        return this.onQuotaRestored(event);
+      case 'ZONE_SLOT_OPENED':
+        return this.onZoneSlotOpened(event);
+      case 'REVIEW_REQUEST':
+        return this.onReviewRequest(event);
+      case 'ZONE_JOB_FINISHED':
+        return this.onZoneJobFinished(event);
+      case 'USER_DIRECTIVE':
+        return this.onUserDirective(event);
+      case 'PERCEPTION_ALERT':
+        return this.onPerceptionAlert(event);
+      case 'SCHEDULE_DUE':
+        return this.onScheduleDue(event);
+      case 'SKILL_INDEX_REFRESH':
+        return this.onSkillIndexRefresh(event);
+      case 'NEXUS_CASCADE':
+        return this.onNexusCascade(event);
+      default:
+        // Unknown types are surfaced, never silently dropped.
+        this.deps.wsHub.publishVisual('EVENT_UNROUTED', {
+          eventType: event.eventType,
+          eventId: event.eventId,
+        });
+        return `unrouted event type: ${event.eventType}`;
+    }
+  }
+
+  private async onTaskDispatch(event: QueuedEvent): Promise<string> {
+    const taskId = String(event.payload['taskId'] ?? '');
+    if (!taskId) return 'missing taskId';
+    await this.deps.taskExecutor.runTask(taskId);
+    return `ran task ${taskId}`;
+  }
+
+  private async onQuotaRestored(event: QueuedEvent): Promise<string> {
+    // Quota restoration resumes whatever was parked on budget.
+    const agentId = event.targetAgentId ?? '';
+    const resumed = await this.deps.pool.query<{ task_id: string }>(
+      `SELECT task_id FROM tasks
+        WHERE status = 'QUEUED' AND assigned_agent_id = $1
+        ORDER BY priority DESC, created_at ASC LIMIT 1`,
+      [agentId],
+    );
+    const taskId = resumed.rows[0]?.task_id;
+    if (!taskId) return `no queued task for ${agentId}`;
+
+    await this.deps.eventQueue.enqueueEvent(this.deps.pool, {
+      eventType: 'TASK_DISPATCH',
+      targetAgentId: agentId,
+      priority: 100,
+      payload: { taskId, fromQuotaRestore: true },
+    });
+    return `resumed task ${taskId}`;
+  }
+
+  private async onZoneSlotOpened(event: QueuedEvent): Promise<string> {
+    const zoneId = String(event.payload['zoneId'] ?? '');
+    const agentId = event.targetAgentId ?? '';
+    const queued = await this.deps.pool.query<{ task_id: string }>(
+      `SELECT task_id FROM tasks
+        WHERE status = 'QUEUED' AND assigned_agent_id = $1
+          AND ($2 = '' OR target_zone_id = $2)
+        ORDER BY priority DESC, created_at ASC LIMIT 1`,
+      [agentId, zoneId],
+    );
+    const taskId = queued.rows[0]?.task_id;
+    if (!taskId) return `no queued task for ${agentId} in ${zoneId}`;
+
+    await this.deps.taskExecutor.runTask(taskId);
+    return `ran parked task ${taskId}`;
+  }
+
+  private async onReviewRequest(event: QueuedEvent): Promise<string> {
+    const taskId = String(event.payload['taskId'] ?? '');
+    if (!taskId) return 'missing taskId';
+    const outcome = await this.deps.reviewerRunner.runReview(taskId);
+    return `review ${outcome.verdict} -> ${outcome.status}`;
+  }
+
+  private async onZoneJobFinished(event: QueuedEvent): Promise<string> {
+    const kind = String(event.payload['kind'] ?? '');
+    const zoneId = String(event.payload['zoneId'] ?? '');
+
+    // An L2 heal restart: stop the zone, then requeue the task that needed it.
+    if (kind === 'HEAL_L2_RESTART') {
+      await this.deps.supervisor.stopZone(zoneId, 'STOPPED');
+      const taskId = String(event.payload['taskId'] ?? '');
+      if (taskId) {
+        await this.deps.pool.query(
+          "UPDATE tasks SET status = 'QUEUED' WHERE task_id = $1",
+          [taskId],
+        );
+        await this.deps.eventQueue.enqueueEvent(this.deps.pool, {
+          eventType: 'TASK_DISPATCH',
+          priority: 80,
+          payload: { taskId, fromL2Restart: true },
+        });
+      }
+      return `restarted zone ${zoneId}`;
+    }
+
+    // A background job finished: append its output and wake the owner task.
+    const taskId = String(event.payload['taskId'] ?? '');
+    const output = this.deps.scrubber.scrub(String(event.payload['output'] ?? ''));
+    if (taskId && output) {
+      await this.deps.pool.query(
+        `UPDATE task_checkpoints SET compacted_summary = COALESCE(compacted_summary, '') || $2
+          WHERE task_id = $1 AND step_seq = (
+            SELECT MAX(step_seq) FROM task_checkpoints WHERE task_id = $1
+          )`,
+        [taskId, `\n[async job output]\n${output.slice(0, 2000)}`],
+      );
+      await this.deps.eventQueue.enqueueEvent(this.deps.pool, {
+        eventType: 'TASK_DISPATCH',
+        priority: 70,
+        payload: { taskId, fromAsyncJob: true },
+      });
+      return `appended async output to ${taskId}`;
+    }
+    return 'no actionable payload';
+  }
+
+  private async onUserDirective(event: QueuedEvent): Promise<string> {
+    const agentId = event.targetAgentId ?? '';
+    const directiveText = this.deps.scrubber.scrub(
+      String(event.payload['directiveText'] ?? event.payload['text'] ?? ''),
+    );
+    if (!directiveText) return 'empty directive';
+
+    // An idle agent gets a high-priority task; a busy one keeps the directive in
+    // its checkpoint for the next step boundary.
+    const state = await this.deps.pool.query<{ lifecycle_state: string }>(
+      `SELECT lifecycle_state FROM agents WHERE agent_id = $1`,
+      [agentId],
+    );
+    const busy = state.rows[0]?.lifecycle_state === 'ACTIVE_STEP';
+
+    if (busy) {
+      await this.deps.pool.query(
+        `UPDATE task_checkpoints
+            SET pending_user_directives =
+                COALESCE(pending_user_directives, '[]'::jsonb) || $2::jsonb
+          WHERE task_id = $1 AND step_seq = (
+            SELECT MAX(step_seq) FROM task_checkpoints WHERE task_id = $1
+          )`,
+        [String(event.payload['taskId'] ?? ''), JSON.stringify([{ text: directiveText }])],
+      );
+      return 'queued directive for next step';
+    }
+
+    const inserted = await this.deps.pool.query<{ task_id: string }>(
+      `INSERT INTO tasks (title, target_zone_id, assigned_agent_id, status, priority, objective_spec)
+       SELECT $1, current_zone_id, agent_id, 'QUEUED', 100, $2::jsonb
+         FROM agents WHERE agent_id = $3
+       RETURNING task_id`,
+      [
+        `主人指令：${directiveText.slice(0, 60)}`,
+        JSON.stringify({ kind: 'USER_DIRECTIVE', directiveText }),
+        agentId,
+      ],
+    );
+    const taskId = inserted.rows[0]?.task_id;
+    if (!taskId) return 'agent not found';
+
+    await this.deps.taskExecutor.runTask(taskId);
+    return `created and ran directive task ${taskId}`;
+  }
+
+  private async onPerceptionAlert(event: QueuedEvent): Promise<string> {
+    const wrapped = String(event.payload['wrappedText'] ?? '');
+    const deviceId = String(event.payload['deviceId'] ?? '');
+    const category = String(event.payload['category'] ?? 'SENSOR');
+
+    // Record the wake so the sentinel's activity is visible, then let the
+    // perception rule engine (already run at ingest) own ledger creation.
+    await this.deps.pool.query(
+      `INSERT INTO agent_activation_logs
+         (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        'sentinel',
+        'SENTINEL',
+        'PERCEPTION_ALERT',
+        'zone.perception',
+        'ACTION',
+        this.deps.scrubber.scrub(`${deviceId}/${category}: ${wrapped}`).slice(0, 400),
+        'COMPLETED',
+      ],
+    );
+
+    this.deps.wsHub.publishVisual('PERCEPTION_ALERT_HANDLED', { deviceId, category });
+    return `logged perception alert from ${deviceId}`;
+  }
+
+  private async onScheduleDue(event: QueuedEvent): Promise<string> {
+    const scheduleId = String(event.payload['scheduleId'] ?? '');
+    const agentId = event.targetAgentId ?? '';
+    const zoneId = String(event.payload['zoneId'] ?? '');
+    const wakeReason = String(event.payload['wakeReason'] ?? 'scheduled wake');
+    const budget = Number(event.payload['perRunTokenBudget'] ?? 50_000);
+    const kind = String(event.payload['scheduleKind'] ?? 'AI_SELF_TIMER');
+
+    const result = await this.deps.runScheduledWake({
+      agentId,
+      zoneId,
+      wakeReason,
+      tokenBudget: budget,
+      kind,
+    });
+
+    // This is the only place that knows whether the wake produced anything, so
+    // it is the only place the no-op streak may be updated.
+    if (scheduleId) {
+      await this.deps.markScheduleOutcome(scheduleId, result.productive);
+    }
+    return `wake ${result.productive ? 'productive' : 'noop'}`;
+  }
+
+  private async onSkillIndexRefresh(_event: QueuedEvent): Promise<string> {
+    const refreshed = await this.deps.refreshSkillIndex();
+    await this.deps.pool.query(
+      `INSERT INTO agent_activation_logs
+         (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        'curator',
+        'CURATOR',
+        'SKILL_INDEX_REFRESH',
+        'zone.library',
+        'ACTION',
+        `indexed ${refreshed.indexed} skills`,
+        'COMPLETED',
+      ],
+    );
+    return `indexed ${refreshed.indexed} skills`;
+  }
+
+  private async onNexusCascade(event: QueuedEvent): Promise<string> {
+    const nodeId = String(event.payload['nodeId'] ?? '');
+    if (this.deps.nexus.probeNode) {
+      await this.deps.nexus.probeNode(nodeId);
+    }
+    this.deps.wsHub.publishVisual('CIRCUIT_TRAFFIC', {
+      roads: [{ roadKey: String(event.payload['roadKey'] ?? nodeId), intensity: 1 }],
+    });
+    return `cascaded ${nodeId}`;
+  }
+}

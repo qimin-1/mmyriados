@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
+import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 const SECRET_BYTES = 24;
@@ -26,6 +27,13 @@ const CreateCodeSchema = z.object({
   deviceType: DeviceTypeSchema,
   deviceLabel: z.string().trim().max(64).optional(),
 });
+
+/**
+ * Pairing is unauthenticated by necessity, so the code itself is the only
+ * secret: 15 failed attempts per IP per minute is far above a human mistyping an
+ * 8-character code and far below what guessing needs.
+ */
+const pairLimiter = new IpFailureRateLimiter();
 
 const PairSchema = z.object({
   pairingCode: z.string().trim().min(4).max(64),
@@ -71,6 +79,15 @@ export function registerEdgePairingRoutes(
 
   // Public: the device exchanges the code for its long-lived credential.
   app.post('/api/edge/pair', async (request, reply) => {
+    const sourceIp = clientIpFor(request, false);
+    const decision = pairLimiter.check(sourceIp);
+    if (!decision.allowed) {
+      return reply
+        .code(429)
+        .header('Retry-After', String(decision.retryAfterSec ?? 60))
+        .send({ error: 'RATE_LIMITED', message: 'Too many failed pairing attempts' });
+    }
+
     const parsed = PairSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
@@ -92,6 +109,9 @@ export function registerEdgePairingRoutes(
       );
       if (row.rowCount === 0) {
         await client.query('ROLLBACK');
+        // Count the attempt *after* the rollback so a failed pairing never holds
+        // the transaction open while the limiter bookkeeping runs.
+        pairLimiter.recordFailure(sourceIp);
         return reply.code(404).send({ error: 'INVALID_OR_EXPIRED_CODE' });
       }
       if (row.rows[0]!.device_type !== parsed.data.deviceType) {
@@ -119,6 +139,7 @@ export function registerEdgePairingRoutes(
       await client.query('COMMIT');
 
       // Returned exactly once; only the hash is persisted.
+      pairLimiter.recordSuccess(sourceIp);
       return reply.code(201).send({
         ok: true,
         deviceId: parsed.data.deviceId,

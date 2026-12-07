@@ -63,6 +63,16 @@ async function decideTask(
   }
 }
 
+const CreateTaskSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  targetZoneId: z.string().trim().min(1).max(64),
+  assignedAgentId: z.string().trim().min(1).max(64),
+  reviewerAgentId: z.string().trim().min(1).max(64).nullable().optional(),
+  priority: z.number().int().min(0).max(100).optional(),
+  objectiveSpec: z.record(z.string(), z.unknown()).optional(),
+  virtualTokenLimit: z.number().int().positive().optional(),
+});
+
 export function registerOperationsRoutes(
   app: FastifyInstance,
   ctx: TownServerContext,
@@ -95,6 +105,62 @@ export function registerOperationsRoutes(
   });
 
   // ---- self-healing (spec 7.1) ------------------------------------------
+  /**
+   * Creates a task and dispatches it immediately.
+   *
+   * One call does both because a created-but-undispatched task is a trap: it sits
+   * in QUEUED forever and looks like a hang.
+   */
+  app.post('/api/tasks', async (request, reply) => {
+    const parsed = CreateTaskSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const created = await ctx.pool.query<{ task_id: string }>(
+      `INSERT INTO tasks
+         (title, target_zone_id, assigned_agent_id, reviewer_agent_id, status,
+          priority, objective_spec, virtual_token_limit)
+       VALUES ($1, $2, $3, $4, 'QUEUED', $5, $6::jsonb, $7)
+       RETURNING task_id`,
+      [
+        parsed.data.title,
+        parsed.data.targetZoneId,
+        parsed.data.assignedAgentId,
+        parsed.data.reviewerAgentId ?? null,
+        parsed.data.priority ?? 50,
+        JSON.stringify(parsed.data.objectiveSpec ?? {}),
+        parsed.data.virtualTokenLimit ?? 200_000,
+      ],
+    );
+    const taskId = created.rows[0]!.task_id;
+
+    await ctx.eventQueue.enqueueEvent(ctx.pool, {
+      eventType: 'TASK_DISPATCH',
+      targetAgentId: parsed.data.assignedAgentId,
+      priority: 100,
+      urgent: true,
+      payload: { taskId },
+    });
+
+    return reply.code(201).send({ ok: true, taskId });
+  });
+
+  /** Reads one task; used by tests and by the console after a dispatch. */
+  app.get('/api/tasks/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const res = await ctx.pool.query(
+      `SELECT task_id, title, status, target_zone_id, assigned_agent_id,
+              reviewer_agent_id, rework_count, tokens_consumed, created_at, completed_at
+         FROM tasks WHERE task_id = $1`,
+      [id],
+    );
+    if (res.rows.length === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND' });
+    }
+    return { task: res.rows[0] };
+  });
+
   app.post('/api/tasks/:id/heal', async (request) => {
     const { id } = request.params as { id: string };
     const outcome = await ctx.selfHealing.heal(id);

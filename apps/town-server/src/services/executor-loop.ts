@@ -1,0 +1,173 @@
+/**
+ * Task executor, tool-loop half.
+ *
+ * One dispatch runs up to MAX_STEPS model turns; each turn may call real tools.
+ *
+ * This module holds only control flow: which hop, whether to continue, when to
+ * stop. Context, messages, tool execution and settlement are all supplied as
+ * functions, so the loop can be driven with fakes and carries no storage logic.
+ */
+import type { ChatMessage, ToolDefinition } from '@ai-town/model-router';
+import type { AgentRole } from '@ai-town/shared-types';
+
+import type { AgentIdentityRow, TaskIdentityRow } from './task-executor-repo.js';
+import { executeToolCall, type CallDeps } from './executor-call.js';
+import type { ContextInput } from './executor-context.js';
+import { MAX_TOOL_OUTPUT, readHopResponse, type ToolCallLike } from './executor-hop.js';
+import { assistantTurn, systemTurn, toolResultTurn, userTurn } from './executor-messages.js';
+import { KERNEL_TOOL_DEFINITIONS } from './kernel-tools.js';
+import { canCallTool } from './tool-rbac.js';
+import { stepCeilingSummary, stepStageLabel } from './task-executor-support.js';
+
+/** Hard ceiling on tool round trips (spec 2.3 hop-depth discipline). */
+const MAX_STEPS = 8;
+/** Default completion budget per hop. */
+const MAX_TOKENS_PER_HOP = 800;
+
+export interface LoopOutcome {
+  readonly replyText: string;
+  readonly tokensUsed: number;
+  readonly suspended: boolean;
+}
+
+export interface LoopDeps {
+  /** Reads a zone's declared business tools; supplied by the caller. */
+  loadZoneTools: (zoneId: string) => Promise<ToolDefinition[]>;
+  /** Builds the six context slots for one step. */
+  loadContext: (input: ContextInput) => Promise<{ systemPromptMessages: readonly string[] }>;
+  modelRouter: {
+    chatCompletion(input: {
+      routingTag?: string;
+      messages: ChatMessage[];
+      maxTokens?: number;
+      quotaContext?: Record<string, unknown>;
+    }): Promise<{
+      message: { content: string | null; tool_calls?: ToolCallLike[]; reasoning_content?: string };
+      usage: { totalTokens: number };
+    }>;
+  };
+  dispatcher: CallDeps['dispatcher'];
+  scrubber: CallDeps['scrubber'];
+  isEmergencyStopped: () => boolean;
+  publishPulse: (item: { kind: 'THINKING' | 'TRAFFIC' | 'MATRIX'; data: Record<string, unknown> }) => void;
+  publishVisual: (kind: string, frame: Record<string, unknown>) => void;
+  settle: (input: {
+    replyText: string;
+    tokensUsed: number;
+    agentRole: string;
+  }) => Promise<void>;
+  ownerTimezone?: string;
+}
+
+export async function runToolLoop(
+  deps: LoopDeps,
+  task: TaskIdentityRow,
+  agent: AgentIdentityRow,
+): Promise<LoopOutcome> {
+  const objective = deps.scrubber.scrub(JSON.stringify(task.objective_spec).slice(0, 1200));
+
+  const kernel: ToolDefinition[] = [];
+  for (const def of KERNEL_TOOL_DEFINITIONS) {
+    if (canCallTool(agent.role as AgentRole, def.function.name)) kernel.push(def);
+  }
+  const zoneTools = await deps.loadZoneTools(task.target_zone_id);
+  const tools: ToolDefinition[] = [...kernel, ...zoneTools];
+
+  const context = await deps.loadContext({
+    pool: undefined as never,
+    agentId: agent.agent_id,
+    role: agent.role,
+    zoneId: task.target_zone_id,
+    taskId: task.task_id,
+    objective,
+    tools,
+    ...(deps.ownerTimezone ? { ownerTimezone: deps.ownerTimezone } : {}),
+  });
+
+  const messages: ChatMessage[] = [];
+  for (const slot of context.systemPromptMessages) {
+    messages.push(systemTurn(slot));
+  }
+  messages.push(userTurn(objective));
+
+  let tokensUsed = 0;
+  let replyText = '';
+
+  for (let step = 0; step < MAX_STEPS; step += 1) {
+    if (deps.isEmergencyStopped()) break;
+
+    deps.publishPulse({
+      kind: 'THINKING' as const,
+      data: {
+        agentId: agent.agent_id,
+        zoneId: task.target_zone_id,
+        stageText: step === 0 ? '执行工单中' : stepStageLabel(step),
+        reasoningTokensDelta: 0,
+        rateTps: 0,
+      },
+    });
+
+    const raw = await deps.modelRouter.chatCompletion({
+      routingTag: agent.routing_tag,
+      messages,
+      maxTokens: MAX_TOKENS_PER_HOP,
+      quotaContext: {
+        zoneId: task.target_zone_id,
+        agentId: agent.agent_id,
+        taskId: task.task_id,
+        isSystemOverhead: false,
+      },
+    });
+
+    // Seed the recovered call ids with task+step so they are stable per hop.
+    const hop = readHopResponse(raw, `${task.task_id}-s${step}`);
+    tokensUsed += hop.tokens;
+
+    if (hop.toolCalls.length === 0) {
+      replyText = deps.scrubber.scrub(hop.content);
+      break;
+    }
+
+    // Preserve the assistant turn verbatim, including reasoning: dropping the
+    // trace between hops makes some providers reject the next turn.
+    messages.push(assistantTurn(hop.content, hop.toolCalls, hop.reasoning));
+
+    let suspended = false;
+    for (const call of hop.toolCalls) {
+      const outcome = await executeToolCall({ dispatcher: deps.dispatcher, scrubber: deps.scrubber }, call, {
+        zoneId: task.target_zone_id,
+        agentId: agent.agent_id,
+        taskId: task.task_id,
+        role: agent.role as AgentRole,
+      });
+
+      // Orb only for real execution: an errored or no-op tool reports none.
+      if (outcome.orbType) {
+        deps.publishVisual('ENERGY_ORB_FIRED', {
+          orbType: outcome.orbType,
+          fromZoneId: task.target_zone_id,
+          toZoneId: task.target_zone_id,
+          label: call.function.name,
+        });
+      }
+
+      const visible = outcome.content.slice(0, MAX_TOOL_OUTPUT);
+      messages.push(toolResultTurn(call.id, call.function.name, visible));
+
+      if (outcome.suspendTask) {
+        suspended = true;
+        break;
+      }
+    }
+
+    if (suspended) {
+      return { replyText, tokensUsed, suspended: true };
+    }
+  }
+
+  // A loop that exhausted its steps still owes the reviewer a summary.
+  if (!replyText) replyText = stepCeilingSummary(MAX_STEPS);
+
+  await deps.settle({ replyText, tokensUsed, agentRole: agent.role });
+  return { replyText, tokensUsed, suspended: false };
+}

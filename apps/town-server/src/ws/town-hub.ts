@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EdgeFrameSchema, type WsChannel, type WsEnvelope } from '@ai-town/shared-types';
 import { hashToken } from '@ai-town/vault-security';
 import type { FastifyInstance } from 'fastify';
@@ -203,6 +204,30 @@ export class TownWebSocketHub {
     return envelope;
   }
 
+
+  /**
+   * True when the token is a valid `<deviceId>:<clientSecret>` for a PAIRED
+   * edge device. Read-only access only: this credential cannot reach any
+   * mutation route, it only opens the visual/pulse socket.
+   */
+  private async verifyEdgeDeviceCredential(token: string): Promise<boolean> {
+    const separator = token.indexOf(':');
+    if (separator <= 0) return false;
+
+    const deviceId = token.slice(0, separator);
+    const secret = token.slice(separator + 1);
+    if (!deviceId || !secret) return false;
+
+    // Same hash the pairing route stored; never compare raw secrets.
+    const res = await this.ctx.pool.query(
+      `SELECT 1 FROM edge_pairing_tokens
+        WHERE device_id = $1 AND status = 'PAIRED' AND client_secret_hash = $2
+        LIMIT 1`,
+      [deviceId, createHash('sha256').update(secret).digest('hex')],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async buildWorldSnapshot(): Promise<Record<string, unknown>> {
     const [zonesRes, agentsRes, leasesRes] = await Promise.all([
       this.ctx.pool.query(
@@ -247,10 +272,16 @@ export class TownWebSocketHub {
         return;
       }
 
+      // Two credential kinds are accepted here. An owner session (web console)
+      // or a paired device credential `deviceId:clientSecret` — a phone has no
+      // session and must not need one baked into its APK at build time.
       const user = await verifySessionToken(this.ctx, rawToken);
       if (!user) {
-        socket.close(4001, 'Invalid or expired token');
-        return;
+        const isDevice = await this.verifyEdgeDeviceCredential(rawToken);
+        if (!isDevice) {
+          socket.close(4001, 'Invalid or expired token');
+          return;
+        }
       }
 
       const clientKind: TownClientKind =

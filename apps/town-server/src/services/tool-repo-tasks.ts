@@ -1,0 +1,108 @@
+/**
+ * Repository for task, schedule and archive access used by the tool dispatcher.
+ *
+ * Statements are inline literals with positional placeholders; every value is
+ * bound in the second argument to `query()`.
+ */
+import type { Pool } from 'pg';
+
+export interface TaskInsertInput {
+  readonly title: string;
+  readonly targetZoneId: string;
+  readonly assignedAgentId: string | null;
+  readonly priority: number;
+  readonly objectiveSpec: Record<string, unknown>;
+}
+
+export interface ScheduleInsertInput {
+  readonly creatorAgentId: string;
+  readonly targetAgentId: string;
+  readonly zoneId: string;
+  readonly triggerMode: string;
+  readonly cronExpr: string | null;
+  readonly baseIntervalSec: number | null;
+  readonly wakeReason: string;
+  readonly maxRuns: number | null;
+  readonly perRunTokenBudget: number;
+  readonly nextRunAt: Date;
+}
+
+export async function insertTask(pool: Pool, input: TaskInsertInput): Promise<string> {
+  const res = await pool.query(
+    'INSERT INTO tasks (title, target_zone_id, assigned_agent_id, status, priority, objective_spec) VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING task_id',
+    [
+      input.title,
+      input.targetZoneId,
+      input.assignedAgentId,
+      'QUEUED',
+      input.priority,
+      JSON.stringify(input.objectiveSpec),
+    ],
+  );
+  return String(res.rows[0]!['task_id']);
+}
+
+export async function insertSchedule(pool: Pool, input: ScheduleInsertInput): Promise<string> {
+  const res = await pool.query(
+    'INSERT INTO agent_schedules (schedule_kind, creator_agent_id, target_agent_id, zone_id, trigger_mode, cron_expr, base_interval_sec, wake_reason, max_runs, per_run_token_budget, next_run_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING schedule_id',
+    [
+      'AI_SELF_TIMER',
+      input.creatorAgentId,
+      input.targetAgentId,
+      input.zoneId,
+      input.triggerMode,
+      input.cronExpr,
+      input.baseIntervalSec,
+      input.wakeReason,
+      input.maxRuns,
+      input.perRunTokenBudget,
+      input.nextRunAt,
+    ],
+  );
+  return String(res.rows[0]!['schedule_id']);
+}
+
+export async function disableSchedule(pool: Pool, scheduleId: string): Promise<boolean> {
+  const res = await pool.query(
+    'UPDATE agent_schedules SET enabled = FALSE WHERE schedule_id = $1 RETURNING schedule_id',
+    [scheduleId],
+  );
+  return (res.rowCount ?? 0) > 0;
+}
+
+export async function listMySchedules(
+  pool: Pool,
+  agentId: string,
+): Promise<Array<Record<string, unknown>>> {
+  const res = await pool.query(
+    'SELECT schedule_id, schedule_kind, target_agent_id, cron_expr, next_run_at, enabled FROM agent_schedules WHERE creator_agent_id = $1 OR target_agent_id = $1 ORDER BY next_run_at ASC LIMIT 20',
+    [agentId],
+  );
+  return res.rows;
+}
+
+export async function archiveChildren(
+  pool: Pool,
+  parentId: string,
+): Promise<Array<Record<string, unknown>>> {
+  const res = await pool.query(
+    'SELECT dossier_id, title, level_depth, dossier_type FROM archive_dossier_nodes WHERE parent_dossier_id = $1 ORDER BY created_at DESC LIMIT 30',
+    [parentId],
+  );
+  return res.rows;
+}
+
+export async function archiveRoots(pool: Pool): Promise<Array<Record<string, unknown>>> {
+  const res = await pool.query(
+    'SELECT dossier_id, title, level_depth, dossier_type FROM archive_dossier_nodes WHERE parent_dossier_id IS NULL ORDER BY created_at DESC LIMIT 30',
+  );
+  return res.rows;
+}
+
+export async function taskSnapshot(pool: Pool, taskId: string): Promise<Record<string, unknown>> {
+  const res = await pool.query(
+    'SELECT task_id, status, tokens_consumed FROM tasks WHERE task_id = $1',
+    [taskId],
+  );
+  return res.rows[0] ?? {};
+}

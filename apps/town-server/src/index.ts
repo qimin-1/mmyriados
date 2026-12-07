@@ -5,6 +5,11 @@ import path from 'node:path';
 import { buildTownApp } from './app.js';
 import { createTownServerContext } from './context.js';
 import { TaskExecutor } from './services/task-executor.js';
+import { AgentToolDispatcher } from './services/agent-tool-dispatcher.js';
+import { EventDispatcher } from './services/event-dispatcher.js';
+import { recoverStrandedReviews } from './services/review-recovery.js';
+import { ReviewerRunner } from './services/reviewer-runner.js';
+import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
@@ -32,6 +37,7 @@ async function main(): Promise<void> {
 
   await seedMunicipalTown(pool, ctx.configStore);
 
+  // Owned by the context: the foundry routes need it, the executor no longer does.
   const foundryOrchestrator = new FoundryOrchestrator({
     pool,
     wsHub: ctx.wsHub,
@@ -53,13 +59,34 @@ async function main(): Promise<void> {
     roundTimeoutMs: 300_000,
   });
 
+  (ctx as { foundryOrchestrator?: unknown }).foundryOrchestrator = foundryOrchestrator;
+
+  // Tool execution and per-agent abort control. The dispatcher holds no SQL:
+  // each tool call goes through a typed repository function.
+  const activeAbortControllers = new Map<string, AbortController>();
+
+  const dispatcher = new AgentToolDispatcher({
+    pool,
+    scrubber: ctx.scrubber,
+    dataDir: ctx.dataDir,
+    gateway: ctx.gateway,
+    depot: ctx.depot,
+    supervisor: ctx.supervisor,
+    workspaceRoot: path.join(ctx.dataDir, 'zones-workspaces'),
+  });
+
   const taskExecutor = new TaskExecutor({
     pool,
+    dispatcher,
+    gateway: ctx.gateway,
     modelRouter: ctx.modelRouter,
+    factExtractor: ctx.factExtractor,
+    selfHealing: ctx.selfHealing as { heal(taskId: string): Promise<unknown> },
     wsHub: ctx.wsHub,
+    eventQueue: ctx.eventQueue,
     scrubber: ctx.scrubber,
     isEmergencyStopped: () => ctx.emergencyStopped,
-    foundryOrchestrator,
+    activeAbortControllers,
     ownerTimezone: String(
       await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
     ),
@@ -183,8 +210,62 @@ async function main(): Promise<void> {
     console.error('[recovery] orphan recovery failed', err);
   }
 
+  // Closes VERIFY_PENDING with a real INSPECTION probe and HMAC verdict.
+  const reviewerRunner = new ReviewerRunner({
+    pool,
+    hmacSecret: ctx.hmacSecret,
+    maxManagerReworks: 3,
+    gateway: ctx.gateway as never,
+    modelRouter: ctx.modelRouter as never,
+    scrubber: ctx.scrubber,
+    wsHub: ctx.wsHub as never,
+    selfHeal: async (taskId: string) => {
+      await ctx.selfHealing.heal(taskId);
+    },
+  });
+
+  // Every event type is routed explicitly; unknown types are reported, not dropped.
+  const eventDispatcher = new EventDispatcher({
+    pool,
+    taskExecutor,
+    reviewerRunner,
+    supervisor: ctx.supervisor as never,
+    nexus: ctx.nexus as never,
+    wsHub: ctx.wsHub,
+    eventQueue: ctx.eventQueue,
+    scrubber: ctx.scrubber,
+    markScheduleOutcome: async (scheduleId: string, productive: boolean) => {
+      await markScheduleOutcome(pool, scheduleId, productive);
+    },
+    runScheduledWake: async (input) =>
+      runScheduledWake(
+        {
+          pool,
+          wsHub: ctx.wsHub,
+          scrubber: ctx.scrubber,
+          modelRouter: ctx.modelRouter as never,
+        },
+        input,
+      ),
+    refreshSkillIndex: async () => {
+      const indexed = ctx.skillHunt ? await ctx.skillHunt.huntNow() : { indexed: 0 };
+      return { indexed: indexed.indexed };
+    },
+  });
+
+  // Spec 2.3 + WP-02 #5: re-dispatch every task left in VERIFY_PENDING so the
+  // backlog reaches zero instead of ageing forever.
+  try {
+    const recovered = await recoverStrandedReviews(pool, ctx.eventQueue);
+    if (recovered > 0) {
+      console.log(`[recovery] re-dispatched ${recovered} stranded review(s)`);
+    }
+  } catch (err) {
+    console.error('[recovery] stranded review recovery failed', err);
+  }
+
   await ctx.eventQueue.start(pool, async (events) => {
-    await taskExecutor.handleBatch(events);
+    await eventDispatcher.dispatchBatch(events as never);
     for (const ev of events) {
       await ctx.eventQueue.markDone(pool, ev.eventId);
     }

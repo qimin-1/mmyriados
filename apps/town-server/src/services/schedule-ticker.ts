@@ -193,11 +193,13 @@ export class ScheduleTicker {
       return;
     }
 
+    // The noop streak is owned by the event consumer, which is the only place
+    // that knows whether a wake produced anything. Clearing it here is what kept
+    // the backoff factor pinned at 1; this statement must not touch it.
     await client.query(
       `UPDATE agent_schedules
           SET runs_completed = $2,
               current_backoff_factor = $3,
-              consecutive_noop_runs = 0,
               next_run_at = $4,
               last_run_at = NOW()
         WHERE schedule_id = $1`,

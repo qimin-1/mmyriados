@@ -21,6 +21,9 @@ const EXEMPT_EXACT_PATHS = new Set<string>([
   '/api/health',
   '/api/auth/setup',
   '/api/auth/login',
+  // Pairing is the one call an unpaired device must be able to make: it has no
+  // session by definition. The short code plus IP rate limiting is the guard.
+  '/api/edge/pair',
 ]);
 
 export function extractSessionToken(request: FastifyRequest): string | null {

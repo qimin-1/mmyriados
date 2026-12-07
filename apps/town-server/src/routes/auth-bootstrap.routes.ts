@@ -7,8 +7,16 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { SESSION_COOKIE_NAME } from '../auth-hook.js';
 import type { TownServerContext } from '../context.js';
+import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Login is the other unauthenticated route. Failures are counted per source IP;
+ * a successful login clears the counter so an owner who mistyped once is not
+ * penalised for the rest of the window.
+ */
+const loginLimiter = new IpFailureRateLimiter();
 
 const CredentialsSchema = z.object({
   username: z.string().trim().min(1).max(64),
@@ -134,6 +142,15 @@ export function registerAuthBootstrapRoutes(
   });
 
   app.post('/api/auth/login', async (request, reply) => {
+    const sourceIp = clientIpFor(request, false);
+    const decision = loginLimiter.check(sourceIp);
+    if (!decision.allowed) {
+      return reply
+        .code(429)
+        .header('Retry-After', String(decision.retryAfterSec ?? 60))
+        .send({ error: 'RATE_LIMITED', message: 'Too many failed login attempts' });
+    }
+
     const ip = request.ip || 'unknown';
     const now = Date.now();
     const attempt = loginAttempts.get(ip);
@@ -164,10 +181,12 @@ export function registerAuthBootstrapRoutes(
     if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
       const nextCount = attempt && attempt.resetAt > now ? attempt.count + 1 : 1;
       loginAttempts.set(ip, { count: nextCount, resetAt: now + 60_000 });
+      loginLimiter.recordFailure(sourceIp);
       return reply.code(401).send({ error: 'INVALID_CREDENTIALS', message: 'Invalid username or password' });
     }
 
     loginAttempts.delete(ip);
+    loginLimiter.recordSuccess(sourceIp);
     const { token, tokenHash } = createSessionToken();
     const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86_400_000);
     await ctx.pool.query(

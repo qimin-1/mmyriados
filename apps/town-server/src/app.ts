@@ -22,6 +22,37 @@ export interface BuildTownAppOptions {
   readonly logger?: boolean;
 }
 
+/**
+ * Which browser origins may hold a credentialed session.
+ *
+ * Allowed: no Origin at all (native app, CLI, same-origin navigation), loopback,
+ * RFC1918 LAN hosts, and anything explicitly listed in TOWN_ALLOWED_ORIGINS.
+ * Everything else is refused, because the session cookie travels with the call.
+ */
+function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+
+  const allowlist = (process.env['TOWN_ALLOWED_ORIGINS'] ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (allowlist.includes(origin)) return true;
+
+  let host: string;
+  try {
+    host = new URL(origin).hostname;
+  } catch {
+    return false;
+  }
+
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+
+  return false;
+}
+
 export async function buildTownApp(
   ctx: TownServerContext,
   options: BuildTownAppOptions = {},
@@ -36,7 +67,16 @@ export async function buildTownApp(
   });
 
   await app.register(fastifyCors, {
-    origin: true,
+    // Reflect only same-site / private-LAN origins. `origin: true` would echo
+    // any caller, and this API authenticates with a cookie, so that is a CSRF
+    // surface rather than a convenience.
+    origin: (origin, callback) => {
+      if (isAllowedCorsOrigin(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
     credentials: true,
   });
 

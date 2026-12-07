@@ -1,0 +1,251 @@
+/**
+ * Persistence for the task executor's own lifecycle transitions.
+ *
+ * The executor owns slot lifecycle, so it needs its own statements; they live
+ * here so the executor holds none. Statements are inline literals with positional
+ * placeholders and every value is bound.
+ */
+import type { Pool } from 'pg';
+
+export interface TaskIdentityRow {
+  task_id: string;
+  title: string;
+  target_zone_id: string;
+  assigned_agent_id: string | null;
+  reviewer_agent_id: string | null;
+  status: string;
+  objective_spec: Record<string, unknown>;
+  virtual_token_limit: string | number;
+  rework_count: number;
+}
+
+export interface AgentIdentityRow {
+  agent_id: string;
+  display_name: string;
+  role: string;
+  current_zone_id: string;
+  home_zone_id: string;
+  routing_tag: string;
+}
+
+export async function loadTask(pool: Pool, taskId: string): Promise<TaskIdentityRow | null> {
+  const res = await pool.query(
+    'SELECT task_id, title, target_zone_id, assigned_agent_id, reviewer_agent_id, status, objective_spec, virtual_token_limit, rework_count FROM tasks WHERE task_id = $1',
+    [taskId],
+  );
+  return (res.rows[0] as TaskIdentityRow | undefined) ?? null;
+}
+
+export async function loadAgent(pool: Pool, agentId: string): Promise<AgentIdentityRow | null> {
+  const res = await pool.query(
+    'SELECT agent_id, display_name, role, current_zone_id, home_zone_id, routing_tag FROM agents WHERE agent_id = $1',
+    [agentId],
+  );
+  return (res.rows[0] as AgentIdentityRow | undefined) ?? null;
+}
+
+export async function zoneStatus(pool: Pool, zoneId: string): Promise<string | null> {
+  const res = await pool.query('SELECT runtime_status FROM zones WHERE zone_id = $1', [zoneId]);
+  return res.rows[0] ? String(res.rows[0]['runtime_status']) : null;
+}
+
+export async function parkTaskAtDoor(pool: Pool, taskId: string): Promise<void> {
+  await pool.query('UPDATE tasks SET status = $2 WHERE task_id = $1', [taskId, 'QUEUED']);
+}
+
+export async function markAgentWaiting(
+  pool: Pool,
+  agentId: string,
+  zoneId: string,
+): Promise<void> {
+  await pool.query(
+    'UPDATE agents SET lifecycle_state = $2, waiting_for_zone_id = $3, queued_since = NOW(), pinned_zone_id = $3 WHERE agent_id = $1',
+    [agentId, 'DISPATCHED', zoneId],
+  );
+}
+
+export async function claimTask(pool: Pool, taskId: string): Promise<void> {
+  await pool.query('UPDATE tasks SET status = $2 WHERE task_id = $1', [taskId, 'RUNNING']);
+}
+
+export async function enterZone(
+  pool: Pool,
+  agentId: string,
+  zoneId: string,
+  taskId: string,
+): Promise<void> {
+  await pool.query(
+    'UPDATE agents SET current_zone_id = $2, pinned_zone_id = $2, lifecycle_state = $3, active_task_id = $4, last_active_at = NOW() WHERE agent_id = $1',
+    [agentId, zoneId, 'ACTIVE_STEP', taskId],
+  );
+}
+
+export async function heartbeatLease(pool: Pool, leaseId: string): Promise<void> {
+  await pool.query(
+    "UPDATE zone_leases SET last_heartbeat_at = NOW(), expires_at = NOW() + INTERVAL '45 seconds' WHERE lease_id = $1 AND released_at IS NULL",
+    [leaseId],
+  );
+}
+
+export async function settleTask(
+  pool: Pool,
+  taskId: string,
+  tokensUsed: number,
+): Promise<void> {
+  await pool.query(
+    'UPDATE tasks SET status = $2, tokens_consumed = tokens_consumed + $3 WHERE task_id = $1',
+    [taskId, 'VERIFY_PENDING', tokensUsed],
+  );
+}
+
+export async function markAgentVerifyPending(pool: Pool, agentId: string): Promise<void> {
+  await pool.query(
+    'UPDATE agents SET lifecycle_state = $2, last_active_at = NOW() WHERE agent_id = $1',
+    [agentId, 'VERIFY_PENDING'],
+  );
+}
+
+export async function upsertCheckpoint(
+  pool: Pool,
+  taskId: string,
+  stepSeq: number,
+  summary: string,
+  idempotencyKey: string,
+): Promise<void> {
+  // task_checkpoints is keyed by task_id alone; last_step_idempotency is NOT NULL.
+  await pool.query(
+    'INSERT INTO task_checkpoints (task_id, step_seq, last_step_idempotency, compacted_summary) VALUES ($1, $2, $3::uuid, $4) ON CONFLICT (task_id) DO UPDATE SET step_seq = EXCLUDED.step_seq, last_step_idempotency = EXCLUDED.last_step_idempotency, compacted_summary = EXCLUDED.compacted_summary, updated_at = NOW()',
+    [taskId, stepSeq, idempotencyKey, summary],
+  );
+}
+
+export async function logActivation(
+  pool: Pool,
+  agentId: string,
+  taskId: string,
+  summary: string,
+  context: { agentRole: string; zoneId: string },
+): Promise<void> {
+  // Real columns: wakeup_source (not activation_kind), plus agent_role / zone_id /
+  // plane / summary_text, which are all NOT NULL.
+  await pool.query(
+    'INSERT INTO agent_activation_logs (agent_id, agent_role, wakeup_source, zone_id, plane, task_id, summary_text, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+    [
+      agentId,
+      context.agentRole,
+      'TASK_STEP',
+      context.zoneId,
+      'ACTION',
+      taskId,
+      summary,
+      'COMPLETED',
+    ],
+  );
+}
+
+export async function completeTask(pool: Pool, taskId: string): Promise<void> {
+  await pool.query(
+    'UPDATE tasks SET status = $2, completed_at = NOW() WHERE task_id = $1',
+    [taskId, 'COMPLETED'],
+  );
+}
+
+export async function releaseAgent(pool: Pool, agentId: string): Promise<void> {
+  await pool.query(
+    'UPDATE agents SET lifecycle_state = $2, pinned_zone_id = NULL, active_task_id = NULL, current_zone_id = home_zone_id WHERE agent_id = $1',
+    [agentId, 'IDLE'],
+  );
+}
+
+export async function nextQueuedTaskFor(
+  pool: Pool,
+  agentId: string,
+  zoneId: string,
+): Promise<string | null> {
+  const res = await pool.query(
+    'SELECT task_id FROM tasks WHERE assigned_agent_id = $1 AND status = $2 AND target_zone_id = $3 ORDER BY priority DESC, created_at ASC LIMIT 1',
+    [agentId, 'QUEUED', zoneId],
+  );
+  return res.rows[0] ? String(res.rows[0]['task_id']) : null;
+}
+
+export async function coreMemoryBlocksFor(
+  pool: Pool,
+  agentId: string,
+): Promise<Array<{ block_label: string; block_content: string; max_tokens: number }>> {
+  const res = await pool.query(
+    'SELECT block_label, block_content, max_tokens FROM agent_core_memory_blocks WHERE agent_id = $1 ORDER BY block_label ASC',
+    [agentId],
+  );
+  return res.rows as Array<{ block_label: string; block_content: string; max_tokens: number }>;
+}
+
+export async function playbooksForZone(
+  pool: Pool,
+  zoneId: string,
+): Promise<
+  Array<{
+    playbook_id: string;
+    when_scenario: string;
+    pitfall_warning: string;
+    proven_solution: string;
+    confidence_score: string | number;
+    is_pinned_iron_law: boolean;
+  }>
+> {
+  const res = await pool.query(
+    "SELECT playbook_id, when_scenario, pitfall_warning, proven_solution, confidence_score, is_pinned_iron_law FROM experience_playbooks WHERE scope_zone_id = $1 AND status = $2 ORDER BY is_pinned_iron_law DESC, confidence_score DESC LIMIT 20",
+    [zoneId, 'ACTIVE'],
+  );
+  return res.rows as Array<{
+    playbook_id: string;
+    when_scenario: string;
+    pitfall_warning: string;
+    proven_solution: string;
+    confidence_score: string | number;
+    is_pinned_iron_law: boolean;
+  }>;
+}
+
+export async function verifiedSkills(
+  pool: Pool,
+  limit = 2,
+): Promise<Array<{ skill_id: string; display_name: string; full_skill_markdown: string }>> {
+  const res = await pool.query(
+    'SELECT skill_id, display_name, full_skill_markdown FROM skills_arsenal WHERE security_scan_state = $1 ORDER BY borrowed_count DESC LIMIT $2',
+    ['VERIFIED_SAFE', limit],
+  );
+  return res.rows as Array<{
+    skill_id: string;
+    display_name: string;
+    full_skill_markdown: string;
+  }>;
+}
+
+export async function latestCheckpoint(
+  pool: Pool,
+  taskId: string,
+): Promise<{ compacted_summary: string | null; pending_user_directives: unknown } | null> {
+  const res = await pool.query(
+    'SELECT compacted_summary, pending_user_directives FROM task_checkpoints WHERE task_id = $1 ORDER BY step_seq DESC LIMIT 1',
+    [taskId],
+  );
+  return (
+    (res.rows[0] as
+      | { compacted_summary: string | null; pending_user_directives: unknown }
+      | undefined) ?? null
+  );
+}
+
+export async function rolePrompt(pool: Pool, templateKey: string): Promise<string | null> {
+  const res = await pool.query(
+    'SELECT active_prompt_text FROM prompt_templates WHERE template_key = $1 ORDER BY updated_at DESC LIMIT 1',
+    [templateKey],
+  );
+  return res.rows[0] ? String(res.rows[0]['active_prompt_text']) : null;
+}
+
+export async function zoneUiSchema(pool: Pool, zoneId: string): Promise<unknown> {
+  const res = await pool.query('SELECT ui_schema_json FROM zones WHERE zone_id = $1', [zoneId]);
+  return res.rows[0] ? res.rows[0]['ui_schema_json'] : null;
+}

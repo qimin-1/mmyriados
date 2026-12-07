@@ -4,6 +4,7 @@ import type {
   ToolChoice,
   ToolDefinition,
 } from './types.js';
+import { normalizeEndpointBaseUrl } from './normalize-base-url.js';
 
 export interface BuiltChatHttpRequest {
   path: string;
@@ -16,7 +17,10 @@ export function resolveProtocolUrl(
   protocol: ProtocolType,
   subPath: string,
 ): string {
-  const clean = baseUrl.replace(/\/+$/, '');
+  // A stored row may still carry `/chat/completions` from an older build, and
+  // the owner may paste the full endpoint. Normalise here so every derived URL
+  // is built from a base, never from an already-complete endpoint.
+  const clean = normalizeEndpointBaseUrl(baseUrl);
   const normalizedSub = subPath.startsWith('/') ? subPath : `/${subPath}`;
   if (protocol === 'GEMINI') {
     if (/\/v1(beta)?$/i.test(clean)) {
@@ -333,4 +337,3 @@ export function buildChatRequest(params: {
   const cleanModel = params.modelName.replace(/^models\//, '');
   return { path: `/models/${encodeURIComponent(cleanModel)}:generateContent`, headers, body };
 }
-

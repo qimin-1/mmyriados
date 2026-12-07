@@ -1,0 +1,89 @@
+/**
+ * One model hop plus its tool calls.
+ *
+ * The loop lives in `executor-loop.ts`; this module owns a single turn: ask the
+ * model, execute whatever tools it asks for, and report what happened. Splitting
+ * here keeps each file small and makes one hop independently testable.
+ */
+import type { ChatMessage, ToolDefinition } from '@ai-town/model-router';
+import { recoverToolCalls, stripMarkerToolCalls } from './marker-tool-calls.js';
+import type { AgentIdentityRow, TaskIdentityRow } from './task-executor-repo.js';
+
+/** Longest tool result kept when replaying history to the model. */
+export const MAX_TOOL_OUTPUT = 12_000;
+
+export interface ToolCallLike {
+  readonly id: string;
+  readonly type: 'function';
+  readonly function: { readonly name: string; readonly arguments: string };
+}
+
+export interface HopRequest {
+  readonly routingTag: string;
+  readonly messages: readonly ChatMessage[];
+  readonly tools: readonly ToolDefinition[];
+  readonly maxTokens: number;
+  readonly quota: {
+    readonly zoneId: string;
+    readonly agentId: string;
+    readonly taskId: string;
+  };
+}
+
+export type HopResponse = {
+  readonly content: string;
+  readonly toolCalls: readonly ToolCallLike[];
+  readonly reasoning?: string;
+  readonly tokens: number;
+};
+
+/**
+ * Normalises whatever the router returned into the shape the loop needs.
+ *
+ * Two providers behave differently here: a compliant one fills `tool_calls`, and
+ * a DeepSeek-derived gateway writes the call into `content` as DSML markers. Both
+ * are recovered into real calls; the marker text is stripped so the visible reply
+ * never shows markup.
+ */
+export function readHopResponse(
+  raw: {
+    message: { content: string | null; tool_calls?: ToolCallLike[]; reasoning_content?: string };
+    usage: { totalTokens: number };
+  },
+  idSeed = 'call',
+): HopResponse {
+  const reasoning = raw.message.reasoning_content;
+  const declared = raw.message.tool_calls ?? [];
+  const text = raw.message.content ?? '';
+
+  // Compliant path: nothing to recover.
+  if (declared.length > 0) {
+    const base: HopResponse = { content: text, toolCalls: declared, tokens: raw.usage.totalTokens };
+    return reasoning && reasoning.length > 0 ? { ...base, reasoning } : base;
+  }
+
+  const recovered = recoverToolCalls(text, idSeed);
+  if (recovered.length === 0) {
+    const base: HopResponse = { content: text, toolCalls: [], tokens: raw.usage.totalTokens };
+    return reasoning && reasoning.length > 0 ? { ...base, reasoning } : base;
+  }
+
+  const base: HopResponse = {
+    content: stripMarkerToolCalls(text),
+    toolCalls: recovered,
+    tokens: raw.usage.totalTokens,
+  };
+  return reasoning && reasoning.length > 0 ? { ...base, reasoning } : base;
+}
+
+/** Identity triple used by tool execution and quota accounting. */
+export function taskAgentRef(
+  task: TaskIdentityRow,
+  agent: AgentIdentityRow,
+): { zoneId: string; agentId: string; taskId: string } {
+  return {
+    zoneId: task.target_zone_id,
+    agentId: agent.agent_id,
+    taskId: task.task_id,
+  };
+}
