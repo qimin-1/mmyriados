@@ -11,6 +11,8 @@ import { recoverStrandedReviews } from './services/review-recovery.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
+import { FoundryAuthor } from './services/foundry-author.js';
+import { loadPiRpcClient } from './services/pi-rpc-client.js';
 import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
 import { DepotNotifier } from './services/depot-notifier.js';
@@ -37,24 +39,49 @@ async function main(): Promise<void> {
 
   await seedMunicipalTown(pool, ctx.configStore);
 
+  // pi is installed into the foundry runtime sandbox, not the repo deps.
+  const foundryPiCliPath = path.join(
+    ctx.dataDir,
+    'zones',
+    'zone.foundry',
+    'runtime',
+    'node_modules',
+    '@earendil-works',
+    'pi-coding-agent',
+    'dist',
+    'cli.js',
+  );
+
   // Owned by the context: the foundry routes need it, the executor no longer does.
   const foundryOrchestrator = new FoundryOrchestrator({
     pool,
     wsHub: ctx.wsHub,
     scrubber: ctx.scrubber,
-    dataDir: process.env['TOWN_DATA_DIR'] ?? '/opt/ai-town-os/data',
-    piBin:
-      process.env['TOWN_PI_BIN'] ??
-      '/opt/ai-town-os/data/zones/zone.foundry/runtime/node_modules/.bin/pi',
-    internalProxyBaseUrl: `http://127.0.0.1:${process.env['TOWN_INTERNAL_PROXY_PORT'] ?? 18701}/internal/llm-proxy/v1`,
-    issueProxyToken: (taskId: string) =>
-      ctx.proxyTokenRegistry.issueToken({
-        taskId,
-        zoneId: 'zone.foundry',
-        agentId: 'foundry-architect',
-        routingTag: 'tier:workhorse',
-        ttlMs: 15 * 60 * 1000,
-      }),
+    dataDir: ctx.dataDir,
+    author: new FoundryAuthor({
+      piCliPath: foundryPiCliPath,
+      agentDir: path.join(ctx.dataDir, 'zones', 'zone.foundry', 'runtime', '.pi-agent'),
+      // The registry keys tokens by task/zone/agent and mints a short-lived raw
+      // token; the child only ever sees this value, never the vault master key.
+      issueProxyToken: (taskId: string) =>
+        ctx.proxyTokenRegistry.issueToken({
+          taskId,
+          zoneId: 'zone.foundry',
+          agentId: 'foundry-architect',
+          isSystemOverhead: false,
+        }),
+      // The child talks only to the local blind-fill proxy; it never sees the
+      // upstream endpoint or the real key.
+      proxyBaseUrl:
+        'http://127.0.0.1:' +
+        String(Number(process.env['TOWN_INTERNAL_PROXY_PORT'] ?? 18701)) +
+        '/internal/llm-proxy/v1',
+      modelIds: ['town-workhorse'],
+      loadClient: async () => {
+        const mod = await loadPiRpcClient(foundryPiCliPath);
+        return mod.RpcClient;
+      },
+    }),
     maxSmokeRounds: 5,
     roundTimeoutMs: 300_000,
   });
@@ -79,6 +106,7 @@ async function main(): Promise<void> {
     pool,
     dispatcher,
     gateway: ctx.gateway,
+    foundry: foundryOrchestrator,
     modelRouter: ctx.modelRouter,
     factExtractor: ctx.factExtractor,
     selfHealing: ctx.selfHealing as { heal(taskId: string): Promise<unknown> },

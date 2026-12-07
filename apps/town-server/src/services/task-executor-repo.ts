@@ -249,3 +249,16 @@ export async function zoneUiSchema(pool: Pool, zoneId: string): Promise<unknown>
   const res = await pool.query('SELECT ui_schema_json FROM zones WHERE zone_id = $1', [zoneId]);
   return res.rows[0] ? res.rows[0]['ui_schema_json'] : null;
 }
+
+/** Sets an agent to ACTIVE_STEP on a task (used by the foundry path too). */
+export async function markAgentRunning(
+  pool: Pool,
+  agentId: string,
+  taskId: string,
+  zoneId: string,
+): Promise<void> {
+  await pool.query(
+    'UPDATE agents SET lifecycle_state = $2, active_task_id = $3, pinned_zone_id = $4, current_zone_id = $4, last_active_at = NOW() WHERE agent_id = $1',
+    [agentId, 'ACTIVE_STEP', taskId, zoneId],
+  );
+}

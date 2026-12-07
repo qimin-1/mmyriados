@@ -1,14 +1,37 @@
 /**
  * zone.foundry orchestrator: wish -> validated, hot-mounted zone.
  *
- * One responsibility: turn a queued FOUNDRY_WISH task into a registered zone, or
- * fail loudly. It does not schedule, does not review, and does not own quota.
+ * One responsibility: turn a queued FOUNDRY_* task into a registered zone, or fail
+ * loudly. It does not schedule, does not review, and does not own quota.
+ *
+ * Each authoring round does five things, and a failure at any step feeds its real
+ * error into the next prompt:
+ *   1. ask the agent to build a runnable package   (foundry-prompt.ts)
+ *   2. statically validate the package             (zone-runtime validator)
+ *   3. assert tools.map.json declares a real tool  (foundry-smoke.ts)
+ *   4. really run that tool, require exit 0 + output
+ *   5. publish with a collision-free grid slot     (foundry-grid.ts)
+ *
+ * Five failed rounds is a hard stop: a half-built zone is never published.
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { Pool } from 'pg';
 import { validateZonePackage } from '@ai-town/zone-runtime';
-import { loadPiRpcClient } from './pi-rpc-client.js';
+import type { Pool } from 'pg';
+
+import type { FoundryAuthor } from './foundry-author.js';
+import { allocateSlot, resolveCollisions } from './foundry-grid.js';
+import { isSafeSlug, safeJoin } from './foundry-paths.js';
+import { authoringPrompt, retryPrompt, type PromptTask } from './foundry-prompt.js';
+import {
+  listOccupiedSlots,
+  linkFoundryEdge,
+  registerNexusNode,
+  relocateZone,
+  upsertZone,
+} from './foundry-repo.js';
+import { smokeTestTool, validateToolsMap } from './foundry-smoke.js';
+import { runProcessWithTimeout } from './foundry-process.js';
 import type { TownWebSocketHub } from '../ws/town-hub.js';
 
 export interface FoundryDeps {
@@ -16,14 +39,17 @@ export interface FoundryDeps {
   wsHub: TownWebSocketHub;
   scrubber: { scrub(input: string): string };
   dataDir: string;
-  /** Absolute path to the pi binary inside the foundry runtime sandbox. */
-  piBin: string;
-  /** Base URL of the local blind-fill proxy (no plaintext keys in children). */
-  internalProxyBaseUrl: string;
-  /** Mints a short-lived bearer token scoped to this task. */
-  issueProxyToken: (taskId: string) => string;
+  /** Drives the coding agent for one round; see foundry-author.ts. */
+  author: FoundryAuthor;
   maxSmokeRounds: number;
   roundTimeoutMs: number;
+  /** Clones an upstream repo for an import task. */
+  cloneUpstream?: (
+    repoUrl: string,
+    targetDir: string,
+  ) => Promise<{ commitSha: string; files: string[]; license?: string }>;
+  /** Host binaries the generated adapter may rely on. */
+  probeHostTools?: () => Promise<string[]>;
 }
 
 export interface FoundryResult {
@@ -39,11 +65,6 @@ const SCAFFOLD_BY_KIND: Record<string, string> = {
 };
 
 export class FoundryOrchestrator {
-  /** Workdir of the round in flight; pi runs inside the zone workspace. */
-  private currentWorkdir: string | null = null;
-  /** Last disposition reported by pi; surfaced in logs for diagnosis. */
-  private lastDisposition: string | null = null;
-
   constructor(private readonly deps: FoundryDeps) {}
 
   async runWish(task: {
@@ -52,48 +73,120 @@ export class FoundryOrchestrator {
     zoneSlug: string;
     wishText: string;
     kind: string;
+    repoUrl?: string;
   }): Promise<FoundryResult> {
-    const workspace = path.join(
+    // The slug becomes a directory name and half a zone id, so it is checked
+    // before it touches the filesystem.
+    if (!isSafeSlug(task.zoneSlug)) {
+      return { ok: false, reason: `unsafe zone slug: ${task.zoneSlug}`, rounds: 0 };
+    }
+
+    const workspaceRoot = path.join(
       this.deps.dataDir,
       'zones-workspaces',
       'zone.foundry',
       'tasks',
       task.taskId,
     );
-    const zoneDir = path.join(workspace, task.zoneSlug);
+    const zoneDir = safeJoin(workspaceRoot, task.zoneSlug);
+    if (!zoneDir) {
+      return { ok: false, reason: 'resolved zone directory escapes the workspace', rounds: 0 };
+    }
 
     try {
-      // ---- 1. scaffold ----------------------------------------------------
+      // ---- 1. scaffold ---------------------------------------------------
       const template = SCAFFOLD_BY_KIND[task.kind] ?? 'tpl-local-cli';
       await this.copyScaffold(template, zoneDir);
-      this.pulse(task.taskId, `脚手架 ${template} 已就位`);
+      this.pulse(task.taskId, `scaffold ${template} in place`);
 
-      // ---- 2..4. author -> validate -> smoke, bounded ---------------------
+      // ---- 2. optional upstream clone -----------------------------------
+      let upstream: PromptTask['upstream'];
+      if (task.kind === 'FOUNDRY_IMPORT_REPO' && task.repoUrl && this.deps.cloneUpstream) {
+        const upstreamDir = path.join(workspaceRoot, 'upstream-repo');
+        this.pulse(task.taskId, 'cloning upstream repository');
+        try {
+          const cloned = await this.deps.cloneUpstream(task.repoUrl, upstreamDir);
+          upstream = cloned;
+          this.pulse(task.taskId, `upstream at ${cloned.commitSha.slice(0, 8)}`);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          // A failed clone is fatal: importing nothing while claiming to build is
+          // worse than reporting the clone error.
+          return { ok: false, reason: `upstream clone failed: ${detail}`, rounds: 0 };
+        }
+      }
+
+      const hostTools = this.deps.probeHostTools ? await this.deps.probeHostTools() : [];
+      const promptTask: PromptTask = {
+        title: task.title,
+        wishText: task.wishText,
+        zoneSlug: task.zoneSlug,
+        zoneDir,
+        kind: task.kind,
+        ...(upstream ? { upstream } : {}),
+        ...(hostTools.length > 0 ? { hostTools } : {}),
+      };
+
+      // ---- 3..4. author -> validate -> smoke, bounded --------------------
       let lastReason = 'not attempted';
-      for (let round = 1; round <= this.deps.maxSmokeRounds; round++) {
-        this.pulse(task.taskId, `第 ${round}/${this.deps.maxSmokeRounds} 轮生成与校验`);
 
-        const proxyToken = this.deps.issueProxyToken(task.taskId);
-        const authored = await this.authorOnce(toolPrompt(task, zoneDir), proxyToken);
+      for (let round = 1; round <= this.deps.maxSmokeRounds; round++) {
+        this.pulse(
+          task.taskId,
+          round === 1
+            ? `round ${round}/${this.deps.maxSmokeRounds}: authoring`
+            : `round ${round}/${this.deps.maxSmokeRounds}: repairing`,
+        );
+
+        const prompt =
+          round === 1 ? authoringPrompt(promptTask) : retryPrompt(promptTask, round, lastReason);
+
+        const authored = await this.deps.author.runRound({
+          taskId: task.taskId,
+          workdir: zoneDir,
+          prompt,
+          timeoutMs: this.deps.roundTimeoutMs,
+        });
         if (!authored.ok) {
-          lastReason = authored.reason;
+          lastReason = `author: ${authored.reason}`;
           continue;
         }
 
         const validation = await validateZonePackage(zoneDir);
         if (!validation.ok) {
-          lastReason = `validate: ${JSON.stringify(validation.errors).slice(0, 400)}`;
+          lastReason = `validate: ${JSON.stringify(validation.errors).slice(0, 600)}`;
           continue;
         }
 
-        // A round that only produced the untouched scaffold is not authoring.
-        // Without this the task reports COMPLETED while every file still holds
-        // template defaults.
-        const placeholder = await this.findPlaceholder(zoneDir);
-        if (placeholder) {
-          lastReason = `authored nothing (placeholder ${placeholder}, disposition ${this.lastDisposition ?? 'n/a'})`;
+        // Hard assertion: at least one runnable tool with a real bin.
+        const toolsCheck = await validateToolsMap(zoneDir);
+        if (!toolsCheck.ok) {
+          lastReason = `tools.map: ${toolsCheck.errors.join('; ')}`;
           continue;
         }
+
+        // Real smoke test: static validation cannot see a broken interpreter path.
+        const firstTool = toolsCheck.tools[0]!;
+        const smoke = await smokeTestTool({
+          zoneDir,
+          tool: firstTool,
+          timeoutMs: this.deps.roundTimeoutMs,
+          run: runProcessWithTimeout,
+        });
+        if (!smoke.ok) {
+          lastReason = [
+            `smoke ${firstTool.name}: ${smoke.reason ?? 'failed'}`,
+            `exit=${String(smoke.exitCode)}`,
+            `stdout=${smoke.stdout.slice(-400)}`,
+            `stderr=${smoke.stderr.slice(-400)}`,
+          ].join(' | ');
+          continue;
+        }
+
+        this.pulse(
+          task.taskId,
+          `smoke passed: ${firstTool.name} printed ${String(smoke.stdout.length)} bytes`,
+        );
 
         // ---- 5. publish ------------------------------------------------
         const published = await this.publishZone(task.zoneSlug, zoneDir, task.title);
@@ -105,324 +198,132 @@ export class FoundryOrchestrator {
 
       return {
         ok: false,
-        reason: `exhausted ${this.deps.maxSmokeRounds} rounds; last error: ${lastReason}`,
+        reason: `exhausted ${String(this.deps.maxSmokeRounds)} rounds; last error: ${lastReason}`,
         rounds: this.deps.maxSmokeRounds,
       };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      return { ok: false, reason, rounds: 0 };
+      return { ok: false, reason: this.deps.scrubber.scrub(reason), rounds: 0 };
     }
   }
 
   // ---- steps -------------------------------------------------------------
 
   private async copyScaffold(template: string, zoneDir: string): Promise<void> {
-    const src = path.join(path.dirname(this.deps.dataDir), 'zone-scaffolds', template);
+    const scaffoldRoot = path.join(path.dirname(this.deps.dataDir), 'zone-scaffolds');
+    const src = safeJoin(scaffoldRoot, template);
+    if (!src) throw new Error(`resolved scaffold path escapes its root: ${template}`);
+
     const exists = await fs
       .stat(src)
       .then(() => true)
       .catch(() => false);
-    if (!exists) {
-      throw new Error(`scaffold template missing: ${src}`);
-    }
+    if (!exists) throw new Error(`scaffold template missing: ${template}`);
 
     await fs.mkdir(zoneDir, { recursive: true });
-    // Recursive copy: templates ship nested `adapters/` directories, and a flat
-    // copyFile loop silently drops them.
-    await fs.cp(src, zoneDir, {
-      recursive: true,
-      force: true,
-      // Templates use `*.template.<ext>`; strip the marker on the way in.
-      filter: () => true,
-    });
+    // Recursive copy: templates ship nested adapters/ directories.
+    await fs.cp(src, zoneDir, { recursive: true, force: true });
 
-    // Rename template-suffixed files at the root of the zone.
-    const rootEntries = await fs.readdir(zoneDir);
-    for (const entry of rootEntries) {
-      if (!entry.includes('.template')) continue;
-      await fs.rename(path.join(zoneDir, entry), path.join(zoneDir, entry.replace('.template', '')));
-    }
+    // Templates use `*.template.<ext>`; strip the marker on the way in.
+    await this.stripTemplateSuffix(zoneDir);
+  }
 
-    // `zone.ui.schema.json` is required by the validator but not shipped by every
-    // scaffold; synthesise a minimal valid one from the manifest.
-    const uiPath = path.join(zoneDir, 'zone.ui.schema.json');
-    const uiExists = await fs
-      .stat(uiPath)
-      .then(() => true)
-      .catch(() => false);
-    if (!uiExists) {
-      const manifest = JSON.parse(
-        await fs.readFile(path.join(zoneDir, 'zone.manifest.json'), 'utf8'),
-      ) as Record<string, unknown>;
-      const ui = {
-        widgets: [
-          {
-            id: `${String(manifest['zone_id'] ?? 'zone-ext-template')}-kpis`,
-            kind: 'kpi_stat_cards',
-            title: String(manifest['display_name'] ?? 'Zone'),
-            config: {},
-            data_source: '/api/tasks',
-          },
-        ],
-        building_style: {
-          accent_hex: '#fb923c',
-          silhouette: 'module',
-          height_units: 3,
-        },
-        schema_version: '1.0',
-      };
-      await fs.writeFile(uiPath, JSON.stringify(ui, null, 2), 'utf8');
-    }
+  /** Renames `X.template.ext` to `X.ext` at the zone root and one level down. */
+  private async stripTemplateSuffix(zoneDir: string): Promise<void> {
+    const adaptersDir = safeJoin(zoneDir, 'adapters');
+    const dirs = adaptersDir ? [zoneDir, adaptersDir] : [zoneDir];
 
-    // The validator reads <zoneDir>/tools.map.json (root), not adapters/.
-    const toolsPath = path.join(zoneDir, 'tools.map.json');
-    const toolsExists = await fs
-      .stat(toolsPath)
-      .then(() => true)
-      .catch(() => false);
-    if (!toolsExists) {
-      await fs.writeFile(toolsPath, JSON.stringify({ tools: [] }, null, 2), 'utf8');
+    for (const dir of dirs) {
+      const entries = await fs.readdir(dir).catch(() => [] as string[]);
+      for (const entry of entries) {
+        if (!entry.includes('.template.')) continue;
+        const next = entry.replace(/\.template\.(?=[a-z0-9]+$)/i, '.');
+        await fs.rename(path.join(dir, entry), path.join(dir, next)).catch(() => undefined);
+      }
     }
   }
 
   /**
-   * Materialise the per-session pi agent dir with a models.json that points at
-   * the local blind-fill proxy. Without it pi reports "No models available".
-   *
-   * The proxy credential is referenced by environment-variable name only; the
-   * value is supplied to the child process at spawn time, never written to disk.
+   * Copies the authored package into data/zones, registers it, and connects it to
+   * the causal graph — with a grid slot that cannot collide.
    */
-  private async ensurePiAgentDir(): Promise<string> {
-    const agentDir = path.join(path.dirname(this.deps.piBin), '..', '.pi-agent-foundry');
-    await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
-    const modelsPath = path.join(agentDir, 'models.json');
-    const exists = await fs
-      .stat(modelsPath)
-      .then(() => true)
-      .catch(() => false);
-    if (!exists) {
-      const models = {
-        providers: {
-          'town-proxy': {
-            baseUrl: this.deps.internalProxyBaseUrl,
-            api: 'openai-completions',
-            // $NAME interpolation: the value comes from the child's env.
-            apiKey: '$TOWN_PROXY_TOKEN',
-            models: [{ id: 'town-workhorse' }],
-          },
-        },
-      };
-      await fs.writeFile(modelsPath, JSON.stringify(models, null, 2), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-    }
-    return agentDir;
-  }
-
-  /** One bounded coding-agent turn. Never throws; returns a reason instead. */
-  /**
-   * One bounded authoring turn through pi's official RpcClient.
-   *
-   * Completion contract (pi docs): `prompt()` resolves with a disposition.
-   * - "started"  -> a run is in flight; wait for `agent_settled`.
-   * - "handled"  -> the prompt was consumed without starting a run; nothing to wait for.
-   * Anything else means the agent queued it and we still wait for settle.
-   */
-  private async authorOnce(
-    prompt: string,
-    proxyToken: string,
-  ): Promise<{ ok: boolean; reason: string }> {
-    const agentDir = await this.ensurePiAgentDir();
-
-    // Resolve the CLI entry point explicitly: RpcClient ships in the foundry
-    // runtime, not in our own node_modules.
-    const cliPath = path.join(
-      path.dirname(this.deps.piBin),
-      '..',
-      '@earendil-works',
-      'pi-coding-agent',
-      'dist',
-      'cli.js',
-    );
-
-    // pi is not a repo dependency; load it from the foundry runtime sandbox.
-    const { RpcClient } = await loadPiRpcClient(cliPath);
-
-    const client = new RpcClient({
-      cliPath,
-      cwd: this.currentWorkdir ?? process.cwd(),
-      provider: 'town-proxy',
-      model: 'town-workhorse',
-      args: ['--no-session'],
-      env: {
-        // Minimal, secret-free environment: no TOWN_MASTER_KEY, no DATABASE_URL.
-        PATH: `${path.dirname(this.deps.piBin)}:/usr/local/bin:/usr/bin:/bin`,
-        LANG: 'C.UTF-8',
-        PI_CODING_AGENT_DIR: agentDir,
-        TOWN_PROXY_TOKEN: proxyToken,
-      },
-    });
-
-    let settled = false;
-    let lastText = '';
-    let toolRuns = 0;
-
-    const unsubscribe = client.onEvent((event) => {
-      const type = String((event as { type?: unknown }).type ?? '');
-      if (type === 'agent_settled') settled = true;
-      if (type === 'tool_execution_start') toolRuns += 1;
-      const text =
-        (event as { text?: unknown }).text ??
-        (event as { assistantMessageEvent?: { delta?: unknown } }).assistantMessageEvent?.delta;
-      if (typeof text === 'string') lastText = text;
-    });
-
-    try {
-      await client.start();
-      const disposition = await client.prompt(prompt);
-      this.lastDisposition = String(disposition);
-
-      if (disposition === 'handled') {
-        // No run started. Treat as "nothing authored" rather than success: the
-        // scaffold is unchanged, and the placeholder guard would reject it anyway.
-        return { ok: false, reason: 'pi reported handled (no run started)' };
-      }
-
-      // Wait for the run to settle, bounded by the round timeout.
-      const deadline = Date.now() + this.deps.roundTimeoutMs;
-      while (!settled && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 200));
-      }
-
-      if (!settled) {
-        return {
-          ok: false,
-          reason: `pi did not settle within ${this.deps.roundTimeoutMs}ms (tools=${toolRuns}, last=${lastText.slice(-200)})`,
-        };
-      }
-      return { ok: true, reason: '' };
-    } catch (err) {
-      const stderr = client.getStderr().slice(-500);
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        reason: this.deps.scrubber.scrub(`${message} | stderr: ${stderr}`),
-      };
-    } finally {
-      unsubscribe();
-      await client.stop().catch(() => undefined);
-    }
-  }
-
-  /**
-   * Return the first template placeholder found in the zone, or null when the
-   * manifest has been specialised. Catches the "handled without a run" case that
-   * otherwise publishes a template as if it were a real zone.
-   */
-  private async findPlaceholder(zoneDir: string): Promise<string | null> {
-    const manifestPath = path.join(zoneDir, 'zone.manifest.json');
-    const raw = await fs.readFile(manifestPath, 'utf8').catch(() => '');
-    if (!raw) return 'zone.manifest.json unreadable';
-
-    let manifest: Record<string, unknown>;
-    try {
-      manifest = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      return 'zone.manifest.json not valid JSON';
-    }
-
-    const zoneId = String(manifest['zone_id'] ?? '');
-    const displayName = String(manifest['display_name'] ?? '');
-
-    if (zoneId.includes('template') || zoneId.includes('example')) {
-      return `zone_id=${zoneId}`;
-    }
-    if (displayName.toLowerCase().includes('template')) {
-      return `display_name=${displayName}`;
-    }
-    return null;
-  }
-
   private async publishZone(
     zoneSlug: string,
     zoneDir: string,
     title: string,
-  ): Promise<{ ok: boolean; zoneId?: string; reason: string }> {
-    const manifestPath = path.join(zoneDir, 'zone.manifest.json');
-    const uiPath = path.join(zoneDir, 'zone.ui.schema.json');
-
-    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as Record<string, unknown>;
-    const uiSchema = JSON.parse(await fs.readFile(uiPath, 'utf8')) as Record<string, unknown>;
-
+  ): Promise<{ ok: boolean; zoneId?: string; reason?: string }> {
     const zoneId = `zone-ext-${zoneSlug}`;
-    const slot = await this.allocateGridSlot();
+    const zonesRoot = path.join(this.deps.dataDir, 'zones');
+    const target = safeJoin(zonesRoot, zoneId);
+    if (!target) {
+      return { ok: false, reason: 'resolved publish path escapes the zones root' };
+    }
 
-    await this.deps.pool.query(
-      `INSERT INTO zones (
-         zone_id, display_name, category, adapter_type, lifecycle_mode, runtime_status,
-         max_action_slots, grid_x, grid_z, manifest_json, ui_schema_json
-       ) VALUES ($1,$2,'DEV_TOOL','LOCAL_CLI_PTY','WARM_STANDBY','SLEEPING',1,$3,$4,$5::jsonb,$6::jsonb)
-       ON CONFLICT (zone_id) DO UPDATE
-         SET display_name = EXCLUDED.display_name,
-             manifest_json = EXCLUDED.manifest_json,
-             ui_schema_json = EXCLUDED.ui_schema_json,
-             updated_at = NOW()`,
-      [zoneId, title, slot.x, slot.z, JSON.stringify(manifest), JSON.stringify(uiSchema)],
-    );
+    const occupied = await listOccupiedSlots(this.deps.pool);
+    const slot = allocateSlot(zoneId, occupied);
+    if (!slot) {
+      return { ok: false, reason: 'south avenue is full; no free grid slot for a new zone' };
+    }
 
-    // Hot mount: the 3D scene raises the building from this frame, no restart.
+    // Repair any pre-existing collision before placing a new building, so the town
+    // never renders two zones on one cell.
+    const moves = resolveCollisions(occupied);
+    for (const move of moves) {
+      await relocateZone(this.deps.pool, move.zoneId, move.to.x, move.to.z);
+    }
+    if (moves.length > 0) {
+      this.pulse('', `relocated ${String(moves.length)} colliding zone(s)`);
+    }
+
+    // Install the package: replace whatever was there so a rebuild is clean.
+    await fs.rm(target, { recursive: true, force: true });
+    await fs.cp(zoneDir, target, { recursive: true, force: true });
+
+    const manifestRaw = await fs.readFile(path.join(target, 'zone.manifest.json'), 'utf8');
+    const manifest = JSON.parse(manifestRaw) as Record<string, unknown>;
+    const uiRaw = await fs
+      .readFile(path.join(target, 'zone.ui.schema.json'), 'utf8')
+      .catch(() => '{}');
+
+    await upsertZone(this.deps.pool, {
+      zoneId,
+      displayName:
+        typeof manifest['display_name'] === 'string' ? manifest['display_name'] : title,
+      category: typeof manifest['category'] === 'string' ? manifest['category'] : 'MUNICIPAL',
+      adapterType:
+        typeof manifest['adapter_type'] === 'string' ? manifest['adapter_type'] : 'LOCAL_CLI',
+      lifecycleMode:
+        typeof manifest['lifecycle_mode'] === 'string'
+          ? manifest['lifecycle_mode']
+          : 'WARM_STANDBY',
+      runtimeStatus: 'ONLINE',
+      maxActionSlots: typeof manifest['max_action_slots'] === 'number' ? manifest['max_action_slots'] : 2,
+      gridX: slot.x,
+      gridZ: slot.z,
+      manifestJson: manifestRaw,
+      uiSchemaJson: uiRaw,
+    });
+
+    // Register in the causal graph so the new zone is reachable from the foundry.
+    await registerNexusNode(this.deps.pool, zoneId, title).catch(() => undefined);
+    await linkFoundryEdge(this.deps.pool, zoneId).catch(() => undefined);
+
     this.deps.wsHub.publishVisual('ZONE_REGISTERED', {
       zoneId,
       displayName: title,
       gridX: slot.x,
       gridZ: slot.z,
-      adapterType: 'LOCAL_CLI_PTY',
+      reusedSlot: slot.reused,
     });
 
-    return { ok: true, zoneId, reason: '' };
+    return { ok: true, zoneId };
   }
 
-  /** Deterministic south-boulevard slot allocation (spec 8.1 quadrant rules). */
-  private async allocateGridSlot(): Promise<{ x: number; z: number }> {
-    const res = await this.deps.pool.query<{ n: string }>(
-      `SELECT COUNT(*)::text AS n FROM zones WHERE category IN ('DEV_TOOL','BUSINESS','CREATIVE')`,
-    );
-    const n = Number(res.rows[0]?.n ?? '0');
-    // South quadrant is z < 0; lay out in a stable row.
-    return { x: -6 + (n % 6) * 2, z: -6 - Math.floor(n / 6) * 2 };
-  }
-
-  private pulse(taskId: string, stageText: string): void {
-    this.deps.wsHub.pushCyberPulse({
-      kind: 'MATRIX',
-      data: { lane: 'CODE_FLOW', level: 'INFO', text: `[foundry ${taskId.slice(0, 8)}] ${stageText}` },
+  private pulse(taskId: string, text: string): void {
+    this.deps.wsHub.publishVisual('ZONE_PROGRESS_UPDATED', {
+      zoneId: 'zone.foundry',
+      taskId,
+      stageText: text,
     });
   }
-}
-
-function toolPrompt(
-  task: { title: string; wishText: string; zoneSlug: string },
-  zoneDir: string,
-): string {
-  // Explicit, tool-oriented instructions. Earlier prose-only wording made the
-  // model answer with an explanation instead of editing the scaffold.
-  // Schema: /^zone\.[a-z0-9_]+$|^zone-ext-[a-z0-9-]+$/ — hyphens are only
-  // legal in the zone-ext- form.
-  const zoneId = `zone-ext-${task.zoneSlug}`;
-  return [
-    `你正在为一个本地区域生成 .zone 包，目录已经存在脚手架：${zoneDir}`,
-    '',
-    '必须用 write / edit 工具修改文件，不要只在回复里贴内容。',
-    '',
-    '任务：',
-    `1. 打开 ${zoneDir}/zone.manifest.json，把 zone_id 改成 "${zoneId}"，`,
-    `   把 display_name 改成 "${task.title}"，其余字段保持原样。`,
-    `2. 打开 ${zoneDir}/zone.ui.schema.json，把 widgets[0].title 改成 "${task.title}"。`,
-    '3. 其余文件保持不动。',
-    '',
-    `需求背景（仅供参考，不需要写进文件）：${task.wishText}`,
-    '',
-    '完成后回复一句 done。',
-  ].join('\n');
 }

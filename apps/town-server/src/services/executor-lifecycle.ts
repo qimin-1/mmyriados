@@ -19,11 +19,14 @@ import type { AgentToolDispatcher } from './agent-tool-dispatcher.js';
 import { runAssembledLoop, type AssemblyDeps } from './executor-assembly.js';
 import type { LoopOutcome } from './executor-loop.js';
 import {
+  completeTask,
+  releaseAgent,
   claimTask,
   enterZone,
   heartbeatLease,
   loadAgent,
   loadTask,
+  markAgentRunning,
   markAgentWaiting,
   nextQueuedTaskFor,
   parkTaskAtDoor,
@@ -85,6 +88,17 @@ export interface TaskExecutorDeps {
   scrubber: { scrub(input: string): string };
   isEmergencyStopped: () => boolean;
   ownerTimezone?: string;
+  /** Drives zone construction; foundry tasks go here instead of the tool loop. */
+  foundry?: {
+    runWish(task: {
+      taskId: string;
+      title: string;
+      zoneSlug: string;
+      wishText: string;
+      kind: string;
+      repoUrl?: string;
+    }): Promise<{ ok: boolean; zoneId?: string; reason?: string; rounds: number }>;
+  };
   /** Abort controllers keyed by agent, so the abort route can cancel a live call. */
   activeAbortControllers: Map<string, AbortController>;
 }
@@ -138,6 +152,18 @@ export class TaskExecutor {
 
     const agent = await this.resolveAgent(task);
     if (!agent) return;
+
+    // A foundry task builds a zone rather than occupying one, so it is handed to
+    // the orchestrator before any slot logic. Without this branch a wish task
+    // would sit in QUEUED forever (the regression this restores).
+    const kind = String((task.objective_spec as Record<string, unknown>)['kind'] ?? '');
+    if (
+      (kind === 'FOUNDRY_WISH' || kind === 'FOUNDRY_IMPORT_REPO') &&
+      this.deps.foundry
+    ) {
+      await this.runFoundryTask(task, agent, kind);
+      return;
+    }
 
     // A paused zone holds the task without spending a token (chain #3).
     const status = await zoneStatus(this.deps.pool, task.target_zone_id);
@@ -224,6 +250,77 @@ export class TaskExecutor {
       if (released.wokenAgentId) {
         await this.wakeWaiter(released.wokenAgentId, task.target_zone_id);
       }
+    }
+  }
+
+  /**
+   * Runs one foundry task: hand the wish to the orchestrator, record the outcome.
+   *
+   * The task is set RUNNING first so a concurrent wake cannot start it twice, and
+   * the result is written back verbatim — a failed build must leave a readable
+   * reason rather than a bare status.
+   */
+  private async runFoundryTask(
+    task: TaskIdentityRow,
+    agent: AgentIdentityRow,
+    kind: string,
+  ): Promise<void> {
+    const spec = task.objective_spec as Record<string, unknown>;
+    const wishText = String(spec['wishText'] ?? spec['goal'] ?? spec['wish'] ?? '');
+    const repoUrl = spec['repoUrl'] ? String(spec['repoUrl']) : undefined;
+
+    // The route stores the operator's slug (or null); when absent, derive a stable
+    // one from the task id so an unnamed wish still gets a valid zone id.
+    const declaredSlug = spec['targetZoneSlug'] ?? spec['zoneSlug'];
+    const zoneSlug =
+      typeof declaredSlug === 'string' && declaredSlug.trim().length > 0
+        ? declaredSlug.trim().toLowerCase()
+        : 'wish-' + task.task_id.slice(0, 8);
+
+    await claimTask(this.deps.pool, task.task_id);
+    await markAgentRunning(this.deps.pool, agent.agent_id, task.task_id, task.target_zone_id);
+    this.deps.wsHub.publishVisual('SESSION_CONNECTING', {
+      agentId: agent.agent_id,
+      fromZoneId: agent.current_zone_id,
+      toZoneId: task.target_zone_id,
+      plane: 'ACTION',
+      bridgeColor: 'amber',
+    });
+
+    try {
+      const result = await this.deps.foundry!.runWish({
+        taskId: task.task_id,
+        title: task.title,
+        zoneSlug,
+        wishText,
+        kind,
+        ...(repoUrl ? { repoUrl } : {}),
+      });
+      if (result.ok) {
+        await completeTask(this.deps.pool, task.task_id);
+        await releaseAgent(this.deps.pool, agent.agent_id);
+        this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+          agentId: agent.agent_id,
+          lifecycleState: 'IDLE',
+          zoneId: task.target_zone_id,
+          taskId: task.task_id,
+          zoneId2: result.zoneId,
+        });
+        return;
+      }
+
+      // A failed build is a real failure, but it goes through the healing ladder
+      // first rather than being parked as FAILED_ESCALATED.
+      await parkTaskAtDoor(this.deps.pool, task.task_id);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: this.deps.scrubber
+          .scrub('foundry failed: ' + (result.reason ?? 'unknown'))
+          .slice(0, 240),
+        taskId: task.task_id,
+      });
+      await this.deps.selfHealing.heal(task.task_id).catch(() => null);
+    } finally {
+      await releaseAgent(this.deps.pool, agent.agent_id).catch(() => undefined);
     }
   }
 
