@@ -8,6 +8,7 @@ import { TaskExecutor } from './services/task-executor.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
+import { ApprovalNotifier } from './services/approval-notifier.js';
 
 export * from './app.js';
 export * from './auth-hook.js';
@@ -81,6 +82,16 @@ async function main(): Promise<void> {
   });
   scheduleTicker.start();
 
+  // Announce every new pending approval to IM + the 3D console.
+  const approvalNotifier = new ApprovalNotifier({
+    pool,
+    imNotifier: ctx.imNotifier,
+    wsHub: ctx.wsHub,
+    scrubber: ctx.scrubber,
+    pollIntervalMs: 15_000,
+  });
+  approvalNotifier.start();
+
   await ctx.eventQueue.start(pool, async (events) => {
     await taskExecutor.handleBatch(events);
     for (const ev of events) {
@@ -96,6 +107,7 @@ async function main(): Promise<void> {
 
   const shutdown = async (): Promise<void> => {
     await app.close();
+    approvalNotifier.stop();
     scheduleTicker.stop();
     skillHunt.stop();
     await ctx.eventQueue.stop();

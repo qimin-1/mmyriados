@@ -1,0 +1,95 @@
+/**
+ * IM notifier: renders messages, enforces quiet hours, fans out to channels.
+ *
+ * Urgent messages (approval cards, screen-assist requests) bypass quiet hours —
+ * suppressing those would stall a task until morning, which the spec forbids.
+ */
+import type { ApprovalCardInput, DigestInput, ImChannel, ImMessage } from './types.js';
+import { isQuietNow, parseQuietHours, type QuietWindow } from './quiet-hours.js';
+
+export interface NotifierDeps {
+  channels: ImChannel[];
+  quietHoursSpec: string;
+  ownerTimezone: string;
+  now?: () => Date;
+  /** Called when a channel reports failure, so the caller can surface it. */
+  onChannelError?: (kind: string, detail: string) => void;
+}
+
+export interface SendResult {
+  delivered: number;
+  suppressed: number;
+  failed: number;
+  /** Why nothing was delivered, when applicable. */
+  reason?: 'QUIET_HOURS' | 'NO_CHANNELS';
+}
+
+export class ImNotifier {
+  private readonly window: QuietWindow | null;
+
+  constructor(private readonly deps: NotifierDeps) {
+    this.window = parseQuietHours(deps.quietHoursSpec);
+  }
+
+  /** True when a non-urgent message would currently be suppressed. */
+  inQuietHours(): boolean {
+    if (!this.window) return false;
+    const instant = this.deps.now ? this.deps.now() : new Date();
+    return isQuietNow(this.window, instant, this.deps.ownerTimezone);
+  }
+
+  async send(message: ImMessage): Promise<SendResult> {
+    if (this.deps.channels.length === 0) {
+      return { delivered: 0, suppressed: 0, failed: 0, reason: 'NO_CHANNELS' };
+    }
+    if (!message.urgent && this.inQuietHours()) {
+      return {
+        delivered: 0,
+        suppressed: this.deps.channels.length,
+        failed: 0,
+        reason: 'QUIET_HOURS',
+      };
+    }
+
+    let delivered = 0;
+    let failed = 0;
+    for (const channel of this.deps.channels) {
+      const result = await channel.send(message);
+      if (result.ok) {
+        delivered += 1;
+      } else {
+        failed += 1;
+        this.deps.onChannelError?.(channel.kind, result.detail ?? 'unknown');
+      }
+    }
+    return { delivered, suppressed: 0, failed };
+  }
+
+  async sendApprovalCard(card: ApprovalCardInput): Promise<SendResult> {
+    // Approval cards are urgent: a blocked task must not wait for morning.
+    return this.send({
+      title: `待审批 · ${card.riskCategory}`,
+      body: [
+        `事项：${card.actionSummary}`,
+        `区域：${card.zoneId}`,
+        card.taskId ? `工单：${card.taskId}` : '',
+        `提交：${card.createdAt}`,
+        '',
+        `批准：POST /api/approvals/${card.approvalId}/decide {"decision":"APPROVED"}`,
+        `驳回：POST /api/approvals/${card.approvalId}/decide {"decision":"REJECTED"}`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      urgent: true,
+    });
+  }
+
+  async sendDigest(digest: DigestInput): Promise<SendResult> {
+    // Digests are informational: quiet hours apply.
+    return this.send({
+      title: digest.kind === 'MORNING' ? 'AI Town 晨报' : 'AI Town 晚报',
+      body: [digest.headline, '', ...digest.lines].join('\n'),
+      urgent: false,
+    });
+  }
+}

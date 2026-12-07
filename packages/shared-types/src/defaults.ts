@@ -45,6 +45,15 @@ export const SYSTEM_CONFIG_DEFAULTS = {
   'skill_hub.auto_hunt_cron': '0 */12 * * *',
   'audit.daily_cron': '0 4 * * *',
   'notify.quiet_hours': '23:30-08:00',
+  // IM delivery channels (spec 8.2). Each entry names a vault alias; an
+  // empty array means no external notification is configured.
+  'im.channels': [] as Array<{
+    kind: 'FEISHU' | 'WECOM' | 'DINGTALK' | 'TELEGRAM' | 'BARK';
+    secretAlias: string;
+    options?: Record<string, string>;
+  }>,
+  // Digests are informational summaries pushed twice a day.
+  'im.digest_enabled': true,
   'depot.temp_artifact_retention_days': 7,
   'network.proxy_url': '',
   'network.mirrors': {

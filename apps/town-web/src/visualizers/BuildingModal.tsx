@@ -8,6 +8,8 @@ import { NexusRailwayView } from './NexusRailwayView';
 import { PerceptionRadarView } from './PerceptionRadarView';
 import { SkillHubView } from './SkillHubView';
 import { VaultReactorView } from './VaultReactorView';
+import { DepotDossierView } from './DepotDossierView';
+import { ConciergeCalendarView } from './ConciergeCalendarView';
 
 export function BuildingModal() {
   const target = useTownStore((s) => s.activeInspectorTarget);
@@ -62,6 +64,17 @@ export function BuildingModal() {
         return <SkillHubView />;
       case 'zone.perception':
         return <PerceptionRadarView />;
+      case 'zone.depot':
+        return <DepotDossierView />;
+      // The owner's life ledger lives inside the citadel per spec 7.1: keep its
+      // schema widgets and append the ledger below them.
+      case 'zone.citadel':
+        return (
+          <div className="space-y-3">
+            <DynamicZoneBridge zone={zone} uiSchema={zone.ui_schema_json} />
+            <ConciergeCalendarView />
+          </div>
+        );
       default:
         return <DynamicZoneBridge zone={zone} uiSchema={zone.ui_schema_json} />;
     }

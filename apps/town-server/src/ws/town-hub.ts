@@ -3,6 +3,7 @@ import { hashToken } from '@ai-town/vault-security';
 import type { FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
 import { verifySessionToken } from '../auth-hook.js';
+import { deliverOtp } from '@ai-town/zone-gateway';
 import type { TownServerContext } from '../context.js';
 
 export type TownClientKind = 'web3d' | 'mobile_pixel';
@@ -392,6 +393,41 @@ export class TownWebSocketHub {
                   }),
                 ],
               );
+
+              // A verification code for a suspended task takes priority over the
+              // sentinel path: the waiting task needs it within a second, and it
+              // must not be duplicated into the general perception stream.
+              if (frame.category === 'SMS') {
+                const otp = await deliverOtp({
+                  pool: this.ctx.pool,
+                  text: wrappedText,
+                  deviceId,
+                }).catch(() => ({ delivered: false } as const));
+
+                if (otp.delivered) {
+                  this.publishVisual('AGENT_STATE_CHANGED', {
+                    taskId: otp.taskId,
+                    lifecycleState: 'WAITING_ASYNC',
+                    otpDelivered: true,
+                  });
+                  await this.ctx.eventQueue.enqueueEvent(this.ctx.pool, {
+                    eventType: 'USER_DIRECTIVE',
+                    targetAgentId: 'sentinel',
+                    coalesceKey: `otp:${otp.taskId}`,
+                    priority: 90,
+                    payload: { taskId: otp.taskId, kind: 'OTP_DELIVERED' },
+                  });
+                  socket.send(
+                    JSON.stringify({
+                      type: 'EDGE_ACK',
+                      idempotencyId: frame.idempotencyId,
+                      duplicate,
+                      otpBridged: true,
+                    }),
+                  );
+                  return;
+                }
+              }
 
               await this.ctx.eventQueue.enqueueEvent(this.ctx.pool, {
                 eventType: 'PERCEPTION_ALERT',

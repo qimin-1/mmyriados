@@ -26,6 +26,8 @@ import {
 import { DepotService, ZoneGatewayService } from '@ai-town/zone-gateway';
 import { ProcessSupervisor } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
+import { buildChannel, ImNotifier, type ImChannelConfig } from '@ai-town/zone-gateway';
+import { SelfHealingService } from './services/self-healing.js';
 import { TownWebSocketHub } from './ws/town-hub.js';
 
 export interface InternalProxyHandle {
@@ -56,6 +58,9 @@ export interface TownServerContext {
   readonly memorySearch: MemorySearchService;
   readonly factExtractor: NativeFactExtractor;
   readonly proxyTokenRegistry: InternalProxyTokenRegistry;
+  readonly imNotifier: ImNotifier;
+  /** Assigned once the WS hub exists (declared late in this factory). */
+  selfHealing: SelfHealingService;
   /** Populated by the entrypoint once the hunt scheduler is constructed. */
   skillHunt?: { huntNow(): Promise<{ indexed: number; rejected: number; skipped: number }>; status(): unknown };
   readonly wsHub: TownWebSocketHub;
@@ -161,6 +166,36 @@ export async function createTownServerContext(
     sleepFn: options.sleepFn,
   });
 
+  // IM channels (spec 8.2). Each entry names a vault alias; the plaintext
+  // webhook/token is resolved here and never leaves this scope.
+  const imChannelConfigs = (await configStore
+    .getValue('im.channels')
+    .catch(() => [])) as ImChannelConfig[] | [] | unknown;
+
+  const imChannels = Array.isArray(imChannelConfigs)
+    ? imChannelConfigs.flatMap((entry) => {
+        const cfg = entry as ImChannelConfig;
+        // Only build a channel when its secret actually resolves; a half
+        // configured provider must not break startup.
+        const resolved = vaultCipher.readAll()[cfg.secretAlias];
+        if (!resolved) return [];
+        return [buildChannel({ ...cfg, options: { ...cfg.options, webhookUrl: resolved } }, fetch)];
+      })
+    : [];
+
+  const imNotifier = new ImNotifier({
+    channels: imChannels,
+    quietHoursSpec: String(
+      await configStore.getValue('notify.quiet_hours').catch(() => '23:30-08:00'),
+    ),
+    ownerTimezone: String(
+      await configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+    ),
+    onChannelError: (kind, detail) => {
+      wsHubRef.current?.publishAlert('TOAST_ERROR', { reason: `IM ${kind}: ${detail}` });
+    },
+  });
+
   const lifecycle = new AgentLifecycleService(pool);
   const eventQueue = new EventQueueScheduler({
     onDeadLetterAlert: (alert) => {
@@ -247,6 +282,8 @@ export async function createTownServerContext(
     memorySearch,
     factExtractor,
     proxyTokenRegistry,
+    imNotifier,
+    selfHealing: undefined as unknown as SelfHealingService,
     wsHub: null as unknown as TownWebSocketHub,
     internalProxy,
     dataDir,
@@ -257,6 +294,17 @@ export async function createTownServerContext(
   };
 
   const wsHub = new TownWebSocketHub(ctx);
+
+  // Constructed after wsHub exists; the service only needs it at call time.
+  ctx.selfHealing = new SelfHealingService({
+    pool,
+    wsHub,
+    scrubber,
+    ownerTimezone,
+    l1MaxRetries: 3,
+    maxManagerReworks: 3,
+    retentionDays: 7,
+  });
   wsHubRef.current = wsHub;
   (ctx as { wsHub: TownWebSocketHub }).wsHub = wsHub;
 

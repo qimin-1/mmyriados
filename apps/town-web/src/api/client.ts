@@ -399,6 +399,27 @@ export const townApi = {
   getTasks: () => requestJson<{ tasks: Array<Record<string, unknown>> }>('/api/tasks'),
   getDepot: () => requestJson<{ artifacts: Array<Record<string, unknown>> }>('/api/depot'),
   getConcierge: () => requestJson<{ items: Array<Record<string, unknown>> }>('/api/concierge'),
+  createConcierge: (body: {
+    title: string;
+    category: string;
+    calendarType: 'SOLAR' | 'LUNAR';
+    lunarMonth?: number;
+    lunarDay?: number;
+  }) =>
+    requestJson<{ item: Record<string, unknown> }>('/api/concierge', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateConcierge: (itemId: string, body: { status?: string }) =>
+    requestJson<{ item: Record<string, unknown> }>(
+      `/api/concierge/${encodeURIComponent(itemId)}`,
+      { method: 'PATCH', body: JSON.stringify(body) },
+    ),
+  cleanupDepot: () =>
+    requestJson<{ ok: boolean; removed?: number }>('/api/depot/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 
   exportBackup: (transferPassphrase: string) =>
     requestJson<{ ok: boolean; archivePath?: string; downloadUrl?: string }>('/api/backup/export', {

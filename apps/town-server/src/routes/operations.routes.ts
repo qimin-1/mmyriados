@@ -94,6 +94,23 @@ export function registerOperationsRoutes(
     return { tasks: res.rows };
   });
 
+  // ---- self-healing (spec 7.1) ------------------------------------------
+  app.post('/api/tasks/:id/heal', async (request) => {
+    const { id } = request.params as { id: string };
+    const outcome = await ctx.selfHealing.heal(id);
+    return { ok: true, outcome };
+  });
+
+  app.post('/api/audit/sweep', async () => {
+    const summary = await ctx.selfHealing.auditSweep();
+    return { ok: true, summary, nextAuditAt: ctx.selfHealing.nextAuditAt().toISOString() };
+  });
+
+  app.get('/api/audit/status', async () => ({
+    ok: true,
+    nextAuditAt: ctx.selfHealing.nextAuditAt().toISOString(),
+  }));
+
   app.get('/api/approvals', async (request) => {
     const q = request.query as { status?: string };
     const statusFilter = q.status && q.status !== 'ALL' ? q.status : null;
