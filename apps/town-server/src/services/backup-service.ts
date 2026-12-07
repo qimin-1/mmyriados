@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { TransferBundle } from '@ai-town/vault-security';
 import type { TownServerContext } from '../context.js';
+import { ZoneEnvRebuilder } from './zone-env-rebuilder.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -148,7 +149,12 @@ export async function restoreTownBackup(
     bundleBase64?: string;
     transferBundle?: TransferBundle;
   },
-): Promise<{ ok: true; restoredAliases: number; restoredDataDirs: string[] }> {
+): Promise<{
+  ok: true;
+  restoredAliases: number;
+  restoredDataDirs: string[];
+  zoneEnvRebuild?: 'STARTED';
+}> {
   if (params.transferBundle && !params.bundleBase64) {
     ctx.vaultCipher.importTransferBundle(
       params.transferBundle,
@@ -195,10 +201,24 @@ export async function restoreTownBackup(
     const aliases = ctx.vaultCipher.listAliases();
     ctx.scrubber.registerSecrets(Object.values(ctx.vaultCipher.readAll()));
 
+    // Spec 8.3 #12: the archive deliberately omits node_modules/.venv, so the
+    // restored zones have manifests but no dependencies. Rebuild in the
+    // background: a restore must not block for minutes on installs.
+    const rebuilder = new ZoneEnvRebuilder({
+      zonesRoot: path.join(ctx.dataDir, 'zones'),
+      wsHub: ctx.wsHub,
+    });
+    void rebuilder.rebuildAll().catch((err: unknown) => {
+      ctx.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'zone env rebuild failed',
+      });
+    });
+
     return {
       ok: true,
       restoredAliases: aliases.length,
       restoredDataDirs,
+      zoneEnvRebuild: 'STARTED',
     };
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });

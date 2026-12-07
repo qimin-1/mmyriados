@@ -8,6 +8,8 @@ import { TaskExecutor } from './services/task-executor.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
+import { DepotNotifier } from './services/depot-notifier.js';
+import { MaintenanceTicker } from './services/maintenance-ticker.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
 
 export * from './app.js';
@@ -127,6 +129,30 @@ async function main(): Promise<void> {
   });
   approvalNotifier.start();
 
+  // Spec 8.3 #5: a finished product must announce itself to chat, mobile and IM.
+  const depotNotifier = new DepotNotifier({
+    pool,
+    imNotifier: ctx.imNotifier,
+    wsHub: ctx.wsHub,
+    scrubber: ctx.scrubber,
+    pollIntervalMs: 20_000,
+  });
+  depotNotifier.start();
+
+  // Two spec duties that no request triggers: closing expired OTP grants (6.3)
+  // and the morning/evening digest (8.2).
+  const maintenanceTicker = new MaintenanceTicker({
+    pool,
+    imNotifier: ctx.imNotifier,
+    wsHub: ctx.wsHub,
+    configStore: ctx.configStore,
+    ownerTimezone: String(
+      await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+    ),
+    tickIntervalMs: 60_000,
+  });
+  maintenanceTicker.start();
+
   await ctx.eventQueue.start(pool, async (events) => {
     await taskExecutor.handleBatch(events);
     for (const ev of events) {
@@ -143,6 +169,8 @@ async function main(): Promise<void> {
   const shutdown = async (): Promise<void> => {
     await app.close();
     approvalNotifier.stop();
+    depotNotifier.stop();
+    maintenanceTicker.stop();
     scheduleTicker.stop();
     skillHunt.stop();
     await ctx.eventQueue.stop();

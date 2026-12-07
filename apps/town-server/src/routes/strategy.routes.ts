@@ -13,6 +13,7 @@ import {
   WarRoomService,
   withTransaction,
 } from '@ai-town/kernel-core';
+import { appendArchiveEvent } from '@ai-town/municipal-zones';
 import type { TownServerContext } from '../context.js';
 
 const ScopeTypeSchema = z.enum(['GLOBAL_TOWN', 'MINISTRY', 'ZONE']);
@@ -180,10 +181,23 @@ export function registerStrategyRoutes(app: FastifyInstance, ctx: TownServerCont
     if (!parsed.success) {
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
+    const exists = await warRoom.getWarRoom(ctx.pool, id);
+    if (!exists) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: 'War room not found' });
+    }
     const session = await withTransaction(ctx.pool, (client) =>
       warRoom.resolveWarRoom(client, id, parsed.data.finalResolution, parsed.data.status),
     );
-    return { session };
+
+    // Spec 8.3 #6: a verdict is only useful if it leaves a trace. The cascade is
+    // best-effort on purpose — the resolution itself is already committed, and a
+    // failing archive write must not make the caller think the verdict was lost.
+    const cascade = await applyWarRoomCascade(ctx, session).catch((err: unknown) => ({
+      ok: false as const,
+      error: err instanceof Error ? err.message : 'cascade failed',
+    }));
+
+    return { session, cascade };
   });
 
   // ---- tidal clones ------------------------------------------------------
@@ -209,4 +223,120 @@ export function registerStrategyRoutes(app: FastifyInstance, ctx: TownServerCont
       return reply.code(409).send({ error: 'CLONE_REJECTED', message });
     }
   });
+
+interface WarRoomCascadeResult {
+  readonly ok: true;
+  readonly dossierEventId: number;
+  readonly campaignId: string | null;
+  readonly revisitScheduleId: string | null;
+}
+
+/**
+ * Spec 8.3 #6 cascade: verdict -> archive case file -> campaign decree -> revisit alarm.
+ *
+ * Every step is additive and idempotent-ish by construction: the archive write is
+ * append-only, the campaign is created only when the war room has none, and the
+ * revisit alarm is a fresh schedule row per verdict.
+ */
+async function applyWarRoomCascade(
+  ctx: TownServerContext,
+  session: {
+    readonly warRoomId: string;
+    readonly campaignId: string | null;
+    readonly convenerAgentId: string;
+    readonly topic: string;
+    readonly status: string;
+    readonly finalResolution: Record<string, unknown> | null;
+    readonly tokensUsed: number;
+  },
+): Promise<WarRoomCascadeResult> {
+  const resolutionText =
+    session.finalResolution === null
+      ? '(no resolution text)'
+      : ctx.scrubber.scrub(JSON.stringify(session.finalResolution)).slice(0, 800);
+
+  // 1) Five-level archive: the verdict becomes a level-5 original voucher under a
+  //    "war room verdict" case file, so the ministry annals can be drilled down to it.
+  const archived = await appendArchiveEvent(ctx.pool, {
+    eventCategory: 'WAR_ROOM_VERDICT',
+    sourceId: session.warRoomId,
+    summaryText: `圆桌拍板 [${session.status}] ${session.topic}: ${resolutionText}`,
+    payload: {
+      warRoomId: session.warRoomId,
+      convenerAgentId: session.convenerAgentId,
+      status: session.status,
+      finalResolution: session.finalResolution,
+      tokensUsed: session.tokensUsed,
+    },
+    ministryKey: 'ministry:municipal',
+    ministryTitle: '市政总署部委总志',
+    zoneId: 'zone.citadel',
+    zoneTitle: 'zone.citadel 区域分志',
+    subjectRefId: `war-room:${session.warRoomId}`,
+    subjectTitle: `圆桌战役 ${session.warRoomId.slice(0, 8)}`,
+    dossierTitle: '圆桌拍板专项案卷',
+  });
+
+  // 2) Campaigns decree board: reuse the linked campaign when the war room already
+  //    belongs to one, otherwise register the verdict as its own campaign.
+  let campaignId = session.campaignId;
+  if (campaignId === null) {
+    const created = await ctx.pool.query<{ campaign_id: string }>(
+      `INSERT INTO campaigns (title, user_raw_goal, status, trigger_spec, outcome_metrics_json)
+       VALUES ($1, $2, 'ACTIVE', $3::jsonb, $4::jsonb)
+       RETURNING campaign_id`,
+      [
+        `圆桌法令 · ${session.topic.slice(0, 200)}`,
+        resolutionText,
+        JSON.stringify({ kind: 'WAR_ROOM_VERDICT', warRoomId: session.warRoomId }),
+        JSON.stringify({ warRoomId: session.warRoomId, tokensUsed: session.tokensUsed }),
+      ],
+    );
+    campaignId = created.rows[0]!.campaign_id;
+    await ctx.pool.query(
+      `UPDATE war_room_sessions SET campaign_id = $2 WHERE war_room_id = $1`,
+      [session.warRoomId, campaignId],
+    );
+  } else {
+    await ctx.pool.query(
+      `UPDATE campaigns
+       SET outcome_metrics_json = outcome_metrics_json || $2::jsonb,
+           updated_at = NOW()
+       WHERE campaign_id = $1`,
+      [campaignId, JSON.stringify({ lastWarRoomVerdict: session.warRoomId })],
+    );
+  }
+
+  // 3) Supervisor revisit alarm: one shot, a day out, so the town checks whether
+  //    the decree actually worked instead of trusting the meeting.
+  const ownerTz = String(
+    await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+  );
+  const revisit = await ctx.chrono.createSchedule(ctx.pool, {
+    scheduleKind: 'AI_SELF_TIMER',
+    creatorAgentId: session.convenerAgentId,
+    targetAgentId: session.convenerAgentId,
+    zoneId: 'zone.citadel',
+    triggerMode: 'DELAY_ONCE',
+    delayMinutes: 24 * 60,
+    wakeReason: `圆桌法令回访：${session.topic.slice(0, 120)}`,
+    maxRuns: 1,
+    perRunTokenBudget: 20_000,
+    timeZone: ownerTz,
+  }).catch(() => null);
+
+  ctx.wsHub.publishVisual('WAR_ROOM_RESOLVED', {
+    warRoomId: session.warRoomId,
+    status: session.status,
+    campaignId,
+    dossierEventId: archived.event.eventId,
+  });
+
+  return {
+    ok: true,
+    dossierEventId: archived.event.eventId,
+    campaignId,
+    revisitScheduleId: revisit?.scheduleId ?? null,
+  };
+}
 }
