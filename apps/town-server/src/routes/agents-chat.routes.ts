@@ -5,6 +5,11 @@ import { AgentRoleSchema, ChatModeSchema } from '@ai-town/shared-types';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
+import {
+  detectCorrection,
+  draftCorrectionCard,
+  ingestExperienceCandidate,
+} from '@ai-town/municipal-zones';
 
 const CreateAgentSchema = z.object({
   agent_id: z.string().min(1).max(64),
@@ -334,6 +339,11 @@ export function registerAgentsChatRoutes(
       };
     }
 
+    // Spec 8.3 #11: a correction in chat becomes a sanitized experience card.
+    // Detected before the transaction so the (cheap) marker scan is not inside
+    // the lock, and ingested after commit so a slow sanitizer cannot hold it.
+    const correctionSignal = detectCorrection(scrubbedInput);
+
     // DIRECTIVE path: append to task_checkpoints.pending_user_directives & queue urgent wakeup
     const directiveResult = await withTransaction(ctx.pool, async (client) => {
       const userMsgRes = await client.query<Record<string, unknown>>(
@@ -398,6 +408,49 @@ export function registerAgentsChatRoutes(
       taskId: directiveResult.targetTaskId,
       queuedEventId: directiveResult.eventId,
     });
+
+    if (correctionSignal.isCorrection) {
+      // Skip exact repeats: the same correction sent twice is one lesson, and
+      // duplicates would each occupy a pre-task Top-6 slot.
+      const alreadyLearned = await ctx.pool
+        .query(
+          `SELECT 1 FROM experience_playbooks
+            WHERE scope_zone_id = $1 AND pitfall_warning = $2
+            LIMIT 1`,
+          [
+            String(agent['current_zone_id'] ?? 'zone.citadel'),
+            scrubbedInput.slice(0, 200),
+          ],
+        )
+        .then((res) => (res.rowCount ?? 0) > 0)
+        .catch(() => false);
+
+      if (!alreadyLearned) {
+        // Best-effort: a failed card write must not fail the directive itself.
+        void ingestExperienceCandidate(ctx.pool, ctx.sanitizer, {
+        scopeZoneId: String(agent['current_zone_id'] ?? 'zone.citadel'),
+        ...draftCorrectionCard(scrubbedInput, {
+          agentRole: String(agent['role']),
+          zoneId: String(agent['current_zone_id'] ?? 'zone.citadel'),
+        }),
+        // Drafted from the message text alone, so it needs a human (or a later
+        // model pass) to sharpen — never auto-trusted as an iron law.
+        confidenceScore: 0.5,
+        sourceTaskIds: [],
+        }).catch((err: unknown) => {
+          request.log.warn(
+            { agentId: id, reason: err instanceof Error ? err.message : String(err) },
+            'correction card ingest failed',
+          );
+        });
+
+        ctx.wsHub.publishVisual('CORRECTION_CAPTURED', {
+          agentId: id,
+          score: correctionSignal.score,
+          matchedMarkers: correctionSignal.matchedMarkers,
+        });
+      }
+    }
 
     return {
       ok: true,

@@ -15,3 +15,4 @@ export * from './services/library-curator.js';
 export * from './services/concierge-lunar.js';
 export * from './services/audit-cleaner.js';
 export * from './services/perception-rules.js';
+export * from './services/correction-detector.js';
