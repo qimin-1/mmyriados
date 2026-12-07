@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { BarChart3, Check, Compass, KeyRound, Lock, PackageCheck, Settings, Sparkles, X } from 'lucide-react';
 import { townApi } from '../api/client';
+import { ImChannelsPanel } from './ImChannelsPanel';
 import { useTownStore } from '../store/townStore';
 import type { ActivationLogRecord, ApprovalRecord } from '../types/town';
 
@@ -421,6 +422,8 @@ function SettingsPanel() {
           </button>
         </div>
       </div>
+
+      <ImChannelsPanel />
 
       <div className="p-3 rounded-2xl bg-slate-900/75 border border-slate-800 space-y-2">
         <div className="font-medium text-rose-200 flex items-center gap-1.5">

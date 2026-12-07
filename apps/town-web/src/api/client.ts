@@ -352,6 +352,154 @@ export const townApi = {
     requestJson<{ ok: boolean }>(`/api/skills/${encodeURIComponent(skillId)}/rollback`, { method: 'POST' }),
 
   getNexusGraph: () => requestJson<{ nodes: NexusNodeRecord[]; edges: NexusEdgeRecord[] }>('/api/nexus/graph'),
+
+  // --- WP-06: edge devices, pairing, IM channels, strategy, audit -----------
+  getEdgeDevices: () =>
+    requestJson<{
+      devices: Array<{
+        device_id: string;
+        device_type: string;
+        online_status: string;
+        latest_metrics: Record<string, unknown>;
+        last_seen_at: string;
+        paired_at: string | null;
+      }>;
+    }>('/api/edge/devices'),
+
+  createPairingCode: (deviceType: string) =>
+    requestJson<{ ok: boolean; pairingCode: string; deviceType: string; expiresAt: string }>(
+      '/api/edge/pairing-code',
+      { method: 'POST', body: JSON.stringify({ deviceType }) },
+    ),
+
+  revokeEdgeDevice: (deviceId: string) =>
+    requestJson<{ ok: boolean }>(`/api/edge/devices/${encodeURIComponent(deviceId)}/revoke`, {
+      method: 'POST',
+    }),
+
+  getImChannels: () =>
+    requestJson<{
+      channels: Array<{
+        kind: string;
+        secretAlias: string;
+        secretResolved: boolean;
+        options?: Record<string, string>;
+      }>;
+      quietHours: string;
+      digestEnabled: boolean;
+    }>('/api/im/channels'),
+
+  saveImChannels: (body: {
+    channels: Array<{ kind: string; secretAlias: string; options?: Record<string, string> }>;
+    quietHours?: string;
+    digestEnabled?: boolean;
+  }) =>
+    requestJson<{ ok: boolean; channels: number; appliesAfterRestart: boolean }>('/api/im/channels', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  testImChannel: () =>
+    requestJson<{ ok: boolean; delivered: number; failed?: number; message?: string }>('/api/im/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  getHorizons: (scopeType: string, scopeId: string) => {
+    const qs = new URLSearchParams({ scopeType, scopeId });
+    return requestJson<{ horizons: Record<string, unknown> }>(`/api/strategy/horizons?${qs.toString()}`);
+  },
+
+  rollHorizons: (body: {
+    scopeType: string;
+    scopeId: string;
+    ownerAgentId: string;
+    h1Current?: Record<string, unknown>;
+    h2NextReady?: Record<string, unknown>;
+    h3LongTerm?: Record<string, unknown>;
+  }) =>
+    requestJson<{ horizons: Record<string, unknown> }>('/api/strategy/horizons/roll', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  promoteHorizons: (body: {
+    scopeType: string;
+    scopeId: string;
+    branch: 'success' | 'blocked';
+    nextH2?: Record<string, unknown>;
+  }) =>
+    requestJson<{ result: Record<string, unknown> }>('/api/strategy/horizons/promote', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  openWarRoom: (body: {
+    convenerAgentId: string;
+    participantIds: string[];
+    topic: string;
+  }) =>
+    requestJson<{ session: Record<string, unknown> }>('/api/war-room', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  resolveWarRoom: (id: string, body: { finalResolution: Record<string, unknown>; status: string }) =>
+    requestJson<{ session: Record<string, unknown> }>(
+      `/api/war-room/${encodeURIComponent(id)}/resolve`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+
+  spawnClones: (agentId: string, body: { count: number }) =>
+    requestJson<{ spawned: Array<Record<string, unknown>> }>(
+      `/api/agents/${encodeURIComponent(agentId)}/clones`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+
+  getAuditExceptions: (limit = 50) =>
+    requestJson<{
+      exceptions: Array<{
+        event_id: string;
+        summary: string;
+        payload: Record<string, unknown>;
+        created_at: string;
+      }>;
+    }>(`/api/audit/exceptions?limit=${limit}`),
+
+  getAuditSweepPreview: () =>
+    requestJson<{ deadRows: number; zombieSchedules: number; nextAuditAt: string }>(
+      '/api/audit/sweep-preview',
+    ),
+
+  getAuditTaskLadder: (taskId: string) =>
+    requestJson<{
+      task: { task_id: string; title: string; status: string; target_zone_id: string };
+      ladder: {
+        l1Retries: number;
+        maxL1Retries: number;
+        reworks: number;
+        maxReworks: number;
+        escalated: boolean;
+      };
+      activations: Array<{
+        summary_text: string;
+        wakeup_source: string;
+        status: string;
+        created_at: string;
+      }>;
+    }>(`/api/audit/task/${encodeURIComponent(taskId)}/ladder`),
+
+  healTask: (taskId: string) =>
+    requestJson<{ ok: boolean; outcome: unknown }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/heal`,
+      { method: 'POST' },
+    ),
+
+  auditSweep: () =>
+    requestJson<{ ok: boolean; summary: unknown; nextAuditAt: string }>('/api/audit/sweep', {
+      method: 'POST',
+    }),
+
   previewNexusBlast: (nodeId: string) =>
     requestJson<{
       rootNodeId: string;

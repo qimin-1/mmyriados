@@ -3,6 +3,8 @@ import { townApi } from '../api/client';
 import { DynamicZoneBridge } from '../schema-bridge/DynamicZoneBridge';
 import { useTownStore } from '../store/townStore';
 import { ArchivesDossierView } from './ArchivesDossierView';
+import { AuditOpsView } from './AuditOpsView';
+import { CitadelStrategyView } from './CitadelStrategyView';
 import { LibraryNebulaView } from './LibraryNebulaView';
 import { NexusRailwayView } from './NexusRailwayView';
 import { PerceptionRadarView } from './PerceptionRadarView';
@@ -72,9 +74,12 @@ export function BuildingModal() {
         return (
           <div className="space-y-3">
             <DynamicZoneBridge zone={zone} uiSchema={zone.ui_schema_json} />
+            <CitadelStrategyView />
             <ConciergeCalendarView />
           </div>
         );
+      case 'zone.audit_ops':
+        return <AuditOpsView />;
       default:
         return <DynamicZoneBridge zone={zone} uiSchema={zone.ui_schema_json} />;
     }

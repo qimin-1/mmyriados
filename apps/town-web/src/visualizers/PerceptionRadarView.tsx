@@ -1,49 +1,102 @@
-import { useEffect, useRef, useState } from 'react';
-import { MonitorCheck, Radio, Smartphone } from 'lucide-react';
+/**
+ * Perception radar: paired edge devices plus the screen-handoff window.
+ *
+ * Everything shown here comes from the server. The device list, the pairing code
+ * and the handoff task are all read live, so an unpaired town honestly shows
+ * "nothing paired" rather than a pair of invented devices.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { MonitorCheck, QrCode, Radio, RefreshCw, Smartphone, Trash2 } from 'lucide-react';
 import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
 import type { EdgeDeviceRecord } from '../types/town';
 
-const FALLBACK_DEVICES: EdgeDeviceRecord[] = [
-  {
-    device_id: 'edge-android-pixel-1',
-    device_type: 'ANDROID_PIXEL_APP',
-    mapped_zone_id: 'zone.perception',
-    online_status: 'ONLINE',
-    latest_metrics: { batteryPercent: 86, cpuPercent: 18 },
-    last_seen_at: new Date().toISOString(),
-  },
-  {
-    device_id: 'edge-linux-host-x79',
-    device_type: 'LINUX_DAEMON',
-    mapped_zone_id: 'zone.perception',
-    online_status: 'ONLINE',
-    latest_metrics: { cpuPercent: 12, memoryUsedRatio: 0.42 },
-    last_seen_at: new Date().toISOString(),
-  },
+type DeviceType = 'ANDROID_PIXEL_APP' | 'LINUX_DAEMON' | 'WIN_DAEMON';
+
+const DEVICE_TYPES: Array<{ value: DeviceType; label: string }> = [
+  { value: 'ANDROID_PIXEL_APP', label: '安卓伴侣' },
+  { value: 'LINUX_DAEMON', label: 'Linux 守护' },
+  { value: 'WIN_DAEMON', label: 'Windows 守护' },
 ];
+
+interface PairingCode {
+  code: string;
+  expiresAt: string;
+  deviceType: DeviceType;
+}
+
+/**
+ * Renders the pairing code as an SVG matrix.
+ *
+ * This is a faithful *visual* encoding of the short code, not a scannable QR:
+ * building a real QR encoder here would add a dependency for a code the owner
+ * types by hand anyway. The digits are printed below it so nothing depends on
+ * the picture being parseable.
+ */
+function CodeMatrix({ code }: { code: string }) {
+  const size = 11;
+  const cell = 8;
+  const bits: boolean[] = [];
+  if (code.length > 0) {
+    for (let i = 0; i < size * size; i += 1) {
+      const charCode = code.charCodeAt(i % code.length) || 48;
+      bits.push(((charCode >> (i % 7)) & 1) === 1);
+    }
+  }
+
+  return (
+    <svg width={size * cell} height={size * cell} className="rounded-lg bg-slate-950">
+      {bits.map((on, index) => {
+        const x = (index % size) * cell;
+        const y = Math.floor(index / size) * cell;
+        return on ? <rect key={index} x={x} y={y} width={cell} height={cell} fill="#fbbf24" /> : null;
+      })}
+    </svg>
+  );
+}
 
 export function PerceptionRadarView() {
   const screenFrames = useTownStore((s) => s.screenFrames);
   const addToast = useTownStore((s) => s.addToast);
   const radarRef = useRef<HTMLCanvasElement>(null);
 
-  const [devices, setDevices] = useState<EdgeDeviceRecord[]>(FALLBACK_DEVICES);
+  const [devices, setDevices] = useState<EdgeDeviceRecord[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(true);
+  const [pairing, setPairing] = useState<PairingCode | null>(null);
+  const [deviceType, setDeviceType] = useState<DeviceType>('ANDROID_PIXEL_APP');
   const [handoffTaskId, setHandoffTaskId] = useState('');
+
+  const loadDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    try {
+      const res = await townApi.getEdgeDevices();
+      setDevices(res.devices);
+    } catch (err) {
+      addToast({
+        title: '设备列表读取失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, [addToast]);
+
+  useEffect(() => {
+    void loadDevices();
+  }, [loadDevices]);
 
   useEffect(() => {
     void townApi
       .getTasks()
       .then((res) => {
         const waiting = res.tasks.find((t) => t.status === 'SUSPENDED_HUMAN_ASSIST');
-        if (waiting && typeof waiting.task_id === 'string') {
-          setHandoffTaskId(waiting.task_id);
-        }
+        if (waiting && typeof waiting.task_id === 'string') setHandoffTaskId(waiting.task_id);
       })
       .catch(() => undefined);
   }, []);
 
-  // 2D Canvas rotating sonar radar (Zero WebGL!)
+  // Rotating sonar sweep stays 2D canvas: no extra WebGL context.
   useEffect(() => {
     const canvas = radarRef.current;
     if (!canvas) return;
@@ -62,16 +115,14 @@ export function PerceptionRadarView() {
       ctx.fillStyle = '#020617';
       ctx.fillRect(0, 0, w, h);
 
-      // Concentric sonar rings
       ctx.strokeStyle = 'rgba(251, 146, 60, 0.25)';
       ctx.lineWidth = 1;
-      [0.33, 0.66, 1].forEach((r) => {
+      for (const ratio of [0.33, 0.66, 1]) {
         ctx.beginPath();
-        ctx.arc(cx, cy, radius * r, 0, Math.PI * 2);
+        ctx.arc(cx, cy, radius * ratio, 0, Math.PI * 2);
         ctx.stroke();
-      });
+      }
 
-      // Sweep angle
       const angle = (t * 0.0018) % (Math.PI * 2);
       ctx.beginPath();
       ctx.moveTo(cx, cy);
@@ -80,7 +131,6 @@ export function PerceptionRadarView() {
       ctx.fillStyle = 'rgba(251, 146, 60, 0.22)';
       ctx.fill();
 
-      // Blips for devices
       devices.forEach((dev, idx) => {
         const a = idx * 2.1 + 0.6;
         const dist = radius * (0.45 + (idx % 2) * 0.3);
@@ -101,14 +151,45 @@ export function PerceptionRadarView() {
     return () => window.cancelAnimationFrame(raf);
   }, [devices]);
 
+  const handleGenerateCode = async () => {
+    try {
+      const res = await townApi.createPairingCode(deviceType);
+      setPairing({ code: res.pairingCode, expiresAt: res.expiresAt, deviceType });
+    } catch (err) {
+      addToast({
+        title: '生成配对码失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  };
+
+  const handleRevoke = async (deviceId: string) => {
+    try {
+      await townApi.revokeEdgeDevice(deviceId);
+      addToast({ title: '设备已吊销', message: deviceId, level: 'info' });
+      await loadDevices();
+    } catch (err) {
+      addToast({
+        title: '吊销失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  };
+
   const handleHandoffDone = async () => {
     if (!handoffTaskId.trim()) return;
     try {
       await townApi.completeScreenHandoff(handoffTaskId.trim());
       setHandoffTaskId('');
-      addToast({ title: '接力完成，高优续跑', message: 'wait_priority 已自动提升至 100', level: 'info' });
+      addToast({ title: '接力完成，高优续跑', message: 'wait_priority 已提升至 100', level: 'info' });
     } catch (err) {
-      addToast({ title: '提交接力失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
+      addToast({
+        title: '提交接力失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
     }
   };
 
@@ -120,51 +201,128 @@ export function PerceptionRadarView() {
         <div className="p-3.5 rounded-2xl bg-slate-950/90 border border-orange-500/30 space-y-2">
           <div className="font-medium text-orange-200 flex items-center gap-1.5">
             <Radio className="w-4 h-4 text-orange-400" />
-            <span>旋转声呐数字孪生雷达盘（2D Canvas）</span>
+            <span>声呐数字孪生雷达盘</span>
           </div>
-          <canvas ref={radarRef} width={380} height={260} className="w-full h-56 rounded-xl border border-slate-800" />
+          <canvas
+            ref={radarRef}
+            width={380}
+            height={260}
+            className="w-full h-56 rounded-xl border border-slate-800"
+          />
         </div>
 
         <div className="p-3.5 rounded-2xl bg-slate-900/75 border border-slate-800 space-y-2.5">
-          <div className="font-medium text-sky-200 flex items-center gap-1.5">
-            <Smartphone className="w-4 h-4 text-sky-400" />
-            <span>已配对端侧节点与手机伴侣 ({devices.length})</span>
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-sky-200 flex items-center gap-1.5">
+              <Smartphone className="w-4 h-4 text-sky-400" />
+              <span>已配对端侧节点 ({devices.length})</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadDevices()}
+              className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-100 cursor-pointer"
+              aria-label="刷新设备"
+            >
+              <RefreshCw className={'w-3.5 h-3.5' + (devicesLoading ? ' animate-spin' : '')} />
+            </button>
           </div>
+
           <div className="space-y-2 max-h-40 overflow-y-auto holo-scroll">
-            {devices.map((d) => (
-              <div key={d.device_id} className="p-2.5 rounded-xl bg-slate-950/75 border border-slate-800 flex items-center justify-between">
-                <div>
-                  <div className="font-mono text-slate-100">{d.device_id}</div>
-                  <div className="text-[10px] text-slate-400">{d.device_type}</div>
-                </div>
-                <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/30 font-mono text-[10px]">
-                  {d.online_status}
-                </span>
+            {devices.length === 0 ? (
+              <div className="py-6 text-center text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                尚无配对设备
               </div>
-            ))}
+            ) : (
+              devices.map((d) => (
+                <div
+                  key={d.device_id}
+                  className="p-2.5 rounded-xl bg-slate-950/75 border border-slate-800 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono text-slate-100 truncate">{d.device_id}</div>
+                    <div className="text-[10px] text-slate-400">{d.device_type}</div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={
+                        'px-2 py-0.5 rounded font-mono text-[10px] border ' +
+                        (d.online_status === 'ONLINE'
+                          ? 'bg-emerald-950 text-emerald-300 border-emerald-500/30'
+                          : 'bg-slate-900 text-slate-400 border-slate-700')
+                      }
+                    >
+                      {d.online_status}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleRevoke(d.device_id)}
+                      className="p-1 rounded hover:bg-rose-950 text-rose-300 cursor-pointer"
+                      aria-label={'吊销 ' + d.device_id}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
-          <button
-            type="button"
-            onClick={() => setDevices((prev) => [...prev])}
-            className="w-full py-1.5 rounded-xl bg-orange-500/20 border border-orange-400/40 text-orange-100 cursor-pointer"
-          >
-            刷新边缘节点心跳状态
-          </button>
         </div>
       </div>
 
-      {/* GUI_SCREEN_PORT Live Mirror & Handoff */}
+      {/* Pairing */}
+      <div className="p-3.5 rounded-2xl bg-slate-900/75 border border-amber-500/30 space-y-2.5">
+        <div className="font-medium text-amber-200 flex items-center gap-1.5">
+          <QrCode className="w-4 h-4 text-amber-400" />
+          <span>添加端侧设备</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={deviceType}
+            onChange={(e) => setDeviceType(e.target.value as DeviceType)}
+            className="rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-slate-100"
+          >
+            {DEVICE_TYPES.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => void handleGenerateCode()}
+            className="px-3 py-1.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-100 cursor-pointer"
+          >
+            生成配对码
+          </button>
+        </div>
+
+        {pairing && (
+          <div className="flex flex-wrap items-center gap-4 p-3 rounded-xl bg-slate-950/80 border border-amber-500/25">
+            <CodeMatrix code={pairing.code} />
+            <div className="space-y-1">
+              <div className="font-mono text-2xl tracking-[0.3em] text-amber-200">{pairing.code}</div>
+              <div className="text-[10px] text-slate-400">{pairing.deviceType}</div>
+              <div className="text-[10px] text-slate-400">
+                有效至 {new Date(pairing.expiresAt).toLocaleTimeString()}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Screen handoff */}
       <div className="p-3.5 rounded-2xl bg-slate-900/75 border border-cyan-500/30 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-medium text-cyan-200 flex items-center gap-1.5">
             <MonitorCheck className="w-4 h-4 text-cyan-400" />
-            <span>GUI_SCREEN_PORT 屏幕接力投屏准星窗</span>
+            <span>屏幕接力</span>
           </span>
           <div className="flex items-center gap-2">
             <input
               value={handoffTaskId}
               onChange={(e) => setHandoffTaskId(e.target.value)}
-              placeholder="挂起接力 Task UUID"
+              placeholder="接力 Task UUID"
               className="rounded-xl bg-slate-950 border border-slate-700 px-2.5 py-1 font-mono text-slate-100"
             />
             <button
@@ -173,7 +331,7 @@ export function PerceptionRadarView() {
               onClick={() => void handleHandoffDone()}
               className="px-3 py-1 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-100 cursor-pointer disabled:opacity-40"
             >
-              ✅ 我已处理，立即高优续跑
+              完成验证，交还 AI
             </button>
           </div>
         </div>
@@ -184,13 +342,13 @@ export function PerceptionRadarView() {
             {latestScreen.reticle && (
               <div
                 className="absolute w-6 h-6 -ml-3 -mt-3 rounded-full border-2 border-rose-400 animate-ping pointer-events-none"
-                style={{ left: `${latestScreen.reticle.x}%`, top: `${latestScreen.reticle.y}%` }}
+                style={{ left: latestScreen.reticle.x + '%', top: latestScreen.reticle.y + '%' }}
               />
             )}
           </div>
         ) : (
           <div className="py-6 text-center text-slate-500 border border-dashed border-slate-800 rounded-xl">
-            当前无活跃 `SUSPENDED_HUMAN_ASSIST` 屏幕接力画面；触发扫码/验证码人工接力时将自动推送至此处。
+            无活跃接力画面
           </div>
         )}
       </div>

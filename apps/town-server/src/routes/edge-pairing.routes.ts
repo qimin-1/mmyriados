@@ -157,13 +157,28 @@ export function registerEdgePairingRoutes(
   });
 
   app.get('/api/edge/devices', async () => {
+    // Pairing rows say a device *was* entrusted; hot state says whether it is
+    // still reachable. The console needs both, and an absent hot row must read as
+    // OFFLINE rather than being guessed.
     const res = await ctx.pool.query(
-      `SELECT device_id, device_type, status, paired_at, created_at
-         FROM edge_pairing_tokens
-        WHERE status = 'PAIRED'
-        ORDER BY paired_at DESC NULLS LAST`,
+      `SELECT t.device_id,
+              t.device_type,
+              t.paired_at,
+              t.created_at,
+              h.online_status,
+              h.latest_metrics,
+              h.last_seen_at
+         FROM edge_pairing_tokens t
+         LEFT JOIN perception_hot_states h ON h.device_id = t.device_id
+        WHERE t.status = 'PAIRED'
+        ORDER BY t.paired_at DESC NULLS LAST`,
     );
-    return { devices: res.rows };
+    const devices = res.rows.map((row) => ({
+      ...row,
+      online_status: row.online_status === 'ONLINE' ? 'ONLINE' : 'OFFLINE',
+      latest_metrics: row.latest_metrics ?? {},
+    }));
+    return { devices };
   });
 
   app.post('/api/edge/devices/:id/revoke', async (request, reply) => {
