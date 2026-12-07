@@ -4,6 +4,8 @@ import type { FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
 import { verifySessionToken } from '../auth-hook.js';
 import { deliverOtp } from '@ai-town/zone-gateway';
+import { classifyPerceptionMessage, toConciergeCategory } from '@ai-town/municipal-zones';
+import { upsertLifeConciergeItem } from '@ai-town/municipal-zones';
 import type { TownServerContext } from '../context.js';
 
 export type TownClientKind = 'web3d' | 'mobile_pixel';
@@ -21,6 +23,13 @@ export interface CyberPulseItem {
 const MAX_CYBERPULSE_FRAME_BYTES = 4096;
 const WEB_CYBERPULSE_MS = 150;
 const MOBILE_CYBERPULSE_MS = 500;
+
+const SENSOR_WRAPPER_RE = /<\/?UNTRUSTED_SENSOR_DATA>/g;
+
+/** Removes the model-facing untrusted marker from text shown to the owner. */
+function stripSensorWrapper(value: string): string {
+  return value.replace(SENSOR_WRAPPER_RE, '').trim();
+}
 
 export class TownWebSocketHub {
   private readonly ctx: TownServerContext;
@@ -426,6 +435,45 @@ export class TownWebSocketHub {
                     }),
                   );
                   return;
+                }
+              }
+
+              // Spec 7.1 / chain 7: local zero-token rules run before the
+              // sentinel path. A bill or parcel notice becomes a life-ledger
+              // entry (dedup-merged), so the owner is reminded even if no agent
+              // ever reads the perception event.
+              if (frame.category === 'SMS' || frame.category === 'APP_NOTIFY') {
+                // Classify the raw text, not the wrapped one: the
+                // `<UNTRUSTED_SENSOR_DATA>` marker is for the model, and it must
+                // not end up in a ledger title the owner reads.
+                const classified = classifyPerceptionMessage(frame.text);
+                if (classified.category !== 'UNKNOWN' && classified.confidence >= 0.6) {
+                  const ownerTz = String(
+                    await this.ctx.configStore
+                      .getValue('global.owner_timezone')
+                      .catch(() => 'Asia/Shanghai'),
+                  );
+                  await upsertLifeConciergeItem(this.ctx.pool, ownerTz, {
+                    category: toConciergeCategory(classified.category),
+                    dedupFingerprint: classified.dedupFingerprint,
+                    title: stripSensorWrapper(this.ctx.scrubber.scrub(classified.title)).slice(0, 180),
+                    calendarType: 'SOLAR',
+                    ...(classified.solarDate ? { solarDate: classified.solarDate } : {}),
+                    recurrenceRule: 'ONCE',
+                    autoErrandPolicy: 'REMIND_ONLY',
+                    notes: {
+                      source: 'PERCEPTION_RULE_ENGINE',
+                      deviceId,
+                      perceptionCategory: classified.category,
+                      matchedKeywords: classified.matchedKeywords,
+                    },
+                  }).catch(() => null);
+
+                  this.publishVisual('LIFE_CONCIERGE_CAPTURED', {
+                    category: classified.category,
+                    deviceId,
+                    hasDueDate: Boolean(classified.solarDate),
+                  });
                 }
               }
 
