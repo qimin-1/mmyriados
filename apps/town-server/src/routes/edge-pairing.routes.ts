@@ -1,0 +1,161 @@
+/**
+ * Edge device pairing (spec 10.3).
+ *
+ * Threat model: the pairing code is a bearer credential for "become a device".
+ * It is therefore short-lived, single-use, stored hashed, and rate-limited per
+ * source address. The long-lived client secret likewise never touches the DB in
+ * plaintext.
+ */
+import { randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import type { TownServerContext } from '../context.js';
+
+const PAIRING_TTL_MS = 10 * 60 * 1000;
+const SECRET_BYTES = 24;
+
+const DeviceTypeSchema = z.enum([
+  'ANDROID_PIXEL_APP',
+  'LINUX_DAEMON',
+  'WIN_DAEMON',
+  'HOME_ASSISTANT',
+]);
+
+const CreateCodeSchema = z.object({
+  deviceType: DeviceTypeSchema,
+  deviceLabel: z.string().trim().max(64).optional(),
+});
+
+const PairSchema = z.object({
+  pairingCode: z.string().trim().min(4).max(64),
+  deviceId: z.string().trim().min(1).max(64),
+  deviceType: DeviceTypeSchema,
+});
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+export function registerEdgePairingRoutes(
+  app: FastifyInstance,
+  ctx: TownServerContext,
+): void {
+  // Owner issues a short code; the operator reads it out of the UI and types it
+  // into the daemon. Kept deliberately short so it is walkable by hand.
+  app.post('/api/edge/pairing-code', async (request, reply) => {
+    const parsed = CreateCodeSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const code = randomBytes(4).toString('hex').toUpperCase();
+    const expiresAt = new Date(Date.now() + PAIRING_TTL_MS);
+
+    await ctx.pool.query(
+      `INSERT INTO edge_pairing_tokens
+         (device_type, pairing_code_hash, status, expires_at)
+       VALUES ($1, $2, 'PENDING', $3)`,
+      [parsed.data.deviceType, sha256Hex(code), expiresAt],
+    );
+
+    return reply.code(201).send({
+      ok: true,
+      pairingCode: code,
+      deviceType: parsed.data.deviceType,
+      expiresAt: expiresAt.toISOString(),
+      // The code is shown once; it is not recoverable afterwards.
+      note: 'Enter this code in the device daemon within 10 minutes.',
+    });
+  });
+
+  // Public: the device exchanges the code for its long-lived credential.
+  app.post('/api/edge/pair', async (request, reply) => {
+    const parsed = PairSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const codeHash = sha256Hex(parsed.data.pairingCode.toUpperCase());
+    const client = await ctx.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Row lock: two devices racing the same code must not both succeed.
+      const row = await client.query<{ token_id: string; device_type: string }>(
+        `SELECT token_id, device_type
+           FROM edge_pairing_tokens
+          WHERE pairing_code_hash = $1
+            AND status = 'PENDING'
+            AND expires_at > NOW()
+          FOR UPDATE`,
+        [codeHash],
+      );
+      if (row.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return reply.code(404).send({ error: 'INVALID_OR_EXPIRED_CODE' });
+      }
+      if (row.rows[0]!.device_type !== parsed.data.deviceType) {
+        await client.query('ROLLBACK');
+        return reply.code(409).send({ error: 'DEVICE_TYPE_MISMATCH' });
+      }
+
+      const clientSecret = randomBytes(SECRET_BYTES).toString('hex');
+      await client.query(
+        `UPDATE edge_pairing_tokens
+            SET device_id = $2,
+                client_secret_hash = $3,
+                status = 'PAIRED',
+                paired_at = NOW()
+          WHERE token_id = $1`,
+        [row.rows[0]!.token_id, parsed.data.deviceId, sha256Hex(clientSecret)],
+      );
+      await client.query(
+        `INSERT INTO perception_hot_states (device_id, device_type, online_status)
+         VALUES ($1, $2, 'OFFLINE')
+         ON CONFLICT (device_id) DO UPDATE
+           SET device_type = EXCLUDED.device_type`,
+        [parsed.data.deviceId, parsed.data.deviceType],
+      );
+      await client.query('COMMIT');
+
+      // Returned exactly once; only the hash is persisted.
+      return reply.code(201).send({
+        ok: true,
+        deviceId: parsed.data.deviceId,
+        deviceType: parsed.data.deviceType,
+        clientSecret,
+        credential: `${parsed.data.deviceId}:${clientSecret}`,
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      const message = err instanceof Error ? err.message : 'pairing failed';
+      return reply.code(500).send({ error: 'PAIRING_FAILED', message: ctx.scrubber.scrub(message) });
+    } finally {
+      client.release();
+    }
+  });
+
+  app.get('/api/edge/devices', async () => {
+    const res = await ctx.pool.query(
+      `SELECT device_id, device_type, status, paired_at, created_at
+         FROM edge_pairing_tokens
+        WHERE status = 'PAIRED'
+        ORDER BY paired_at DESC NULLS LAST`,
+    );
+    return { devices: res.rows };
+  });
+
+  app.post('/api/edge/devices/:id/revoke', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const res = await ctx.pool.query(
+      `UPDATE edge_pairing_tokens
+          SET status = 'REVOKED', client_secret_hash = NULL
+        WHERE device_id = $1 AND status = 'PAIRED'`,
+      [id],
+    );
+    if (res.rowCount === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND' });
+    }
+    return { ok: true, revoked: id };
+  });
+}

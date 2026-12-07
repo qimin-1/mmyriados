@@ -1,0 +1,237 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import path from 'node:path';
+import { SYSTEM_CONFIG_DEFAULTS } from '@ai-town/shared-types';
+
+export interface DepotDbClient {
+  query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+export interface DepotServiceOptions {
+  readonly depotRoot: string;
+  readonly db?: DepotDbClient;
+}
+
+export interface PutDepotArtifactInput {
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly producerZoneId: string;
+  readonly producerTaskId?: string;
+  readonly buffer?: Buffer;
+  readonly sourcePath?: string;
+  readonly isPinned?: boolean;
+  readonly retentionDays?: number;
+}
+
+export interface DepotArtifactRecord {
+  readonly artifactUri: string;
+  readonly sha256Hash: string;
+  readonly storageRelPath: string;
+  readonly absolutePath: string;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly byteSize: number;
+  readonly isPinned: boolean;
+}
+
+export interface StageArtifactResult {
+  readonly stagedPath: string;
+  readonly method: 'HARDLINK' | 'COW_COPY' | 'FALLBACK_COPY';
+  readonly sha256Hash: string;
+}
+
+const DEPOT_URI_RE = /^depot:\/\/sha256:([0-9a-f]{64})\/(.+)$/;
+
+function sanitizeFileName(rawName: string): string {
+  const base = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!base || base === '.' || base === '..') {
+    return 'artifact.bin';
+  }
+  return base;
+}
+
+export function parseDepotUri(uri: string): { sha256: string; fileName: string } | null {
+  const match = DEPOT_URI_RE.exec(uri);
+  if (!match) return null;
+  return { sha256: match[1]!, fileName: sanitizeFileName(match[2]!) };
+}
+
+/**
+ * Content-addressed read-only logistics depot (data/depot/<sha256>/<filename>, chmod 0444).
+ * Handles EXDEV cross-device fallback and SHA-256 integrity checks.
+ */
+export class DepotService {
+  private readonly depotRoot: string;
+  private readonly db?: DepotDbClient;
+
+  constructor(options: DepotServiceOptions) {
+    this.depotRoot = path.resolve(options.depotRoot);
+    this.db = options.db;
+  }
+
+  async putArtifact(input: PutDepotArtifactInput): Promise<DepotArtifactRecord> {
+    const content = input.buffer
+      ? input.buffer
+      : input.sourcePath
+        ? await fs.readFile(path.resolve(input.sourcePath))
+        : null;
+
+    if (!content) {
+      throw new Error('DepotService.putArtifact requires either buffer or sourcePath');
+    }
+
+    const sha256Hash = crypto.createHash('sha256').update(content).digest('hex');
+    const safeFileName = sanitizeFileName(input.fileName);
+    const relDir = sha256Hash;
+    const storageRelPath = path.posix.join(relDir, safeFileName);
+    const dirPath = path.join(this.depotRoot, relDir);
+    const targetPath = path.join(dirPath, safeFileName);
+
+    await fs.mkdir(dirPath, { recursive: true, mode: 0o755 });
+
+    let existsValid = false;
+    try {
+      const existing = await fs.readFile(targetPath);
+      const existingHash = crypto.createHash('sha256').update(existing).digest('hex');
+      if (existingHash === sha256Hash) {
+        existsValid = true;
+      }
+    } catch {
+      existsValid = false;
+    }
+
+    if (!existsValid) {
+      const tmpPath = path.join(dirPath, `.tmp-${process.pid}-${Date.now()}-${safeFileName}`);
+      await fs.writeFile(tmpPath, content, { mode: 0o444 });
+      await fs.rename(tmpPath, targetPath);
+    }
+
+    // Always enforce 0444 read-only mode on master depot file
+    await fs.chmod(targetPath, 0o444);
+
+    const artifactUri = `depot://sha256:${sha256Hash}/${safeFileName}`;
+    const isPinned = input.isPinned ?? false;
+    const retentionDays =
+      input.retentionDays ?? SYSTEM_CONFIG_DEFAULTS['depot.temp_artifact_retention_days'];
+
+    if (this.db) {
+      await this.db.query(
+        `INSERT INTO depot_artifacts (
+          artifact_uri, sha256_hash, producer_zone_id, producer_task_id,
+          file_name, mime_type, byte_size, storage_rel_path, is_pinned, expires_at
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7, $8, $9,
+          CASE WHEN $9 THEN NULL ELSE NOW() + make_interval(days => $10) END
+        )
+        ON CONFLICT (artifact_uri) DO UPDATE SET
+          is_pinned = depot_artifacts.is_pinned OR EXCLUDED.is_pinned`,
+        [
+          artifactUri,
+          sha256Hash,
+          input.producerZoneId,
+          input.producerTaskId ?? null,
+          safeFileName,
+          input.mimeType,
+          content.byteLength,
+          storageRelPath,
+          isPinned,
+          retentionDays,
+        ],
+      );
+    }
+
+    return {
+      artifactUri,
+      sha256Hash,
+      storageRelPath,
+      absolutePath: targetPath,
+      fileName: safeFileName,
+      mimeType: input.mimeType,
+      byteSize: content.byteLength,
+      isPinned,
+    };
+  }
+
+  resolveMasterPath(artifactUri: string): string {
+    const parsed = parseDepotUri(artifactUri);
+    if (!parsed) {
+      throw new Error(`Invalid depot URI: ${artifactUri}`);
+    }
+    return path.join(this.depotRoot, parsed.sha256, parsed.fileName);
+  }
+
+  /**
+   * Stages a read-only artifact copy into a task input directory.
+   * Uses hardlink -> CoW clone -> copy fallback on EXDEV, enforcing 0444 on copy.
+   */
+  async stageForTask(
+    artifactUri: string,
+    targetDir: string,
+    options: { simulateExdev?: boolean; overrideFileName?: string } = {},
+  ): Promise<StageArtifactResult> {
+    const parsed = parseDepotUri(artifactUri);
+    if (!parsed) {
+      throw new Error(`Invalid depot URI: ${artifactUri}`);
+    }
+
+    const masterPath = this.resolveMasterPath(artifactUri);
+    const verified = await this.verifyIntegrity(artifactUri);
+    if (!verified.ok) {
+      throw new Error(`Depot master integrity failed for ${artifactUri}: ${verified.reason}`);
+    }
+
+    await fs.mkdir(path.resolve(targetDir), { recursive: true });
+    const destName = sanitizeFileName(options.overrideFileName ?? parsed.fileName);
+    const stagedPath = path.join(path.resolve(targetDir), destName);
+    await fs.rm(stagedPath, { force: true });
+
+    let method: StageArtifactResult['method'] = 'HARDLINK';
+    try {
+      if (options.simulateExdev) {
+        const err = new Error('Simulated cross-device link') as NodeJS.ErrnoException;
+        err.code = 'EXDEV';
+        throw err;
+      }
+      await fs.link(masterPath, stagedPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EXDEV' || code === 'EPERM' || code === 'EMLINK' || code === 'EEXIST') {
+        try {
+          await fs.copyFile(masterPath, stagedPath, fsConstants.COPYFILE_FICLONE);
+          method = 'COW_COPY';
+        } catch {
+          await fs.copyFile(masterPath, stagedPath);
+          method = 'FALLBACK_COPY';
+        }
+        await fs.chmod(stagedPath, 0o444);
+      } else {
+        throw err;
+      }
+    }
+
+    return { stagedPath, method, sha256Hash: parsed.sha256 };
+  }
+
+  /**
+   * Verifies master depot file is read-only (no write bits) and matches SHA-256.
+   */
+  async verifyIntegrity(artifactUri: string): Promise<{ ok: boolean; reason?: string; mode?: number }> {
+    const parsed = parseDepotUri(artifactUri);
+    if (!parsed) {
+      return { ok: false, reason: 'INVALID_URI' };
+    }
+    const masterPath = this.resolveMasterPath(artifactUri);
+    const stat = await fs.stat(masterPath);
+    const mode = stat.mode & 0o777;
+    if ((mode & 0o222) !== 0) {
+      return { ok: false, reason: `MASTER_NOT_READONLY (mode=${mode.toString(8)})`, mode };
+    }
+    const data = await fs.readFile(masterPath);
+    const actualHash = crypto.createHash('sha256').update(data).digest('hex');
+    if (actualHash !== parsed.sha256) {
+      return { ok: false, reason: 'SHA256_MISMATCH', mode };
+    }
+    return { ok: true, mode };
+  }
+}

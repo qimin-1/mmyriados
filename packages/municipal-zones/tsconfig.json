@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [{ "path": "../shared-types" }, { "path": "../kernel-core" }, { "path": "../memory-engine" }, { "path": "../model-router" }, { "path": "../nexus-graph" }, { "path": "../vault-security" }, { "path": "../zone-gateway" }, { "path": "../zone-runtime" }]
+}

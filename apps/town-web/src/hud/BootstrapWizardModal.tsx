@@ -1,0 +1,418 @@
+import { useState } from 'react';
+import { CheckCircle2, Cpu, Download, KeyRound, Loader2, ShieldAlert, Sparkles, X } from 'lucide-react';
+import { townApi } from '../api/client';
+import { useTownStore } from '../store/townStore';
+import type { ProtocolType } from '@ai-town/shared-types';
+
+export function BootstrapWizardModal() {
+  const bootstrapStatus = useTownStore((s) => s.bootstrapStatus);
+  const hostDoctor = useTownStore((s) => s.hostDoctor);
+  const authRequired = useTownStore((s) => s.authRequired);
+  const setAuthUser = useTownStore((s) => s.setAuthUser);
+  const setHostDoctor = useTownStore((s) => s.setHostDoctor);
+  const hydrateInitialState = useTownStore((s) => s.hydrateInitialState);
+  const addToast = useTownStore((s) => s.addToast);
+
+  const [dismissed, setDismissed] = useState(false);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Login / Setup fields
+  const [username, setUsername] = useState('owner');
+  const [password, setPassword] = useState('');
+  const [displayName, setDisplayName] = useState('镇长主人');
+
+  // Step 3 API Endpoint + Model fields
+  const [epName, setEpName] = useState('主力大模型中转站');
+  const [protocolType, setProtocolType] = useState<ProtocolType>('OPENAI_COMPAT');
+  const [baseUrl, setBaseUrl] = useState('https://api.deepseek.com/v1');
+  const [apiKey, setApiKey] = useState('');
+  const [createdEndpointId, setCreatedEndpointId] = useState<string | null>(null);
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [selectedModel, setSelectedModel] = useState('');
+
+  const needsWizard =
+    !dismissed &&
+    (authRequired ||
+      bootstrapStatus?.needsUserSetup === true ||
+      bootstrapStatus?.needsModelSetup === true);
+
+  if (!needsWizard) return null;
+
+  const isLoginOnly = authRequired && bootstrapStatus?.needsUserSetup === false;
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await townApi.login({ username, password });
+      setAuthUser(res.user);
+      await hydrateInitialState();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '登录失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInstallUv = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await townApi.installUv();
+      const doc = await townApi.getHostDoctor();
+      setHostDoctor(doc);
+      addToast({ title: 'uv 安装完成', message: '已就绪于 data/bin/', level: 'info' });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '安装 uv 失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateOwner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await townApi.setupAuth({ username, password, displayName });
+      setAuthUser(res.user);
+      await hydrateInitialState();
+      setStep(3);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '初始化账户失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateEndpointAndFetch = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const { endpoint } = await townApi.createEndpoint({
+        display_name: epName,
+        protocol_type: protocolType,
+        base_url: baseUrl.trim(),
+        api_key: apiKey.trim(),
+      });
+      setCreatedEndpointId(endpoint.endpoint_id);
+      const { models } = await townApi.fetchEndpointModels(endpoint.endpoint_id);
+      setFetchedModels(models);
+      if (models[0]) setSelectedModel(models[0]);
+      addToast({ title: '已连接并拉取模型', message: `发现 ${models.length} 个可用模型`, level: 'info' });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '拉取模型失败，请检查地址与密钥');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRegisterAndFinish = async () => {
+    if (!createdEndpointId || !selectedModel.trim()) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const { model } = await townApi.createModel({
+        endpoint_id: createdEndpointId,
+        model_name: selectedModel.trim(),
+        model_kind: 'CHAT',
+        routing_tags: ['tier:mayor', 'tier:workhorse', 'tier:coder'],
+      });
+      await townApi.probeModel(model.model_id).catch(() => undefined);
+      await hydrateInitialState();
+      setDismissed(true);
+      addToast({ title: '城镇点火成功', message: `模型 ${selectedModel} 已上线`, level: 'info' });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '挂载模型失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (isLoginOnly) {
+    return (
+      <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+        <form onSubmit={(e) => void handleLogin(e)} className="holo-glass rounded-3xl w-full max-w-md p-6 space-y-4">
+          <div className="flex items-center gap-2 text-sky-300 font-semibold text-base">
+            <KeyRound className="w-5 h-5" />
+            <span>AI Town OS · 镇长登录验证</span>
+          </div>
+          {errorMsg && <div className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-xl p-2.5">{errorMsg}</div>}
+          <div className="space-y-3 text-xs">
+            <label className="block">
+              <span className="text-slate-300">用户名</span>
+              <input
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-300">密码</span>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+              />
+            </label>
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer disabled:opacity-60"
+          >
+            {busy ? '验证中…' : '进入 3D 全息城镇'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="holo-glass rounded-3xl w-full max-w-2xl p-6 space-y-5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-cyan-300 font-semibold">
+            <Sparkles className="w-5 h-5" />
+            <span>3 步开荒点火向导 · AI Town OS</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDismissed(true)}
+            className="text-xs text-slate-400 hover:text-slate-100 flex items-center gap-1 cursor-pointer"
+          >
+            <span>先逛城镇</span>
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Step Indicator */}
+        <div className="grid grid-cols-3 gap-2 text-xs">
+          {[
+            { num: 1, label: '1. 宿主机体检' },
+            { num: 2, label: '2. 镇长建号' },
+            { num: 3, label: '3. 接入首个大模型' },
+          ].map((s) => (
+            <button
+              key={s.num}
+              type="button"
+              onClick={() => setStep(s.num as 1 | 2 | 3)}
+              className={`py-2 px-3 rounded-xl border text-left transition cursor-pointer ${
+                step === s.num
+                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                  : 'border-slate-800 bg-slate-900/60 text-slate-400'
+              }`}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+
+        {errorMsg && (
+          <div className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-xl p-2.5">
+            {errorMsg}
+          </div>
+        )}
+
+        {step === 1 && (
+          <div className="space-y-4 text-xs">
+            <p className="text-slate-300">
+              检查无 Docker 原生进程沙盒所需的宿主机工具链（`git / uv / python3 / bwrap / pg_dump`）：
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {(hostDoctor?.tools ?? [
+                { name: 'git', available: true, required: true },
+                { name: 'uv', available: false, required: true },
+                { name: 'python3', available: true, required: true },
+                { name: 'bwrap', available: false, required: false },
+                { name: 'pg_dump', available: true, required: false },
+              ]).map((t) => (
+                <div
+                  key={t.name}
+                  className={`p-2.5 rounded-xl border flex flex-col gap-1 ${
+                    t.available
+                      ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+                      : 'border-amber-500/40 bg-amber-950/30 text-amber-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-mono font-semibold">
+                    <span>{t.name}</span>
+                    {t.available ? <CheckCircle2 className="w-3.5 h-3.5" /> : <ShieldAlert className="w-3.5 h-3.5" />}
+                  </div>
+                  <span className="text-[10px] opacity-80">{t.available ? t.version ?? '就绪' : '未检测到'}</span>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleInstallUv()}
+                className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>一键引导下载 uv 至 data/bin/</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep(bootstrapStatus?.hasUsers ? 3 : 2)}
+                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold cursor-pointer"
+              >
+                下一步 →
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 2 && (
+          <form onSubmit={(e) => void handleCreateOwner(e)} className="space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block">
+                <span className="text-slate-300">主人账号</span>
+                <input
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                  className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+                />
+              </label>
+              <label className="block">
+                <span className="text-slate-300">称呼</span>
+                <input
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+                />
+              </label>
+            </div>
+            <label className="block">
+              <span className="text-slate-300">登录密码（至少 8 位）</span>
+              <input
+                type="password"
+                minLength={8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setStep(3)}
+                className="px-3 py-2 rounded-xl border border-slate-700 text-slate-300 cursor-pointer"
+              >
+                已有账号，跳至模型设置
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold cursor-pointer"
+              >
+                {busy ? '创建中…' : '创建并进入第 3 步'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {step === 3 && (
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block">
+                <span className="text-slate-300">中转站 / 供应商名称</span>
+                <input
+                  value={epName}
+                  onChange={(e) => setEpName(e.target.value)}
+                  className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+                />
+              </label>
+              <label className="block">
+                <span className="text-slate-300">协议类型</span>
+                <select
+                  value={protocolType}
+                  onChange={(e) => setProtocolType(e.target.value as ProtocolType)}
+                  className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+                >
+                  <option value="OPENAI_COMPAT">OpenAI Chat Completions</option>
+                  <option value="OPENAI_RESPONSES">OpenAI Responses</option>
+                  <option value="ANTHROPIC">Anthropic Claude</option>
+                  <option value="GEMINI">Google Gemini</option>
+                </select>
+              </label>
+            </div>
+            <label className="block">
+              <span className="text-slate-300">Base URL</span>
+              <input
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://api.deepseek.com/v1"
+                className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-300">API Key（自动加密存 Vault，前端永不明文回显）</span>
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder="sk-..."
+                className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy || !apiKey.trim()}
+                onClick={() => void handleCreateEndpointAndFetch()}
+                className="px-3.5 py-2 rounded-xl bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/45 text-sky-100 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cpu className="w-3.5 h-3.5" />}
+                <span>保存并自动拉取可用模型</span>
+              </button>
+            </div>
+
+            {(fetchedModels.length > 0 || createdEndpointId) && (
+              <div className="p-3 rounded-2xl bg-slate-900/80 border border-cyan-500/30 space-y-2">
+                <span className="text-slate-300 block">选择或填写主对话模型名称：</span>
+                <div className="flex gap-2">
+                  <select
+                    value={selectedModel}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+                  >
+                    {fetchedModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={selectedModel}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    placeholder="或手填模型 ID"
+                    className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={busy || !selectedModel.trim()}
+                  onClick={() => void handleRegisterAndFinish()}
+                  className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold cursor-pointer"
+                >
+                  挂载模型并点亮城镇
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,8 @@
+packages:
+  - "apps/*"
+  - "apps/edge-agents/*"
+  - "packages/*"
+  - "!apps/mobile-pixel-app"
+  - "!apps/edge-agents"
+allowBuilds:
+  esbuild: true

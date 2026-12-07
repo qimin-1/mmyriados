@@ -1,0 +1,310 @@
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import { approveOrRejectTaskTx, recordInspectionProbeTx } from '@ai-town/zone-gateway';
+import type { TownServerContext } from '../context.js';
+
+const DecideApprovalSchema = z.object({
+  decision: z.enum(['APPROVED', 'REJECTED']),
+  note: z.string().max(1000).optional(),
+});
+
+const CreateScheduleSchema = z.object({
+  scheduleKind: z.enum(['SYSTEM_LIFE_PULSE', 'AI_SELF_TIMER', 'USER_CUSTOM']).default('USER_CUSTOM'),
+  creatorAgentId: z.string().nullable().optional(),
+  targetAgentId: z.string().min(1),
+  zoneId: z.string().min(1),
+  triggerMode: z.enum(['DELAY_ONCE', 'CRON_REPEAT']),
+  cronExpr: z.string().nullable().optional(),
+  delayMinutes: z.number().int().positive().optional(),
+  wakeReason: z.string().min(1),
+  maxRuns: z.number().int().positive().nullable().optional(),
+  perRunTokenBudget: z.number().int().positive().optional(),
+});
+
+/** Shared approve/reject handler: both require a verified evidenceRef. */
+async function decideTask(
+  ctx: TownServerContext,
+  reply: FastifyReply,
+  params: { id: string },
+  rawBody: unknown,
+  verdict: 'APPROVE' | 'REJECT',
+): Promise<unknown> {
+  const parsed = z
+    .object({
+      reviewerAgentId: z.string().min(1),
+      evidenceRef: z.string().min(1),
+      feedback: z.string().max(2000).optional(),
+    })
+    .safeParse(rawBody);
+  if (!parsed.success) {
+    return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+  }
+
+  try {
+    const result = await approveOrRejectTaskTx({
+      pool: ctx.pool,
+      hmacSecret: ctx.hmacSecret,
+      maxManagerReworks: 3,
+      taskId: params.id,
+      reviewerAgentId: parsed.data.reviewerAgentId,
+      verdict,
+      evidenceRef: parsed.data.evidenceRef,
+      feedback: parsed.data.feedback,
+    });
+    ctx.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+      taskId: params.id,
+      lifecycleState: verdict === 'APPROVE' ? 'IDLE' : 'DISPATCHED',
+      verdict: result.status,
+    });
+    return { ok: true, ...result };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'decision failed';
+    return reply.code(403).send({ error: 'DECISION_DENIED', message: ctx.scrubber.scrub(message) });
+  }
+}
+
+export function registerOperationsRoutes(
+  app: FastifyInstance,
+  ctx: TownServerContext,
+): void {
+  // Tasks & Approvals
+  app.get('/api/tasks', async (request) => {
+    const q = request.query as { status?: string; zoneId?: string; agentId?: string; limit?: string };
+    const clauses: string[] = [];
+    const values: unknown[] = [];
+    if (q.status) {
+      values.push(q.status);
+      clauses.push(`status = $${values.length}`);
+    }
+    if (q.zoneId) {
+      values.push(q.zoneId);
+      clauses.push(`target_zone_id = $${values.length}`);
+    }
+    if (q.agentId) {
+      values.push(q.agentId);
+      clauses.push(`assigned_agent_id = $${values.length}`);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(200, Number(q.limit ?? 50) || 50));
+    values.push(limit);
+    const res = await ctx.pool.query(
+      `SELECT * FROM tasks ${whereSql} ORDER BY priority DESC, created_at DESC LIMIT $${values.length}`,
+      values,
+    );
+    return { tasks: res.rows };
+  });
+
+  app.get('/api/approvals', async (request) => {
+    const q = request.query as { status?: string };
+    const statusFilter = q.status && q.status !== 'ALL' ? q.status : null;
+    const res = statusFilter
+      ? await ctx.pool.query(
+          `SELECT * FROM approval_requests WHERE status = $1 ORDER BY created_at DESC`,
+          [statusFilter],
+        )
+      : await ctx.pool.query(`SELECT * FROM approval_requests ORDER BY created_at DESC`);
+    return { approvals: res.rows };
+  });
+
+  app.post('/api/approvals/:id/decide', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = DecideApprovalSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const res = await ctx.pool.query<Record<string, unknown>>(
+      `UPDATE approval_requests
+       SET status = $2, decided_by = $3, decided_at = NOW()
+       WHERE approval_id = $1 AND status = 'PENDING'
+       RETURNING *`,
+      [id, parsed.data.decision, request.townUser?.username ?? 'OWNER'],
+    );
+    const approval = res.rows[0];
+    if (!approval) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: 'Pending approval not found' });
+    }
+
+    const frozen = (approval['frozen_call_args'] as Record<string, unknown>) ?? {};
+    if (parsed.data.decision === 'APPROVED') {
+      if (frozen['action'] === 'DELETE_ZONE' && typeof frozen['zoneId'] === 'string') {
+        await ctx.supervisor.stopZone(frozen['zoneId'], 'STOPPED');
+        await ctx.pool.query(`DELETE FROM zones WHERE zone_id = $1`, [frozen['zoneId']]);
+      }
+      if (approval['task_id']) {
+        const taskId = String(approval['task_id']);
+        const tRes = await ctx.pool.query<{ assigned_agent_id: string | null }>(
+          `UPDATE tasks SET status = 'QUEUED', priority = 100
+           WHERE task_id = $1 AND status = 'SUSPENDED_APPROVAL'
+           RETURNING assigned_agent_id`,
+          [taskId],
+        );
+        const assignedAgentId = tRes.rows[0]?.assigned_agent_id;
+        if (assignedAgentId) {
+          await ctx.pool.query(
+            `UPDATE agents SET lifecycle_state = 'DISPATCHED', wait_priority = 100, queued_since = NOW()
+             WHERE agent_id = $1 AND lifecycle_state = 'SUSPENDED_APPROVAL'`,
+            [assignedAgentId],
+          );
+          await ctx.eventQueue.enqueueEvent(ctx.pool, {
+            eventType: 'TASK_DISPATCH',
+            targetAgentId: assignedAgentId,
+            urgent: true,
+            priority: 100,
+            payload: { taskId, resumedFromApproval: id },
+          });
+        }
+      }
+    }
+
+    return { ok: true, approval };
+  });
+
+  // ---- Inspection / approval plane -------------------------------------
+  // The gateway owns HMAC signing and verification; these routes only carry
+  // the request through, so the tamper-evident chain cannot be bypassed here.
+
+  app.post('/api/tasks/:id/inspect', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z
+      .object({
+        reviewerAgentId: z.string().min(1),
+        zoneId: z.string().min(1),
+        stepSeq: z.number().int().min(0).default(0),
+        probeType: z
+          .enum(['inspect_workspace_diff', 'inspect_state_probe', 'inspect_terminal_tail'])
+          .default('inspect_state_probe'),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    try {
+      const signed = await recordInspectionProbeTx({
+        pool: ctx.pool,
+        hmacSecret: ctx.hmacSecret,
+        taskId: id,
+        reviewerAgentId: parsed.data.reviewerAgentId,
+        zoneId: parsed.data.zoneId,
+        stepSeq: parsed.data.stepSeq,
+        probeType: parsed.data.probeType,
+      });
+      return { ok: true, evidenceRef: signed.evidenceRef, ts: signed.ts };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'inspection failed';
+      return reply.code(403).send({ error: 'INSPECTION_DENIED', message: ctx.scrubber.scrub(message) });
+    }
+  });
+
+  app.post('/api/tasks/:id/approve', async (request, reply) => {
+    return decideTask(ctx, reply, request.params as { id: string }, request.body, 'APPROVE');
+  });
+
+  app.post('/api/tasks/:id/reject', async (request, reply) => {
+    return decideTask(ctx, reply, request.params as { id: string }, request.body, 'REJECT');
+  });
+
+  app.post('/api/tasks/:id/screen-handoff-done', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const tRes = await ctx.pool.query<{ task_id: string; assigned_agent_id: string | null }>(
+      `UPDATE tasks
+       SET status = 'QUEUED', priority = 100
+       WHERE task_id = $1 AND status = 'SUSPENDED_HUMAN_ASSIST'
+       RETURNING task_id, assigned_agent_id`,
+      [id],
+    );
+    if (tRes.rowCount === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: 'Suspended human-assist task not found' });
+    }
+    await ctx.pool.query(
+      `UPDATE approval_requests
+       SET status = 'APPROVED', decided_by = $2, decided_at = NOW()
+       WHERE task_id = $1 AND risk_category = 'HUMAN_SCREEN_ASSIST' AND status = 'PENDING'`,
+      [id, request.townUser?.username ?? 'OWNER'],
+    );
+
+    const agentId = tRes.rows[0]!.assigned_agent_id;
+    if (agentId) {
+      await ctx.pool.query(
+        `UPDATE agents
+         SET lifecycle_state = 'DISPATCHED', wait_priority = 100, queued_since = NOW()
+         WHERE agent_id = $1 AND lifecycle_state = 'SUSPENDED_HUMAN_ASSIST'`,
+        [agentId],
+      );
+      await ctx.eventQueue.enqueueEvent(ctx.pool, {
+        eventType: 'TASK_DISPATCH',
+        targetAgentId: agentId,
+        urgent: true,
+        priority: 100,
+        payload: { taskId: id, resumedFromHumanScreenAssist: true },
+      });
+    }
+
+    return { ok: true, taskId: id, resumedAgentId: agentId };
+  });
+
+  // Schedules
+  app.get('/api/schedules', async (request) => {
+    const q = request.query as { zoneId?: string; agentId?: string; enabledOnly?: string };
+    const schedules = await ctx.chrono.listSchedules(ctx.pool, {
+      zoneId: q.zoneId,
+      targetAgentId: q.agentId,
+      enabledOnly: q.enabledOnly === 'true',
+    });
+    return { schedules };
+  });
+
+  app.post('/api/schedules', async (request, reply) => {
+    const parsed = CreateScheduleSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    const ownerTz = await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai');
+    const schedule = await ctx.chrono.createSchedule(ctx.pool, {
+      ...parsed.data,
+      timeZone: ownerTz,
+    });
+    return reply.code(201).send({ schedule });
+  });
+
+  app.patch('/api/schedules/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { enabled?: boolean; wakeReason?: string };
+    const res = await ctx.pool.query(
+      `UPDATE agent_schedules
+       SET enabled = COALESCE($2, enabled),
+           wake_reason = COALESCE($3, wake_reason)
+       WHERE schedule_id = $1
+       RETURNING *`,
+      [id, body.enabled ?? null, body.wakeReason ?? null],
+    );
+    if (res.rowCount === 0) return reply.code(404).send({ error: 'NOT_FOUND' });
+    return { schedule: res.rows[0] };
+  });
+
+  app.delete('/api/schedules/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const ok = await ctx.chrono.cancelSchedule(ctx.pool, id);
+    if (!ok) return reply.code(404).send({ error: 'NOT_FOUND' });
+    return { ok: true, scheduleId: id };
+  });
+
+  app.post('/api/schedules/:id/trigger-now', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const res = await ctx.pool.query<{ target_agent_id: string; zone_id: string; wake_reason: string }>(
+      `SELECT target_agent_id, zone_id, wake_reason FROM agent_schedules WHERE schedule_id = $1`,
+      [id],
+    );
+    const row = res.rows[0];
+    if (!row) return reply.code(404).send({ error: 'NOT_FOUND' });
+    const ev = await ctx.eventQueue.enqueueEvent(ctx.pool, {
+      eventType: 'SCHEDULE_DUE',
+      targetAgentId: row.target_agent_id,
+      urgent: true,
+      priority: 80,
+      payload: { scheduleId: id, zoneId: row.zone_id, wakeReason: row.wake_reason },
+    });
+    return { ok: true, eventId: ev.eventId };
+  });
+}

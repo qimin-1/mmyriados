@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "mimosa-hook-status/v1",
+  "recordedAt": "2026-12-07T06:55:00.855Z",
+  "sessionId": "sess_de086a2f-4907-45bd-aa9f-7e6948a040b7",
+  "event": "PostToolUse",
+  "toolName": "Edit",
+  "file": "build.gradle.kts",
+  "outcome": "inconclusive",
+  "coverage": "partial",
+  "findingCount": 0,
+  "durationMs": 5,
+  "hostState": "hook_complete",
+  "reportHint": ".mimosa/reports/"
+}

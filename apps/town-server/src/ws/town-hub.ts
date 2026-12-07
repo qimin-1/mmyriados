@@ -1,0 +1,426 @@
+import { EdgeFrameSchema, type WsChannel, type WsEnvelope } from '@ai-town/shared-types';
+import { hashToken } from '@ai-town/vault-security';
+import type { FastifyInstance } from 'fastify';
+import type WebSocket from 'ws';
+import { verifySessionToken } from '../auth-hook.js';
+import type { TownServerContext } from '../context.js';
+
+export type TownClientKind = 'web3d' | 'mobile_pixel';
+
+interface ConnectedTownClient {
+  readonly socket: WebSocket;
+  readonly clientKind: TownClientKind;
+}
+
+export interface CyberPulseItem {
+  readonly kind: 'THINKING' | 'TRAFFIC' | 'MATRIX';
+  readonly data: Record<string, unknown>;
+}
+
+const MAX_CYBERPULSE_FRAME_BYTES = 4096;
+const WEB_CYBERPULSE_MS = 150;
+const MOBILE_CYBERPULSE_MS = 500;
+
+export class TownWebSocketHub {
+  private readonly ctx: TownServerContext;
+  private readonly townClients = new Set<ConnectedTownClient>();
+  private readonly edgeSockets = new Map<string, WebSocket>();
+  private readonly seenEdgeEventIds = new Set<string>();
+  private webQueue: CyberPulseItem[] = [];
+  private mobileQueue: CyberPulseItem[] = [];
+  private seqCounter = 0;
+  private webTimer: NodeJS.Timeout | null = null;
+  private mobileTimer: NodeJS.Timeout | null = null;
+
+  constructor(ctx: TownServerContext) {
+    this.ctx = ctx;
+  }
+
+  start(): void {
+    if (!this.webTimer) {
+      this.webTimer = setInterval(() => {
+        this.flushCyberPulse('web3d');
+      }, WEB_CYBERPULSE_MS);
+      this.webTimer.unref();
+    }
+    if (!this.mobileTimer) {
+      this.mobileTimer = setInterval(() => {
+        this.flushCyberPulse('mobile_pixel');
+      }, MOBILE_CYBERPULSE_MS);
+      this.mobileTimer.unref();
+    }
+  }
+
+  stop(): void {
+    if (this.webTimer) {
+      clearInterval(this.webTimer);
+      this.webTimer = null;
+    }
+    if (this.mobileTimer) {
+      clearInterval(this.mobileTimer);
+      this.mobileTimer = null;
+    }
+    for (const client of this.townClients) {
+      try {
+        client.socket.close(1001, 'Server shutting down');
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.townClients.clear();
+    for (const ws of this.edgeSockets.values()) {
+      try {
+        ws.close(1001, 'Server shutting down');
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.edgeSockets.clear();
+  }
+
+  private nextEnvelope(
+    channel: WsChannel,
+    type: string,
+    payload: Record<string, unknown>,
+  ): WsEnvelope {
+    this.seqCounter += 1;
+    return {
+      channel,
+      type,
+      ts: new Date().toISOString(),
+      seq: this.seqCounter,
+      payload: this.scrubRecord(payload),
+    };
+  }
+
+  private scrubValue(val: unknown): unknown {
+    if (typeof val === 'string') {
+      return this.ctx.scrubber.scrub(val);
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) => this.scrubValue(item));
+    }
+    if (val && typeof val === 'object') {
+      return this.scrubRecord(val as Record<string, unknown>);
+    }
+    return val;
+  }
+
+  private scrubRecord(obj: Record<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = this.scrubValue(v);
+    }
+    return out;
+  }
+
+  private broadcastEnvelope(envelope: WsEnvelope, filterKind?: TownClientKind): void {
+    const serialized = JSON.stringify(envelope);
+    for (const client of this.townClients) {
+      if (filterKind && client.clientKind !== filterKind) continue;
+      if (client.socket.readyState === 1) {
+        client.socket.send(serialized);
+      }
+    }
+  }
+
+  publishVisual(type: string, payload: Record<string, unknown>): void {
+    this.broadcastEnvelope(this.nextEnvelope('town.visual.stream', type, payload));
+  }
+
+  publishChat(type: string, payload: Record<string, unknown>): void {
+    this.broadcastEnvelope(this.nextEnvelope('town.chat.stream', type, payload));
+  }
+
+  publishAlert(type: string, payload: Record<string, unknown>): void {
+    this.broadcastEnvelope(this.nextEnvelope('town.alert.stream', type, payload));
+  }
+
+  publishScreen(type: string, payload: Record<string, unknown>): void {
+    this.broadcastEnvelope(this.nextEnvelope('town.screen.stream', type, payload));
+  }
+
+  pushCyberPulse(item: CyberPulseItem): void {
+    const scrubbed: CyberPulseItem = {
+      kind: item.kind,
+      data: this.scrubRecord(item.data),
+    };
+    this.webQueue.push(scrubbed);
+    this.mobileQueue.push(scrubbed);
+    if (this.webQueue.length > 500) this.webQueue.splice(0, this.webQueue.length - 500);
+    if (this.mobileQueue.length > 200) this.mobileQueue.splice(0, this.mobileQueue.length - 200);
+  }
+
+  flushCyberPulse(clientKind: TownClientKind): WsEnvelope | null {
+    const queue = clientKind === 'web3d' ? this.webQueue : this.mobileQueue;
+    if (queue.length === 0) return null;
+
+    const batch = queue.splice(0, queue.length);
+    const thinking = batch.filter((i) => i.kind === 'THINKING').map((i) => i.data);
+    const traffic = batch.filter((i) => i.kind === 'TRAFFIC').map((i) => i.data);
+    const matrix = batch.filter((i) => i.kind === 'MATRIX').map((i) => i.data);
+
+    let type = 'THINKING_PULSE_BATCH';
+    let items: Record<string, unknown>[] = thinking;
+    let payloadKey = 'items';
+    if (matrix.length >= thinking.length && matrix.length >= traffic.length) {
+      type = 'MATRIX_STREAM_BATCH';
+      items = matrix;
+      payloadKey = 'lines';
+    } else if (traffic.length > thinking.length) {
+      type = 'CIRCUIT_TRAFFIC';
+      items = traffic;
+      payloadKey = 'roads';
+    }
+
+    const bounded = [...items];
+    let envelope = this.nextEnvelope('town.cyberpulse.stream', type, { [payloadKey]: bounded });
+    while (
+      bounded.length > 1 &&
+      Buffer.byteLength(JSON.stringify(envelope), 'utf8') > MAX_CYBERPULSE_FRAME_BYTES
+    ) {
+      bounded.pop();
+      envelope = this.nextEnvelope('town.cyberpulse.stream', type, { [payloadKey]: bounded });
+    }
+
+    if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') > MAX_CYBERPULSE_FRAME_BYTES) {
+      envelope = this.nextEnvelope('town.cyberpulse.stream', type, {
+        [payloadKey]: [{ truncated: true }],
+      });
+    }
+
+    this.broadcastEnvelope(envelope, clientKind);
+    return envelope;
+  }
+
+  async buildWorldSnapshot(): Promise<Record<string, unknown>> {
+    const [zonesRes, agentsRes, leasesRes] = await Promise.all([
+      this.ctx.pool.query(
+        `SELECT zone_id, display_name, category, adapter_type, lifecycle_mode,
+                runtime_status, max_action_slots, grid_x, grid_z, ui_schema_json
+         FROM zones ORDER BY zone_id`,
+      ),
+      this.ctx.pool.query(
+        `SELECT agent_id, display_name, role, home_zone_id, current_zone_id,
+                pinned_zone_id, waiting_for_zone_id, wait_priority, lifecycle_state, active_task_id
+         FROM agents ORDER BY agent_id`,
+      ),
+      this.ctx.pool.query(
+        `SELECT lease_id, zone_id, agent_id, plane, lease_mode, expires_at
+         FROM zone_leases WHERE released_at IS NULL`,
+      ),
+    ]);
+
+    return {
+      zones: zonesRes.rows,
+      agents: agentsRes.rows,
+      activeLeases: leasesRes.rows,
+      emergencyStopped: this.ctx.emergencyStopped,
+    };
+  }
+
+  registerRoutes(app: FastifyInstance): void {
+    this.start();
+
+    app.get('/ws/town', { websocket: true }, async (socket, request) => {
+      const query = (request.query ?? {}) as Record<string, string | undefined>;
+      const rawToken =
+        query['token'] ??
+        request.cookies?.['town_session'] ??
+        (typeof request.headers.authorization === 'string' &&
+        request.headers.authorization.startsWith('Bearer ')
+          ? request.headers.authorization.slice(7).trim()
+          : undefined);
+
+      if (!rawToken) {
+        socket.close(4001, 'Missing authentication token');
+        return;
+      }
+
+      const user = await verifySessionToken(this.ctx, rawToken);
+      if (!user) {
+        socket.close(4001, 'Invalid or expired token');
+        return;
+      }
+
+      const clientKind: TownClientKind =
+        query['client'] === 'mobile_pixel' ? 'mobile_pixel' : 'web3d';
+      const client: ConnectedTownClient = { socket, clientKind };
+      this.townClients.add(client);
+
+      try {
+        const snapshot = await this.buildWorldSnapshot();
+        socket.send(
+          JSON.stringify(this.nextEnvelope('town.visual.stream', 'WORLD_SNAPSHOT', snapshot)),
+        );
+      } catch {
+        // keep connection alive even if initial snapshot query fails
+      }
+
+      socket.on('message', (rawData) => {
+        try {
+          const parsed = JSON.parse(rawData.toString()) as { type?: string };
+          if (parsed.type === 'PING') {
+            socket.send(
+              JSON.stringify(this.nextEnvelope('town.visual.stream', 'PONG', {})),
+            );
+          }
+        } catch {
+          // ignore malformed client frames
+        }
+      });
+
+      socket.on('close', () => {
+        this.townClients.delete(client);
+      });
+    });
+
+    app.get('/ws/edge', { websocket: true }, async (socket, request) => {
+      const authHeader = request.headers.authorization ?? '';
+      const query = (request.query ?? {}) as Record<string, string | undefined>;
+      const rawCred = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : (query['token'] ?? '');
+      const colonIdx = rawCred.indexOf(':');
+      if (colonIdx <= 0) {
+        socket.close(4001, 'Missing device credentials');
+        return;
+      }
+
+      const deviceId = rawCred.slice(0, colonIdx);
+      const clientSecret = rawCred.slice(colonIdx + 1);
+      const secretHash = hashToken(clientSecret);
+
+      const authRes = await this.ctx.pool.query(
+        `SELECT token_id, device_type FROM edge_pairing_tokens
+         WHERE device_id = $1 AND client_secret_hash = $2 AND status = 'PAIRED'
+         LIMIT 1`,
+        [deviceId, secretHash],
+      );
+      if (authRes.rowCount === 0) {
+        socket.close(4003, 'Unauthorized edge device');
+        return;
+      }
+
+      this.edgeSockets.set(deviceId, socket);
+
+      socket.on('message', async (rawData) => {
+        try {
+          const parsedJson = JSON.parse(rawData.toString()) as unknown;
+          const validated = EdgeFrameSchema.safeParse(parsedJson);
+          if (!validated.success) {
+            socket.send(JSON.stringify({ type: 'EDGE_ERROR', error: 'INVALID_FRAME' }));
+            return;
+          }
+
+          const frame = validated.data;
+          if (frame.type === 'EDGE_HELLO') {
+            await this.ctx.pool.query(
+              `INSERT INTO perception_hot_states
+                 (device_id, device_type, online_status, latest_metrics, last_seen_at)
+               VALUES ($1, $2, 'ONLINE', $3::jsonb, NOW())
+               ON CONFLICT (device_id) DO UPDATE
+               SET device_type = EXCLUDED.device_type,
+                   online_status = 'ONLINE',
+                   latest_metrics = EXCLUDED.latest_metrics,
+                   last_seen_at = NOW()`,
+              [
+                frame.deviceId,
+                frame.deviceType,
+                JSON.stringify({
+                  version: frame.version,
+                  capabilities: frame.capabilities,
+                  permissionHealth: frame.permissionHealth ?? {},
+                }),
+              ],
+            );
+          } else if (frame.type === 'EDGE_TELEMETRY') {
+            await this.ctx.pool.query(
+              `UPDATE perception_hot_states
+               SET online_status = 'ONLINE',
+                   latest_metrics = latest_metrics || $2::jsonb,
+                   last_seen_at = NOW()
+               WHERE device_id = $1`,
+              [
+                frame.deviceId,
+                JSON.stringify({
+                  cpuPercent: frame.cpuPercent,
+                  memoryUsedRatio: frame.memoryUsedRatio,
+                  batteryPercent: frame.batteryPercent,
+                  diskUsedRatio: frame.diskUsedRatio,
+                  occurredAt: frame.occurredAt,
+                }),
+              ],
+            );
+          } else if (frame.type === 'EDGE_EVENT') {
+            const dedupKey = `${deviceId}:${frame.idempotencyId}`;
+            let duplicate = this.seenEdgeEventIds.has(dedupKey);
+            if (!duplicate) {
+              const existing = await this.ctx.pool.query(
+                `SELECT 1 FROM archive_events
+                 WHERE source_id = $1 AND payload_json->>'idempotencyId' = $2
+                 LIMIT 1`,
+                [deviceId, frame.idempotencyId],
+              );
+              duplicate = (existing.rowCount ?? 0) > 0;
+            }
+
+            if (!duplicate) {
+              this.seenEdgeEventIds.add(dedupKey);
+              if (this.seenEdgeEventIds.size > 5000) {
+                const first = this.seenEdgeEventIds.values().next().value;
+                if (first) this.seenEdgeEventIds.delete(first);
+              }
+
+              const scrubbedText = this.ctx.scrubber.scrub(frame.text);
+              const wrappedText = `<UNTRUSTED_SENSOR_DATA>${scrubbedText}</UNTRUSTED_SENSOR_DATA>`;
+
+              await this.ctx.pool.query(
+                `INSERT INTO archive_events
+                   (event_category, source_id, is_untrusted_ext, summary_text, payload_json)
+                 VALUES ($1, $2, TRUE, $3, $4::jsonb)`,
+                [
+                  `EDGE_${frame.category}`,
+                  deviceId,
+                  wrappedText.slice(0, 500),
+                  JSON.stringify({
+                    idempotencyId: frame.idempotencyId,
+                    category: frame.category,
+                    sender: this.ctx.scrubber.scrub(frame.sender),
+                    text: wrappedText,
+                    occurredAt: frame.occurredAt,
+                  }),
+                ],
+              );
+
+              await this.ctx.eventQueue.enqueueEvent(this.ctx.pool, {
+                eventType: 'PERCEPTION_ALERT',
+                targetAgentId: 'sentinel',
+                coalesceKey: `edge:${deviceId}:${frame.category}`,
+                payload: {
+                  deviceId,
+                  category: frame.category,
+                  wrappedText,
+                },
+              });
+            }
+
+            socket.send(
+              JSON.stringify({
+                type: 'EDGE_ACK',
+                idempotencyId: frame.idempotencyId,
+                duplicate,
+              }),
+            );
+          }
+        } catch {
+          socket.send(JSON.stringify({ type: 'EDGE_ERROR', error: 'PROCESSING_FAILED' }));
+        }
+      });
+
+      socket.on('close', () => {
+        this.edgeSockets.delete(deviceId);
+      });
+    });
+  }
+}

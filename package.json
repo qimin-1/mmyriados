@@ -1,0 +1,29 @@
+{
+  "name": "ai-town-os",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -b --pretty false",
+    "lint": "eslint --no-error-on-unmatched-pattern packages apps/town-server apps/edge-agents apps/town-web/src tests",
+    "test": "vitest run",
+    "test:live-llm": "vitest run --config vitest.live.config.ts",
+    "build": "tsc -b && pnpm --filter @ai-town/town-web build",
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build",
+    "dev:server": "tsx apps/town-server/src/index.ts",
+    "dev:web": "pnpm --filter @ai-town/town-web dev"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.18.0",
+    "@types/node": "^22.10.0",
+    "dotenv": "^16.4.7",
+    "eslint": "^9.18.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.20.0",
+    "vitest": "^3.0.4"
+  }
+}

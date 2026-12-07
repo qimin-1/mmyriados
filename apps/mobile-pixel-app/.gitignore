@@ -1,0 +1,9 @@
+build/
+.gradle/
+local.properties
+*.apk
+*.aab
+.idea/
+captures/
+# Kotlin compiler scratch output (error logs, incremental caches).
+.kotlin/

@@ -1,0 +1,403 @@
+import { getOwnerDateString, type QuotaScopeType } from '@ai-town/model-router';
+import {
+  ModelKindSchema,
+  ProtocolTypeSchema,
+  ThinkingCapabilitySchema,
+  ThinkingGearSchema,
+} from '@ai-town/shared-types';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import type { TownServerContext } from '../context.js';
+
+const CreateEndpointSchema = z.object({
+  endpoint_id: z.string().min(1).max(64),
+  display_name: z.string().min(1).max(128),
+  protocol_type: ProtocolTypeSchema,
+  base_url: z.string().url(),
+  api_key_vault_ref: z.string().min(1).max(128),
+  max_concurrency: z.number().int().min(1).max(100).optional(),
+  stagger_jitter_ms: z.number().int().min(0).max(10000).optional(),
+  daily_virtual_quota: z.number().int().positive().optional(),
+  enabled: z.boolean().optional(),
+});
+
+const UpdateEndpointSchema = CreateEndpointSchema.omit({ endpoint_id: true }).partial();
+
+const CreateModelSchema = z.object({
+  model_id: z.string().min(1).max(96),
+  endpoint_id: z.string().min(1).max(64),
+  model_name: z.string().min(1).max(128),
+  model_kind: ModelKindSchema.optional(),
+  embedding_dim: z.number().int().min(256).max(4000).nullable().optional(),
+  routing_tags: z.array(z.string()).optional(),
+  priority_weight: z.number().int().optional(),
+  thinking_capability: ThinkingCapabilitySchema.optional(),
+  supported_thinking_gears: z.array(ThinkingGearSchema).optional(),
+  preserve_reasoning_field: z.boolean().optional(),
+  supports_tool_calling: z.boolean().optional(),
+  physical_context_limit: z.number().int().positive().optional(),
+  override_thinking_level: ThinkingGearSchema.nullable().optional(),
+  override_context_window: z.number().int().positive().nullable().optional(),
+  enabled: z.boolean().optional(),
+});
+
+const UpdateModelSchema = CreateModelSchema.omit({ model_id: true, endpoint_id: true }).partial();
+
+const UpsertVaultSecretSchema = z.object({
+  secretAlias: z.string().min(1).max(96),
+  displayName: z.string().min(1).max(128),
+  secretCategory: z.string().min(1).max(32).default('LLM_API_KEY'),
+  allowedZoneIds: z.array(z.string()).default(['zone.vault']),
+  plaintextValue: z.string().min(1),
+});
+
+const QuotaTopupSchema = z.object({
+  scopeType: z.enum(['ENDPOINT', 'ZONE', 'MAYOR_RESERVE_POOL', 'SYSTEM_OVERHEAD']),
+  scopeId: z.string().min(1).max(64),
+  topupTokens: z.number().int().positive().optional(),
+  virtualLimitTokens: z.number().int().positive().optional(),
+});
+
+const QuotaResetSchema = z.object({
+  scopeType: z.enum(['ENDPOINT', 'ZONE', 'MAYOR_RESERVE_POOL', 'SYSTEM_OVERHEAD']),
+  scopeId: z.string().min(1).max(64),
+});
+
+/**
+ * Postgres unique_violation (SQLSTATE 23505). Duplicates are a client error
+ * (409), not a server fault; without this the route surfaces an opaque 500.
+ */
+function isUniqueViolation(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { code?: unknown }).code === '23505'
+  );
+}
+
+export function registerModelsVaultRoutes(
+  app: FastifyInstance,
+  ctx: TownServerContext,
+): void {
+  // Endpoints
+  app.get('/api/endpoints', async () => {
+    const endpoints = await ctx.modelRouter.listEndpoints(false);
+    return { endpoints };
+  });
+
+  app.post('/api/endpoints', async (request, reply) => {
+    const parsed = CreateEndpointSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    try {
+      const endpoint = await ctx.modelRouter.createEndpoint(parsed.data);
+      return reply.code(201).send({ endpoint });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return reply.code(409).send({
+          error: 'ENDPOINT_EXISTS',
+          message: `Endpoint ${parsed.data.endpoint_id} already exists`,
+        });
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/endpoints/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = UpdateEndpointSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    const endpoint = await ctx.modelRouter.updateEndpoint(id, parsed.data);
+    if (!endpoint) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Endpoint ${id} not found` });
+    }
+    return { endpoint };
+  });
+
+  app.delete('/api/endpoints/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const deleted = await ctx.modelRouter.deleteEndpoint(id);
+    if (!deleted) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Endpoint ${id} not found` });
+    }
+    return { ok: true, endpointId: id };
+  });
+
+  app.post('/api/endpoints/:id/fetch-models', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const models = await ctx.modelRouter.fetchUpstreamModels(id);
+      return { ok: true, endpointId: id, models };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch upstream models';
+      return reply.code(502).send({ error: 'UPSTREAM_FETCH_FAILED', message: ctx.scrubber.scrub(msg) });
+    }
+  });
+
+  app.post('/api/endpoints/:id/unban', async (request) => {
+    const { id } = request.params as { id: string };
+    await ctx.modelRouter.clearEndpointCooldown(id);
+    return { ok: true, endpointId: id };
+  });
+
+  // Models
+  app.get('/api/models', async (request) => {
+    const q = request.query as {
+      endpointId?: string;
+      modelKind?: 'CHAT' | 'EMBEDDING';
+      routingTag?: string;
+      onlyEnabled?: string;
+    };
+    const models = await ctx.modelRouter.listModels({
+      endpointId: q.endpointId,
+      modelKind: q.modelKind,
+      routingTag: q.routingTag,
+      onlyEnabled: q.onlyEnabled === 'true',
+    });
+    return { models };
+  });
+
+  app.post('/api/models', async (request, reply) => {
+    const parsed = CreateModelSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    try {
+      const model = await ctx.modelRouter.createModel(parsed.data);
+      return reply.code(201).send({ model });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return reply.code(409).send({
+          error: 'MODEL_EXISTS',
+          message: `Model ${parsed.data.model_name} already exists on endpoint ${parsed.data.endpoint_id}`,
+        });
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/models/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = UpdateModelSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    const model = await ctx.modelRouter.updateModel(id, parsed.data);
+    if (!model) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Model ${id} not found` });
+    }
+    return { model };
+  });
+
+  app.delete('/api/models/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const deleted = await ctx.modelRouter.deleteModel(id);
+    if (!deleted) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Model ${id} not found` });
+    }
+    return { ok: true, modelId: id };
+  });
+
+  app.post('/api/models/:id/probe', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const result = await ctx.modelRouter.probeModel(id);
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Probe failed';
+      return reply.code(502).send({ error: 'PROBE_FAILED', message: ctx.scrubber.scrub(msg) });
+    }
+  });
+
+  app.post('/api/models/:id/test-chat', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as {
+      prompt?: string;
+      thinkingGear?: 'off' | 'low' | 'medium' | 'high' | 'max';
+      maxTokens?: number;
+    };
+    try {
+      const res = await ctx.modelRouter.chatCompletion({
+        modelId: id,
+        messages: [{ role: 'user', content: body.prompt ?? 'Ping. Reply briefly.' }],
+        thinkingGear: body.thinkingGear,
+        maxTokens: body.maxTokens ?? 128,
+        quotaContext: { isSystemOverhead: true, zoneId: 'zone.vault' },
+      });
+      return {
+        ...res,
+        message: {
+          ...res.message,
+          content: res.message.content ? ctx.scrubber.scrub(res.message.content) : null,
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Test chat failed';
+      return reply.code(502).send({ error: 'TEST_CHAT_FAILED', message: ctx.scrubber.scrub(msg) });
+    }
+  });
+
+  // Quota ledgers
+  app.get('/api/quota/ledgers', async (request) => {
+    const q = request.query as { date?: string };
+    const ownerTz = await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai');
+    const ledgerDate = q.date ?? getOwnerDateString(ownerTz);
+    const res = await ctx.pool.query(
+      `SELECT * FROM quota_ledgers WHERE ledger_date = $1 ORDER BY scope_type, scope_id`,
+      [ledgerDate],
+    );
+    return {
+      ledgerDate,
+      burst5MinUsage: ctx.quotaLedger.burstBreaker.getWindowUsage(),
+      burstTripped: ctx.quotaLedger.burstBreaker.isTripped(),
+      ledgers: res.rows,
+    };
+  });
+
+  const resumeQuotaSuspended = async (scopeType: QuotaScopeType, scopeId: string): Promise<number> => {
+    const filterSql =
+      scopeType === 'ZONE'
+        ? `target_zone_id = $1 AND status = 'SUSPENDED_QUOTA'`
+        : `status = 'SUSPENDED_QUOTA'`;
+    const params = scopeType === 'ZONE' ? [scopeId] : [];
+    const tasksRes = await ctx.pool.query<{ task_id: string; assigned_agent_id: string | null }>(
+      `UPDATE tasks SET status = 'QUEUED', priority = 100
+       WHERE ${filterSql}
+       RETURNING task_id, assigned_agent_id`,
+      params,
+    );
+    for (const row of tasksRes.rows) {
+      if (row.assigned_agent_id) {
+        await ctx.pool.query(
+          `UPDATE agents
+           SET lifecycle_state = 'DISPATCHED', wait_priority = 100, queued_since = NOW()
+           WHERE agent_id = $1 AND lifecycle_state = 'SUSPENDED_QUOTA'`,
+          [row.assigned_agent_id],
+        );
+        await ctx.eventQueue.enqueueEvent(ctx.pool, {
+          eventType: 'QUOTA_RESTORED',
+          targetAgentId: row.assigned_agent_id,
+          urgent: true,
+          priority: 100,
+          payload: { taskId: row.task_id, scopeType, scopeId },
+        });
+      }
+    }
+    return tasksRes.rowCount ?? 0;
+  };
+
+  app.post('/api/quota/topup', async (request, reply) => {
+    const parsed = QuotaTopupSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    const result = await ctx.quotaLedger.topupAndTriggerResume({
+      scopeType: parsed.data.scopeType,
+      scopeId: parsed.data.scopeId,
+      topupTokens: parsed.data.topupTokens ?? 500_000,
+      virtualLimitTokens: parsed.data.virtualLimitTokens,
+      onResume: async ({ scopeType, scopeId }) => resumeQuotaSuspended(scopeType, scopeId),
+    });
+    return { ok: true, ...result };
+  });
+
+  app.post('/api/quota/reset', async (request, reply) => {
+    const parsed = QuotaResetSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    const result = await ctx.quotaLedger.topupAndTriggerResume({
+      scopeType: parsed.data.scopeType,
+      scopeId: parsed.data.scopeId,
+      resetConsumed: true,
+      onResume: async ({ scopeType, scopeId }) => resumeQuotaSuspended(scopeType, scopeId),
+    });
+    return { ok: true, ...result };
+  });
+
+  // Vault Secrets (strict zero plaintext exposure)
+  app.get('/api/vault/secrets', async () => {
+    const res = await ctx.pool.query<{
+      secret_alias: string;
+      display_name: string;
+      secret_category: string;
+      allowed_zone_ids: string[];
+      rotated_at: Date;
+      created_at: Date;
+    }>(
+      `SELECT secret_alias, display_name, secret_category, allowed_zone_ids, rotated_at, created_at
+       FROM vault_secret_metadata
+       ORDER BY created_at DESC`,
+    );
+
+    const secrets = res.rows.map((row) => ({
+      secretAlias: row.secret_alias,
+      displayName: row.display_name,
+      secretCategory: row.secret_category,
+      allowedZoneIds: row.allowed_zone_ids ?? [],
+      configuredInVault: ctx.vaultCipher.hasSecret(row.secret_alias),
+      rotatedAt: row.rotated_at,
+      createdAt: row.created_at,
+    }));
+
+    return { secrets };
+  });
+
+  const handleUpsertSecret = async (
+    body: unknown,
+    reply: FastifyReply,
+  ) => {
+    const parsed = UpsertVaultSecretSchema.safeParse(body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    const allowed = parsed.data.allowedZoneIds.length > 0 ? parsed.data.allowedZoneIds : ['zone.vault'];
+    ctx.scrubber.registerSecret(parsed.data.plaintextValue);
+    await ctx.vaultSecrets.upsertSecret({
+      secretAlias: parsed.data.secretAlias,
+      displayName: parsed.data.displayName,
+      secretCategory: parsed.data.secretCategory,
+      allowedZoneIds: allowed,
+      plaintextValue: parsed.data.plaintextValue,
+    });
+    return reply.code(201).send({
+      ok: true,
+      secret: {
+        secretAlias: parsed.data.secretAlias,
+        displayName: parsed.data.displayName,
+        secretCategory: parsed.data.secretCategory,
+        allowedZoneIds: allowed,
+        configuredInVault: true,
+      },
+    });
+  };
+
+  app.post('/api/vault/secrets', async (request, reply) => handleUpsertSecret(request.body, reply));
+  app.put('/api/vault/secrets', async (request, reply) => handleUpsertSecret(request.body, reply));
+
+  app.put('/api/vault/secrets/:alias/zones', async (request, reply) => {
+    const { alias } = request.params as { alias: string };
+    const parsed = z.object({ allowedZoneIds: z.array(z.string()) }).safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    await ctx.vaultSecrets.updateAllowedZones(alias, parsed.data.allowedZoneIds);
+    return { ok: true, secretAlias: alias, allowedZoneIds: parsed.data.allowedZoneIds };
+  });
+
+  app.delete('/api/vault/secrets/:alias', async (request, reply) => {
+    const { alias } = request.params as { alias: string };
+    const delRes = await ctx.pool.query(
+      `DELETE FROM vault_secret_metadata WHERE secret_alias = $1`,
+      [alias],
+    );
+    ctx.vaultCipher.deleteSecret(alias);
+    if ((delRes.rowCount ?? 0) === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Secret ${alias} not found` });
+    }
+    return { ok: true, secretAlias: alias };
+  });
+}

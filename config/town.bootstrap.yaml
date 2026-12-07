@@ -1,0 +1,7 @@
+version: 1
+seed:
+  global.autonomy_mode: "FULL_OPEN_SANDBOX"
+  global.owner_timezone: "Asia/Shanghai"
+  security.external_delete_always_manual: true
+  context.worker_default_tokens: 500000
+  context.manager_default_tokens: 1000000

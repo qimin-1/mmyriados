@@ -1,0 +1,528 @@
+import type { AutonomyMode, ChatMode } from '@ai-town/shared-types';
+import type {
+  ActivationLogRecord,
+  AgentChatMessage,
+  ApiEndpointRecord,
+  ApiModelRecord,
+  ApprovalRecord,
+  BootstrapStatus,
+  DossierNodeRecord,
+  HostDoctorReport,
+  HostDoctorToolStatus,
+  NexusEdgeRecord,
+  NexusNodeRecord,
+  PlaybookRecord,
+  QuotaLedgerRecord,
+  SkillRecord,
+  TownAgent,
+  TownUser,
+  TownZone,
+  WsFrameEnvelope,
+} from '../types/town';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly healActionId?: string;
+
+  constructor(status: number, message: string, healActionId?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.healActionId = healActionId;
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers ?? {});
+  if (init?.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const response = await fetch(path, {
+    credentials: 'include',
+    ...init,
+    headers,
+  });
+
+  const text = await response.text();
+  let parsed: Record<string, unknown> = {};
+  if (text.trim().length > 0) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = { message: text };
+    }
+  }
+
+  if (!response.ok) {
+    const msg =
+      (typeof parsed.message === 'string' && parsed.message) ||
+      (typeof parsed.error === 'string' && parsed.error) ||
+      `请求失败 (${response.status})`;
+    const healId = typeof parsed.healActionId === 'string' ? parsed.healActionId : undefined;
+    throw new ApiError(response.status, msg, healId);
+  }
+
+  return parsed as unknown as T;
+}
+
+export const townApi = {
+  health: () => requestJson<{ ok: boolean }>('/api/health'),
+
+  getBootstrapStatus: async (): Promise<BootstrapStatus> => {
+    const raw = await requestJson<Record<string, unknown>>('/api/bootstrap/status');
+    const hasUsers = Boolean(raw.hasOwner ?? raw.hasUsers ?? false);
+    const hasEndpoints = Number(raw.endpointsCount ?? 0) > 0 || Boolean(raw.hasEndpoints);
+    const hasChatModel = Number(raw.modelsCount ?? 0) > 0 || Boolean(raw.hasChatModel);
+    return {
+      needsUserSetup: !hasUsers,
+      needsModelSetup: Boolean(raw.needsFirstRunWizard ?? (!hasEndpoints || !hasChatModel)),
+      hasUsers,
+      hasEndpoints,
+      hasChatModel,
+      nextPulseAt: typeof raw.nextPulseAt === 'string' ? raw.nextPulseAt : null,
+      timezone: typeof raw.timezone === 'string' ? raw.timezone : undefined,
+    };
+  },
+
+  getHostDoctor: async (): Promise<HostDoctorReport> => {
+    const raw = await requestJson<Record<string, unknown>>('/api/bootstrap/host-doctor');
+    if (Array.isArray(raw.tools)) {
+      return raw as unknown as HostDoctorReport;
+    }
+    const checks = (raw.checks ?? {}) as Record<
+      string,
+      { available: boolean; path?: string | null; version?: string | null }
+    >;
+    const names: Array<HostDoctorToolStatus['name']> = ['git', 'uv', 'python3', 'bwrap', 'pg_dump'];
+    const tools: HostDoctorToolStatus[] = names.map((name) => {
+      const c = checks[name];
+      return {
+        name,
+        available: Boolean(c?.available),
+        version: c?.version ?? undefined,
+        path: c?.path ?? undefined,
+        required: name === 'git' || name === 'uv' || name === 'python3',
+      };
+    });
+    return {
+      ok: Boolean(raw.allGreen ?? tools.every((t) => t.available)),
+      tools,
+    };
+  },
+
+  installUv: () => requestJson<{ ok: boolean; path?: string; message?: string }>('/api/bootstrap/install-uv', { method: 'POST' }),
+
+  setupAuth: (body: { username: string; password: string; displayName?: string }) =>
+    requestJson<{ ok: boolean; user: TownUser; wsTicket?: string }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username: body.username, password: body.password }),
+    }),
+  login: (body: { username: string; password: string }) =>
+    requestJson<{ ok: boolean; user: TownUser; wsTicket?: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  getConfig: async () => {
+    const raw = await requestJson<{ version: number; values?: Record<string, unknown>; configs?: Record<string, unknown> }>('/api/config');
+    return {
+      version: raw.version,
+      configs: raw.values ?? raw.configs ?? {},
+    };
+  },
+  patchConfig: (updates: Record<string, unknown>) =>
+    requestJson<{ ok: boolean; version: number; values?: Record<string, unknown> }>('/api/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ updates }),
+    }),
+  setAutonomyMode: (mode: AutonomyMode) =>
+    requestJson<{ ok: boolean }>('/api/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ key: 'global.autonomy_mode', value: mode }),
+    }),
+  emergencyStop: () => requestJson<{ ok: boolean }>('/api/town/emergency-stop', { method: 'POST' }),
+  resumeTown: () => requestJson<{ ok: boolean }>('/api/town/resume', { method: 'POST' }),
+
+  getZones: () => requestJson<{ zones: TownZone[] }>('/api/zones'),
+  patchZone: (zoneId: string, body: Record<string, unknown>) =>
+    requestJson<{ zone: TownZone }>(`/api/zones/${encodeURIComponent(zoneId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  pauseZone: (zoneId: string) =>
+    requestJson<{ ok: boolean }>(`/api/zones/${encodeURIComponent(zoneId)}/pause`, { method: 'POST' }),
+  resumeZone: (zoneId: string) =>
+    requestJson<{ ok: boolean }>(`/api/zones/${encodeURIComponent(zoneId)}/resume`, { method: 'POST' }),
+  restartZone: (zoneId: string) =>
+    requestJson<{ ok: boolean }>(`/api/zones/${encodeURIComponent(zoneId)}/restart`, { method: 'POST' }),
+  deleteZone: (zoneId: string) =>
+    requestJson<{ ok: boolean }>(`/api/zones/${encodeURIComponent(zoneId)}`, { method: 'DELETE' }),
+
+  foundryWish: (wish: string, displayName?: string) =>
+    requestJson<{ ok: boolean; taskId?: string; message?: string }>('/api/foundry/wish', {
+      method: 'POST',
+      body: JSON.stringify({ wishText: wish, displayName }),
+    }),
+  foundryImportRepo: (repoUrl: string, displayName?: string) =>
+    requestJson<{ ok: boolean; taskId?: string; message?: string }>('/api/foundry/import-repo', {
+      method: 'POST',
+      body: JSON.stringify({ repoUrl, displayName }),
+    }),
+
+  getAgents: () => requestJson<{ agents: TownAgent[] }>('/api/agents'),
+  recallAgent: (agentId: string) =>
+    requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/recall`, { method: 'POST' }),
+  getAgentMessages: (agentId: string, limit = 15, beforeSeq?: number) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (beforeSeq !== undefined) qs.set('before_seq', String(beforeSeq));
+    return requestJson<{ messages: AgentChatMessage[]; hasMore: boolean }>(
+      `/api/agents/${encodeURIComponent(agentId)}/messages?${qs.toString()}`,
+    );
+  },
+  sendAgentMessage: (
+    agentId: string,
+    body: {
+      content: string;
+      chatMode: ChatMode;
+      attachments?: Array<{ name: string; mime?: string; dataBase64?: string; uri?: string }>;
+    },
+  ) =>
+    requestJson<{
+      ok: boolean;
+      userMessage?: AgentChatMessage;
+      replyMessage?: AgentChatMessage;
+      queued?: boolean;
+    }>(`/api/agents/${encodeURIComponent(agentId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        content: body.content,
+        mode: body.chatMode,
+        attachments: body.attachments ?? [],
+      }),
+    }),
+  abortAgent: (agentId: string) =>
+    requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/abort`, { method: 'POST' }),
+
+  getPrompt: (key: string) =>
+    requestJson<{ template_key: string; active_prompt_text: string; factory_default_text: string; version_num: number }>(
+      `/api/prompts/${encodeURIComponent(key)}`,
+    ),
+  updatePrompt: (key: string, activePromptText: string) =>
+    requestJson<{ ok: boolean }>(`/api/prompts/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ activePromptText }),
+    }),
+  resetPrompt: (key: string) =>
+    requestJson<{ ok: boolean; active_prompt_text?: string }>(`/api/prompts/${encodeURIComponent(key)}/reset`, {
+      method: 'POST',
+    }),
+
+  getEndpoints: () => requestJson<{ endpoints: ApiEndpointRecord[] }>('/api/endpoints'),
+  createEndpoint: async (body: {
+    endpoint_id?: string;
+    display_name: string;
+    protocol_type: string;
+    base_url: string;
+    api_key: string;
+    daily_virtual_quota?: number;
+  }) => {
+    const endpointId = body.endpoint_id ?? `ep_${Date.now().toString(36)}`;
+    const secretAlias = `llm_key_${endpointId}`;
+    await requestJson('/api/vault/secrets', {
+      method: 'POST',
+      body: JSON.stringify({
+        secretAlias,
+        displayName: `${body.display_name} API Key`,
+        secretCategory: 'LLM_API_KEY',
+        allowedZoneIds: ['zone.vault'],
+        plaintextValue: body.api_key,
+      }),
+    });
+    return requestJson<{ endpoint: ApiEndpointRecord }>('/api/endpoints', {
+      method: 'POST',
+      body: JSON.stringify({
+        endpoint_id: endpointId,
+        display_name: body.display_name,
+        protocol_type: body.protocol_type,
+        base_url: body.base_url,
+        api_key_vault_ref: secretAlias,
+        daily_virtual_quota: body.daily_virtual_quota,
+      }),
+    });
+  },
+  fetchEndpointModels: (endpointId: string) =>
+    requestJson<{ models: string[] }>(`/api/endpoints/${encodeURIComponent(endpointId)}/fetch-models`, {
+      method: 'POST',
+    }),
+  unbanEndpoint: (endpointId: string) =>
+    requestJson<{ ok: boolean }>(`/api/endpoints/${encodeURIComponent(endpointId)}/unban`, { method: 'POST' }),
+  deleteEndpoint: (endpointId: string) =>
+    requestJson<{ ok: boolean }>(`/api/endpoints/${encodeURIComponent(endpointId)}`, { method: 'DELETE' }),
+
+  getModels: () => requestJson<{ models: ApiModelRecord[] }>('/api/models'),
+  createModel: (body: {
+    model_id?: string;
+    endpoint_id: string;
+    model_name: string;
+    model_kind?: 'CHAT' | 'EMBEDDING';
+    routing_tags?: string[];
+  }) => {
+    const modelId = body.model_id ?? `${body.endpoint_id}:${body.model_name}`;
+    return requestJson<{ model: ApiModelRecord }>('/api/models', {
+      method: 'POST',
+      body: JSON.stringify({ ...body, model_id: modelId }),
+    });
+  },
+  patchModel: (modelId: string, body: Record<string, unknown>) =>
+    requestJson<{ model: ApiModelRecord }>(`/api/models/${encodeURIComponent(modelId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  probeModel: (modelId: string) =>
+    requestJson<{ ok: boolean; latencyMs?: number; tokensPerSec?: number; supportsTools?: boolean }>(
+      `/api/models/${encodeURIComponent(modelId)}/probe`,
+      { method: 'POST' },
+    ),
+  testChatModel: (modelId: string, prompt?: string) =>
+    requestJson<{ ok: boolean; reply?: string; latencyMs?: number }>(
+      `/api/models/${encodeURIComponent(modelId)}/test-chat`,
+      { method: 'POST', body: JSON.stringify({ prompt: prompt ?? '你好，请回复 OK' }) },
+    ),
+
+  getQuotaLedgers: () => requestJson<{ ledgers: QuotaLedgerRecord[] }>('/api/quota/ledgers'),
+  topupQuota: (body: { scopeType: string; scopeId: string; tokens: number }) =>
+    requestJson<{ ok: boolean }>('/api/quota/topup', {
+      method: 'POST',
+      body: JSON.stringify({ scopeType: body.scopeType, scopeId: body.scopeId, topupTokens: body.tokens }),
+    }),
+
+  getVaultSecrets: async () => {
+    const res = await requestJson<{
+      secrets: Array<{ secretAlias: string; displayName: string; secretCategory: string; rotatedAt?: string }>;
+    }>('/api/vault/secrets');
+    return {
+      secrets: res.secrets.map((s) => ({
+        secret_alias: s.secretAlias,
+        category: s.secretCategory,
+        updated_at: String(s.rotatedAt ?? ''),
+      })),
+    };
+  },
+  upsertVaultSecret: (body: { secret_alias: string; category: string; plaintext_value: string }) =>
+    requestJson<{ ok: boolean }>('/api/vault/secrets', {
+      method: 'POST',
+      body: JSON.stringify({
+        secretAlias: body.secret_alias,
+        displayName: body.secret_alias,
+        secretCategory: body.category,
+        allowedZoneIds: ['zone.vault'],
+        plaintextValue: body.plaintext_value,
+      }),
+    }),
+
+  getApprovals: () => requestJson<{ approvals: ApprovalRecord[] }>('/api/approvals'),
+  decideApproval: (approvalId: string, decision: 'APPROVED' | 'REJECTED', note?: string) =>
+    requestJson<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, note }),
+    }),
+  completeScreenHandoff: (taskId: string) =>
+    requestJson<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/screen-handoff-done`, { method: 'POST' }),
+
+  getArchivesTree: (parentId?: string | null) => {
+    const qs = parentId ? `?parent_id=${encodeURIComponent(parentId)}` : '';
+    return requestJson<{ nodes: DossierNodeRecord[] }>(`/api/archives/tree${qs}`);
+  },
+  getPlaybooks: () => requestJson<{ playbooks: PlaybookRecord[] }>('/api/library/playbooks'),
+  patchPlaybook: (id: string, body: Record<string, unknown>) =>
+    requestJson<{ playbook: PlaybookRecord }>(`/api/library/playbooks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  uploadLibraryDoc: (body: { title: string; content: string; scopeZoneId?: string }) =>
+    requestJson<{ ok: boolean }>('/api/library/docs/upload', { method: 'POST', body: JSON.stringify(body) }),
+
+  getSkills: () => requestJson<{ skills: SkillRecord[] }>('/api/skills'),
+  importSkill: (body: { repoUrl: string; displayName?: string }) =>
+    requestJson<{ skill: SkillRecord }>('/api/skills', { method: 'POST', body: JSON.stringify(body) }),
+  syncSkill: (skillId: string) =>
+    requestJson<{ ok: boolean }>(`/api/skills/${encodeURIComponent(skillId)}/sync`, { method: 'POST' }),
+  rollbackSkill: (skillId: string) =>
+    requestJson<{ ok: boolean }>(`/api/skills/${encodeURIComponent(skillId)}/rollback`, { method: 'POST' }),
+
+  getNexusGraph: () => requestJson<{ nodes: NexusNodeRecord[]; edges: NexusEdgeRecord[] }>('/api/nexus/graph'),
+  previewNexusBlast: (nodeId: string) =>
+    requestJson<{
+      rootNodeId: string;
+      rootNode: NexusNodeRecord | null;
+      impactedNodes: Array<{ node: NexusNodeRecord; depth: number; viaEdgeId: string; path: string[] }>;
+      impactedEdges: NexusEdgeRecord[];
+      byDimension: Record<string, number>;
+      maxDepthReached: number;
+    }>('/api/nexus/preview-blast', {
+      method: 'POST',
+      body: JSON.stringify({ nodeId }),
+    }),
+  cascadeSwitchNexus: (nodeId: string, patch?: Record<string, unknown>) =>
+    requestJson<{ ok: boolean; verifiedCount?: number }>('/api/nexus/cascade-switch', {
+      method: 'POST',
+      body: JSON.stringify({ nodeId, patch }),
+    }),
+
+  getTelemetryOverview: async () => {
+    const raw = await requestJson<Record<string, unknown>>('/api/telemetry/overview');
+    const ledgers = Array.isArray(raw.quotaLedgers) ? (raw.quotaLedgers as QuotaLedgerRecord[]) : [];
+    const totalTokensToday =
+      typeof raw.totalTokensToday === 'number'
+        ? raw.totalTokensToday
+        : ledgers.reduce((sum, l) => sum + Number(l.consumed_tokens || 0), 0);
+    const agentsByState = Array.isArray(raw.agentsByState)
+      ? (raw.agentsByState as Array<{ lifecycle_state: string; count: number }>)
+      : [];
+    const activeAgents =
+      typeof raw.activeAgents === 'number'
+        ? raw.activeAgents
+        : agentsByState.filter((r) => r.lifecycle_state !== 'IDLE').reduce((s, r) => s + Number(r.count || 0), 0);
+    return {
+      totalTokensToday,
+      activeAgents,
+      totalTasks: Number(raw.totalTasks ?? 0),
+      successRate: Number(raw.successRate ?? 1),
+      hourlySeries: Array.isArray(raw.hourlySeries)
+        ? (raw.hourlySeries as Array<{ hour: string; tokens: number }>)
+        : undefined,
+    };
+  },
+  getTelemetryActivations: () =>
+    requestJson<{ activations: ActivationLogRecord[] }>('/api/telemetry/activations'),
+  getTasks: () => requestJson<{ tasks: Array<Record<string, unknown>> }>('/api/tasks'),
+  getDepot: () => requestJson<{ artifacts: Array<Record<string, unknown>> }>('/api/depot'),
+  getConcierge: () => requestJson<{ items: Array<Record<string, unknown>> }>('/api/concierge'),
+
+  exportBackup: (transferPassphrase: string) =>
+    requestJson<{ ok: boolean; archivePath?: string; downloadUrl?: string }>('/api/backup/export', {
+      method: 'POST',
+      body: JSON.stringify({ transferPassphrase }),
+    }),
+  restoreBackup: (transferPassphrase: string, archivePath: string) =>
+    requestJson<{ ok: boolean }>('/api/backup/restore', {
+      method: 'POST',
+      body: JSON.stringify({ transferPassphrase, archivePath }),
+    }),
+
+  dispatchMechanicHeal: (healActionId: string) =>
+    requestJson<{ ok: boolean; message?: string }>('/api/foundry/wish', {
+      method: 'POST',
+      body: JSON.stringify({ wishText: `自动巡检并自愈异常 [${healActionId}]` }),
+    }),
+};
+
+export interface TownWsClientOptions {
+  onFrame: (frame: WsFrameEnvelope) => void;
+  onStatusChange?: (connected: boolean) => void;
+}
+
+export class TownWsClient {
+  private ws: WebSocket | null = null;
+  private closedManually = false;
+  private reconnectTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
+  private backoffMs = 1000;
+  private wsTicket: string | null = null;
+  private readonly opts: TownWsClientOptions;
+
+  constructor(opts: TownWsClientOptions) {
+    this.opts = opts;
+  }
+
+  setTicket(ticket: string | null): void {
+    this.wsTicket = ticket;
+  }
+
+  connect(): void {
+    this.closedManually = false;
+    this.clearTimers();
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const qs = new URLSearchParams({ client: 'web3d' });
+    if (this.wsTicket) {
+      qs.set('token', this.wsTicket);
+    }
+    const url = `${proto}//${window.location.host}/ws/town?${qs.toString()}`;
+
+    try {
+      const socket = new WebSocket(url);
+      this.ws = socket;
+
+      socket.onopen = () => {
+        this.backoffMs = 1000;
+        this.opts.onStatusChange?.(true);
+        this.heartbeatTimer = window.setInterval(() => {
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: 'PING', ts: new Date().toISOString() }));
+          }
+        }, 20000);
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data)) as WsFrameEnvelope;
+          if (parsed && typeof parsed.type === 'string' && parsed.channel) {
+            this.opts.onFrame(parsed);
+          }
+        } catch {
+          // Ignore malformed WS frame without crashing UI
+        }
+      };
+
+      socket.onclose = () => {
+        this.opts.onStatusChange?.(false);
+        this.clearHeartbeat();
+        if (!this.closedManually) {
+          this.scheduleReconnect();
+        }
+      };
+
+      socket.onerror = () => {
+        socket.close();
+      };
+    } catch {
+      this.scheduleReconnect();
+    }
+  }
+
+  disconnect(): void {
+    this.closedManually = true;
+    this.clearTimers();
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null) return;
+    const delay = this.backoffMs;
+    this.backoffMs = Math.min(this.backoffMs * 2, 15000);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedManually) {
+        this.connect();
+      }
+    }, delay);
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearHeartbeat();
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+}

@@ -1,0 +1,280 @@
+import { AutonomyModeSchema } from '@ai-town/shared-types';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import type { TownServerContext } from '../context.js';
+
+const PatchZoneSchema = z.object({
+  display_name: z.string().min(1).max(128).optional(),
+  autonomy_override: AutonomyModeSchema.nullable().optional(),
+  max_action_slots: z.number().int().min(1).max(32).optional(),
+  lease_ttl_sec: z.number().int().min(30).max(3600).optional(),
+  idle_sleep_sec: z.number().int().min(30).max(86400).optional(),
+  daily_virtual_quota: z.number().int().positive().nullable().optional(),
+  runtime_status: z.enum(['ONLINE', 'SLEEPING', 'STARTING', 'UNHEALTHY', 'DISABLED']).optional(),
+});
+
+const FoundryWishSchema = z.object({
+  wishText: z.string().trim().min(3).max(4000),
+  displayName: z.string().trim().min(1).max(128).optional(),
+  targetZoneSlug: z.string().trim().min(1).max(48).optional(),
+});
+
+const FoundryImportRepoSchema = z.object({
+  repoUrl: z.string().url(),
+  branch: z.string().trim().min(1).max(128).optional(),
+  displayName: z.string().trim().min(1).max(128).optional(),
+  strategyHint: z.enum(['PEEL_AND_WRAP', 'REWRITE', 'BRIDGE']).optional(),
+});
+
+export function registerZonesFoundryRoutes(
+  app: FastifyInstance,
+  ctx: TownServerContext,
+): void {
+  app.get('/api/zones', async () => {
+    const [zonesRes, leasesRes] = await Promise.all([
+      ctx.pool.query<Record<string, unknown>>(
+        `SELECT * FROM zones ORDER BY category, zone_id`,
+      ),
+      ctx.pool.query<{ zone_id: string; active_count: string }>(
+        `SELECT zone_id, COUNT(*)::text AS active_count
+         FROM zone_leases
+         WHERE released_at IS NULL AND plane = 'ACTION'
+         GROUP BY zone_id`,
+      ),
+    ]);
+
+    const leaseCounts = new Map<string, number>();
+    for (const row of leasesRes.rows) {
+      leaseCounts.set(row.zone_id, Number(row.active_count));
+    }
+
+    const awakeMap = new Map(
+      ctx.supervisor.getAwakeZones().map((z) => [z.zoneId, z]),
+    );
+
+    const zones = zonesRes.rows.map((row) => {
+      const zoneId = String(row['zone_id']);
+      return {
+        ...row,
+        active_action_leases: leaseCounts.get(zoneId) ?? 0,
+        process_awake: awakeMap.has(zoneId),
+      };
+    });
+
+    return { zones };
+  });
+
+  app.patch('/api/zones/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = PatchZoneSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const updates: string[] = [];
+    const values: unknown[] = [id];
+    let idx = 2;
+
+    for (const [k, v] of Object.entries(parsed.data)) {
+      if (v !== undefined) {
+        updates.push(`${k} = $${idx}`);
+        values.push(v);
+        idx += 1;
+      }
+    }
+
+    if (updates.length === 0) {
+      const cur = await ctx.pool.query(`SELECT * FROM zones WHERE zone_id = $1`, [id]);
+      if (cur.rowCount === 0) return reply.code(404).send({ error: 'NOT_FOUND' });
+      return { zone: cur.rows[0] };
+    }
+
+    const res = await ctx.pool.query(
+      `UPDATE zones SET ${updates.join(', ')}, updated_at = NOW() WHERE zone_id = $1 RETURNING *`,
+      values,
+    );
+    if (res.rowCount === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Zone ${id} not found` });
+    }
+    return { zone: res.rows[0] };
+  });
+
+  app.post('/api/zones/:id/pause', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const res = await ctx.pool.query(
+      `UPDATE zones SET runtime_status = 'DISABLED', updated_at = NOW() WHERE zone_id = $1 RETURNING zone_id`,
+      [id],
+    );
+    if (res.rowCount === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Zone ${id} not found` });
+    }
+    const pausedSchedules = await ctx.chrono.pauseZoneSchedules(ctx.pool, id);
+    await ctx.supervisor.stopZone(id, 'STOPPED');
+    ctx.wsHub.publishVisual('ZONE_PROGRESS_UPDATED', { zoneId: id, runtimeStatus: 'DISABLED' });
+    return { ok: true, zoneId: id, runtimeStatus: 'DISABLED', pausedSchedules };
+  });
+
+  app.post('/api/zones/:id/resume', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = await ctx.pool.query<{ adapter_type: string }>(
+      `SELECT adapter_type FROM zones WHERE zone_id = $1`,
+      [id],
+    );
+    if (existing.rowCount === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Zone ${id} not found` });
+    }
+    const nextStatus = existing.rows[0]!.adapter_type === 'INTERNAL' ? 'ONLINE' : 'SLEEPING';
+    await ctx.pool.query(
+      `UPDATE zones SET runtime_status = $2, updated_at = NOW() WHERE zone_id = $1`,
+      [id, nextStatus],
+    );
+    const ownerTz = await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai');
+    const resumedSchedules = await ctx.chrono.resumeZoneSchedules(ctx.pool, id, ownerTz);
+    ctx.wsHub.publishVisual('ZONE_PROGRESS_UPDATED', { zoneId: id, runtimeStatus: nextStatus });
+    return { ok: true, zoneId: id, runtimeStatus: nextStatus, resumedSchedules };
+  });
+
+  app.post('/api/zones/:id/restart', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = await ctx.pool.query<{ adapter_type: string }>(
+      `SELECT adapter_type FROM zones WHERE zone_id = $1`,
+      [id],
+    );
+    if (existing.rowCount === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Zone ${id} not found` });
+    }
+    await ctx.supervisor.stopZone(id, 'STOPPED');
+    const nextStatus = existing.rows[0]!.adapter_type === 'INTERNAL' ? 'ONLINE' : 'SLEEPING';
+    await ctx.pool.query(
+      `UPDATE zones SET runtime_status = $2, updated_at = NOW() WHERE zone_id = $1`,
+      [id, nextStatus],
+    );
+    ctx.wsHub.publishVisual('ZONE_PROGRESS_UPDATED', { zoneId: id, runtimeStatus: nextStatus });
+    return { ok: true, zoneId: id, runtimeStatus: nextStatus };
+  });
+
+  // Permanent zone deletion MUST go through approval_requests (DELETE_OP)
+  app.delete('/api/zones/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = await ctx.pool.query(`SELECT zone_id, display_name FROM zones WHERE zone_id = $1`, [id]);
+    if (existing.rowCount === 0) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Zone ${id} not found` });
+    }
+
+    const approvalRes = await ctx.pool.query<{ approval_id: string }>(
+      `INSERT INTO approval_requests
+         (agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
+       VALUES ($1, $2, 'DELETE_OP', $3, $4::jsonb, 'PENDING')
+       RETURNING approval_id`,
+      [
+        request.townUser?.username ?? 'OWNER',
+        id,
+        `Permanent delete zone ${id}`,
+        JSON.stringify({ action: 'DELETE_ZONE', zoneId: id }),
+      ],
+    );
+    const approvalId = approvalRes.rows[0]!.approval_id;
+
+    ctx.wsHub.publishAlert('APPROVAL_REQUIRED', {
+      approvalId,
+      riskCategory: 'DELETE_OP',
+      zoneId: id,
+      actionSummary: `Permanent delete zone ${id}`,
+    });
+
+    return reply.code(202).send({
+      ok: true,
+      pendingApproval: true,
+      approvalId,
+      riskCategory: 'DELETE_OP',
+      zoneId: id,
+    });
+  });
+
+  app.post('/api/foundry/wish', async (request, reply) => {
+    const parsed = FoundryWishSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const title = parsed.data.displayName
+      ? `Foundry Wish: ${parsed.data.displayName}`
+      : `Foundry Wish: ${parsed.data.wishText.slice(0, 64)}`;
+
+    const taskRes = await ctx.pool.query<{ task_id: string }>(
+      `INSERT INTO tasks
+         (target_zone_id, assigned_agent_id, reviewer_agent_id, title, objective_spec,
+          priority, status, virtual_token_limit)
+       VALUES ('zone.foundry', 'foundry-architect', 'mayor', $1, $2::jsonb, 60, 'QUEUED', 500000)
+       RETURNING task_id`,
+      [
+        title,
+        JSON.stringify({
+          kind: 'FOUNDRY_WISH',
+          wishText: parsed.data.wishText,
+          displayName: parsed.data.displayName ?? null,
+          targetZoneSlug: parsed.data.targetZoneSlug ?? null,
+        }),
+      ],
+    );
+    const taskId = taskRes.rows[0]!.task_id;
+
+    await ctx.eventQueue.enqueueEvent(ctx.pool, {
+      eventType: 'TASK_DISPATCH',
+      targetAgentId: 'foundry-architect',
+      priority: 60,
+      payload: { taskId, targetZoneId: 'zone.foundry', kind: 'FOUNDRY_WISH' },
+    });
+
+    return reply.code(202).send({
+      ok: true,
+      taskId,
+      targetZoneId: 'zone.foundry',
+      status: 'QUEUED',
+    });
+  });
+
+  app.post('/api/foundry/import-repo', async (request, reply) => {
+    const parsed = FoundryImportRepoSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const title = parsed.data.displayName
+      ? `Foundry Import: ${parsed.data.displayName}`
+      : `Foundry Import: ${parsed.data.repoUrl}`;
+
+    const taskRes = await ctx.pool.query<{ task_id: string }>(
+      `INSERT INTO tasks
+         (target_zone_id, assigned_agent_id, reviewer_agent_id, title, objective_spec,
+          priority, status, virtual_token_limit)
+       VALUES ('zone.foundry', 'foundry-architect', 'mayor', $1, $2::jsonb, 60, 'QUEUED', 500000)
+       RETURNING task_id`,
+      [
+        title,
+        JSON.stringify({
+          kind: 'FOUNDRY_IMPORT_REPO',
+          repoUrl: parsed.data.repoUrl,
+          branch: parsed.data.branch ?? null,
+          displayName: parsed.data.displayName ?? null,
+          strategyHint: parsed.data.strategyHint ?? null,
+        }),
+      ],
+    );
+    const taskId = taskRes.rows[0]!.task_id;
+
+    await ctx.eventQueue.enqueueEvent(ctx.pool, {
+      eventType: 'TASK_DISPATCH',
+      targetAgentId: 'foundry-architect',
+      priority: 60,
+      payload: { taskId, targetZoneId: 'zone.foundry', kind: 'FOUNDRY_IMPORT_REPO' },
+    });
+
+    return reply.code(202).send({
+      ok: true,
+      taskId,
+      targetZoneId: 'zone.foundry',
+      status: 'QUEUED',
+    });
+  });
+}

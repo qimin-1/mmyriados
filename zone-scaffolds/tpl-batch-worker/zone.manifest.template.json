@@ -1,0 +1,10 @@
+{
+  "zone_id": "zone-ext-batch-template",
+  "display_name": "Template Batch Worker Zone",
+  "category": "DEV_TOOL",
+  "adapter_type": "LOCAL_CLI_PTY",
+  "lifecycle_mode": "EPHEMERAL_JOB",
+  "max_action_slots": 1,
+  "has_gui_screen": false,
+  "entrypoint": { "bin": "python3", "args": [] }
+}

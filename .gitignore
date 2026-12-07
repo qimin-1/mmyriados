@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+data/
+DEPLOY_STATUS.md
+CHANGELOG_DEV.md
+.task-context.md
+*.local.md
+.DS_Store
+Thumbs.db

@@ -1,0 +1,10 @@
+{
+  "zone_id": "zone-ext-http-template",
+  "display_name": "Template HTTP Zone",
+  "category": "DEV_TOOL",
+  "adapter_type": "LOCAL_HTTP_SERVICE",
+  "lifecycle_mode": "WARM_STANDBY",
+  "max_action_slots": 1,
+  "has_gui_screen": false,
+  "entrypoint": { "bin": "node", "args": [], "health_path": "/health" }
+}

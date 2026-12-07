@@ -1,0 +1,62 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root {
+  color-scheme: dark;
+  --holo-bg: #030712;
+  --holo-panel: rgba(8, 15, 34, 0.84);
+  --holo-border: rgba(56, 189, 248, 0.28);
+  --holo-accent: #38bdf8;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: radial-gradient(circle at 50% 25%, #0b1630 0%, #030712 72%);
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+}
+
+.holo-glass {
+  background: var(--holo-panel);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--holo-border);
+  box-shadow: 0 12px 40px rgba(2, 6, 23, 0.72), inset 0 1px 0 rgba(125, 211, 252, 0.14);
+}
+
+.holo-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.holo-scroll::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.holo-scroll::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.35);
+  border-radius: 9999px;
+}
+
+.holo-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.65);
+}
+
+@keyframes pulseRing {
+  0%, 100% {
+    opacity: 0.55;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+}
+
+.animate-holo-pulse {
+  animation: pulseRing 2s ease-in-out infinite;
+}

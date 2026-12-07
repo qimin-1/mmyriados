@@ -1,0 +1,264 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import {
+  AgentLifecycleService,
+  AutonomousChronoEngine,
+  EventQueueScheduler,
+  SystemConfigStore,
+} from '@ai-town/kernel-core';
+import { MemorySearchService, NativeFactExtractor } from '@ai-town/memory-engine';
+import {
+  InternalProxyTokenRegistry,
+  ModelRouter,
+  QuotaLedgerService,
+  startInternalProxyServer,
+  type SleepFn,
+} from '@ai-town/model-router';
+import { NexusGraphService } from '@ai-town/nexus-graph';
+import {
+  PlaybookSanitizer,
+  SecretScrubber,
+  SkillSecurityScanner,
+  VaultCipher,
+  VaultSecretService,
+} from '@ai-town/vault-security';
+import { DepotService, ZoneGatewayService } from '@ai-town/zone-gateway';
+import { ProcessSupervisor } from '@ai-town/zone-runtime';
+import type { Pool } from 'pg';
+import { TownWebSocketHub } from './ws/town-hub.js';
+
+export interface InternalProxyHandle {
+  readonly server: http.Server;
+  readonly host: string;
+  readonly port: number;
+  readonly baseUrl: string;
+  close(): Promise<void>;
+}
+
+export interface TownServerContext {
+  readonly pool: Pool;
+  readonly configStore: SystemConfigStore;
+  readonly vaultCipher: VaultCipher;
+  readonly vaultSecrets: VaultSecretService;
+  readonly scrubber: SecretScrubber;
+  readonly sanitizer: PlaybookSanitizer;
+  readonly skillScanner: SkillSecurityScanner;
+  readonly modelRouter: ModelRouter;
+  readonly quotaLedger: QuotaLedgerService;
+  readonly lifecycle: AgentLifecycleService;
+  readonly eventQueue: EventQueueScheduler;
+  readonly chrono: AutonomousChronoEngine;
+  readonly nexus: NexusGraphService;
+  readonly supervisor: ProcessSupervisor;
+  readonly gateway: ZoneGatewayService;
+  readonly depot: DepotService;
+  readonly memorySearch: MemorySearchService;
+  readonly factExtractor: NativeFactExtractor;
+  readonly proxyTokenRegistry: InternalProxyTokenRegistry;
+  /** Populated by the entrypoint once the hunt scheduler is constructed. */
+  skillHunt?: { huntNow(): Promise<{ indexed: number; rejected: number; skipped: number }>; status(): unknown };
+  readonly wsHub: TownWebSocketHub;
+  internalProxy: InternalProxyHandle | null;
+  readonly dataDir: string;
+  readonly hmacSecret: string;
+  readonly sessionSecret: string;
+  readonly masterKey: string;
+  emergencyStopped: boolean;
+}
+
+export interface CreateTownServerContextOptions {
+  readonly pool: Pool;
+  readonly dataDir?: string;
+  readonly vaultFilePath?: string;
+  readonly masterKey?: string;
+  readonly hmacSecret?: string;
+  readonly sessionSecret?: string;
+  readonly ownerTimezone?: string;
+  readonly sleepFn?: SleepFn;
+  readonly startInternalProxy?: boolean;
+  readonly internalProxyPort?: number;
+}
+
+export async function createTownServerContext(
+  options: CreateTownServerContextOptions,
+): Promise<TownServerContext> {
+  const pool = options.pool;
+  const dataDir = path.resolve(options.dataDir ?? process.env['TOWN_DATA_DIR'] ?? '/opt/ai-town-os/data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'depot'), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'zones'), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'zones-workspaces'), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'skills-arsenal'), { recursive: true });
+
+  const masterKey =
+    options.masterKey ??
+    process.env['TOWN_MASTER_KEY'] ??
+    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const hmacSecret =
+    options.hmacSecret ??
+    process.env['TOWN_HMAC_SECRET'] ??
+    'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+  const sessionSecret =
+    options.sessionSecret ??
+    process.env['TOWN_SESSION_SECRET'] ??
+    'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+
+  const configStore = new SystemConfigStore(pool);
+  const vaultFilePath = options.vaultFilePath ?? path.join(dataDir, 'vault.enc');
+  const vaultCipher = new VaultCipher({ vaultFilePath, masterKey });
+  const vaultSecrets = new VaultSecretService(pool, vaultCipher);
+  const scrubber = new SecretScrubber();
+
+  try {
+    const existingSecrets = vaultCipher.readAll();
+    scrubber.registerSecrets(Object.values(existingSecrets));
+  } catch {
+    // Vault may not exist yet on first run; ignore safely.
+  }
+
+  const sanitizer = new PlaybookSanitizer();
+  const skillScanner = new SkillSecurityScanner();
+  const ownerTimezone =
+    options.ownerTimezone ?? process.env['TOWN_OWNER_TIMEZONE'] ?? 'Asia/Shanghai';
+
+  const wsHubRef: { current: TownWebSocketHub | null } = { current: null };
+
+  const quotaLedger = new QuotaLedgerService({
+    pool,
+    ownerTimezone,
+    onYellowWarning: (ev) => {
+      wsHubRef.current?.publishAlert('QUOTA_THRESHOLD_HIT', {
+        level: 'YELLOW',
+        scopeType: ev.ledger.scope_type,
+        scopeId: ev.ledger.scope_id,
+        ratio: ev.ratio,
+      });
+    },
+    onSoftStop: (ev) => {
+      wsHubRef.current?.publishAlert('QUOTA_THRESHOLD_HIT', {
+        level: 'ORANGE_SOFT_STOP',
+        scopeType: ev.ledger.scope_type,
+        scopeId: ev.ledger.scope_id,
+        ratio: ev.ratio,
+      });
+    },
+    onRedLock: (ev) => {
+      wsHubRef.current?.publishAlert('QUOTA_THRESHOLD_HIT', {
+        level: 'RED_LOCKED',
+        scopeType: ev.ledger.scope_type,
+        scopeId: ev.ledger.scope_id,
+        ratio: ev.ratio,
+      });
+    },
+  });
+
+  const modelRouter = new ModelRouter({
+    pool,
+    getSecret: async (vaultRef: string) => vaultSecrets.resolveSecretForZone(vaultRef, 'zone.vault'),
+    quotaLedger,
+    ownerTimezone,
+    sleepFn: options.sleepFn,
+  });
+
+  const lifecycle = new AgentLifecycleService(pool);
+  const eventQueue = new EventQueueScheduler({
+    onDeadLetterAlert: (alert) => {
+      wsHubRef.current?.publishAlert('TOAST_ERROR', {
+        reason: alert.reason,
+        eventId: alert.eventId,
+        eventType: alert.eventType,
+        targetAgentId: alert.targetAgentId,
+      });
+    },
+  });
+  const chrono = new AutonomousChronoEngine();
+  const nexus = new NexusGraphService();
+  const supervisor = new ProcessSupervisor({
+    onZoneSlept: (zoneId, reason) => {
+      wsHubRef.current?.publishVisual('ZONE_PROGRESS_UPDATED', { zoneId, status: 'SLEEPING', reason });
+    },
+  });
+  const depot = new DepotService({
+    depotRoot: path.join(dataDir, 'depot'),
+    db: pool,
+  });
+  const gateway = new ZoneGatewayService({
+    pool,
+    hmacSecret,
+    depotService: depot,
+  });
+
+  const memorySearch = new MemorySearchService(pool);
+  const factExtractor = new NativeFactExtractor({
+    pool,
+    llm: {
+      callStructured: async ({ systemPrompt, userPrompt }) => {
+        const res = await modelRouter.chatCompletion({
+          routingTag: 'tier:workhorse',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          quotaContext: { isSystemOverhead: true, zoneId: 'zone.library' },
+        });
+        return {
+          rawText: res.message.content ?? '{}',
+          usage: {
+            promptTokens: res.usage.promptTokens,
+            thinkingTokens: res.usage.thinkingTokens,
+            outputTokens: res.usage.completionTokens,
+          },
+        };
+      },
+    },
+  });
+
+  const proxyTokenRegistry = new InternalProxyTokenRegistry();
+  let internalProxy: InternalProxyHandle | null = null;
+  if (options.startInternalProxy) {
+    const port = options.internalProxyPort ?? Number(process.env['TOWN_INTERNAL_PROXY_PORT'] ?? 18701);
+    internalProxy = await startInternalProxyServer({
+      router: modelRouter,
+      tokenRegistry: proxyTokenRegistry,
+      scrubOutput: (text) => scrubber.scrub(text),
+      host: '127.0.0.1',
+      port,
+    });
+  }
+
+  const ctx: TownServerContext = {
+    pool,
+    configStore,
+    vaultCipher,
+    vaultSecrets,
+    scrubber,
+    sanitizer,
+    skillScanner,
+    modelRouter,
+    quotaLedger,
+    lifecycle,
+    eventQueue,
+    chrono,
+    nexus,
+    supervisor,
+    gateway,
+    depot,
+    memorySearch,
+    factExtractor,
+    proxyTokenRegistry,
+    wsHub: null as unknown as TownWebSocketHub,
+    internalProxy,
+    dataDir,
+    hmacSecret,
+    sessionSecret,
+    masterKey,
+    emergencyStopped: false,
+  };
+
+  const wsHub = new TownWebSocketHub(ctx);
+  wsHubRef.current = wsHub;
+  (ctx as { wsHub: TownWebSocketHub }).wsHub = wsHub;
+
+  return ctx;
+}

@@ -1,0 +1,38 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "packages/shared-types"
+    },
+    {
+      "path": "packages/vault-security"
+    },
+    {
+      "path": "packages/model-router"
+    },
+    {
+      "path": "packages/kernel-core"
+    },
+    {
+      "path": "packages/nexus-graph"
+    },
+    {
+      "path": "packages/zone-gateway"
+    },
+    {
+      "path": "packages/zone-runtime"
+    },
+    {
+      "path": "packages/memory-engine"
+    },
+    {
+      "path": "packages/municipal-zones"
+    },
+    {
+      "path": "apps/town-server"
+    },
+    {
+      "path": "apps/edge-agents/node-daemon"
+    }
+  ]
+}
