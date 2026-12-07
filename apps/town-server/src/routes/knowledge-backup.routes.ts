@@ -180,7 +180,32 @@ export function registerKnowledgeBackupRoutes(
         JSON.stringify({ severity: scan.severity, flags: scan.flags }),
       ],
     );
-    return reply.code(201).send({ skill: res.rows[0], scan });
+    const skill = res.rows[0] as Record<string, unknown>;
+
+    // Spec 8.3 #10: a clean skill must be visible town-wide immediately. Only
+    // VERIFIED_SAFE is announced — telling agents about a quarantined skill
+    // would invite them to borrow something the scanner distrusts.
+    if (scanState === 'VERIFIED_SAFE') {
+      ctx.wsHub.publishVisual('SKILL_LISTED', {
+        skillId: String(skill['skill_id']),
+        displayName: String(skill['display_name']),
+        domainCategory: String(skill['domain_category']),
+      });
+
+      // Wake the curator so the town index picks it up on the next pass rather
+      // than waiting for an unrelated event.
+      await ctx.eventQueue
+        .enqueueEvent(ctx.pool, {
+          eventType: 'SKILL_INDEX_REFRESH',
+          targetAgentId: 'curator',
+          coalesceKey: 'skill:index-refresh',
+          priority: 40,
+          payload: { skillId: String(skill['skill_id']) },
+        })
+        .catch(() => null);
+    }
+
+    return reply.code(201).send({ skill, scan });
   });
 
   // ---- skill_hub periodic hunt ------------------------------------------
