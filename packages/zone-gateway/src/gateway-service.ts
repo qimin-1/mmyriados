@@ -294,22 +294,54 @@ export class ZoneGatewayService {
        FOR UPDATE SKIP LOCKED`,
       [zoneId],
     );
-    if (waitRes.rows.length === 0) return null;
 
-    const waiterId = String(waitRes.rows[0]!['agent_id']);
-    const waitPriority = Number(waitRes.rows[0]!['wait_priority'] ?? 50);
+    if (waitRes.rows.length > 0) {
+      const waiterId = String(waitRes.rows[0]!['agent_id']);
+      const waitPriority = Number(waitRes.rows[0]!['wait_priority'] ?? 50);
+
+      await client.query(
+        `INSERT INTO event_queue (event_type, target_agent_id, coalesce_key, priority, payload_json)
+         VALUES ('ZONE_SLOT_OPENED', $1, $2, $3, $4::jsonb)`,
+        [
+          waiterId,
+          `zone_slot:${zoneId}`,
+          waitPriority,
+          JSON.stringify({ zoneId, releasedByLeaseId }),
+        ],
+      );
+      return waiterId;
+    }
+
+    // Nobody is at the door, but a task may still be waiting for this zone: its
+    // dispatch event fired while the only agent was busy, so nothing re-queued
+    // it. Without this the slot sits idle until a lease TTL happens to expire.
+    const queued = await client.query(
+      `SELECT task_id, assigned_agent_id
+       FROM tasks
+       WHERE target_zone_id = $1 AND status = 'QUEUED'
+       ORDER BY priority DESC, created_at ASC
+       LIMIT 1
+       FOR UPDATE SKIP LOCKED`,
+      [zoneId],
+    );
+    const nextTask = queued.rows[0];
+    if (!nextTask) return null;
 
     await client.query(
       `INSERT INTO event_queue (event_type, target_agent_id, coalesce_key, priority, payload_json)
-       VALUES ('ZONE_SLOT_OPENED', $1, $2, $3, $4::jsonb)`,
+       VALUES ('TASK_DISPATCH', $1, $2, 100, $3::jsonb)`,
       [
-        waiterId,
-        `zone_slot:${zoneId}`,
-        waitPriority,
-        JSON.stringify({ zoneId, releasedByLeaseId }),
+        nextTask['assigned_agent_id'],
+        `zone_task:${zoneId}`,
+        JSON.stringify({
+          taskId: String(nextTask['task_id']),
+          fromZoneSlotFreed: true,
+          zoneId,
+          releasedByLeaseId,
+        }),
       ],
     );
-    return waiterId;
+    return String(nextTask['assigned_agent_id'] ?? '') || null;
   }
 
   async recordInspectionProbe(input: {

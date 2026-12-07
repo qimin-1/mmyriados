@@ -267,6 +267,13 @@ describe('ZoneGatewayService PG integration (ai_town_os_test)', () => {
       CREATE TABLE tasks (
         task_id UUID PRIMARY KEY,
         target_zone_id VARCHAR(64) NOT NULL REFERENCES zones(zone_id),
+        -- Needed by the door-queue fallback: the wake has to address the task's
+        -- agent and order candidates by priority.
+        assigned_agent_id VARCHAR(64) REFERENCES agents(agent_id),
+        title VARCHAR(256) NOT NULL DEFAULT 'task',
+        objective_spec JSONB NOT NULL DEFAULT '{}'::jsonb,
+        priority INT NOT NULL DEFAULT 50,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         status VARCHAR(32) NOT NULL DEFAULT 'QUEUED',
         rework_count INT NOT NULL DEFAULT 0,
         inspection_evidence JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -384,6 +391,57 @@ describe('ZoneGatewayService PG integration (ai_town_os_test)', () => {
     });
     expect(disc.released).toBe(true);
     expect(disc.wokenAgentId).toBe('worker-3');
+
+    // 5b. Nobody at the door, but a task is QUEUED for the zone: the release
+    //     must re-dispatch it, or the slot sits idle until the lease TTL expires.
+    // Both earlier waiters must leave the door: worker-2 is still parked from
+    // step 4 and would otherwise be the one woken.
+    await rawPool.query(
+      `UPDATE agents SET lifecycle_state = 'IDLE', waiting_for_zone_id = NULL, queued_since = NULL
+        WHERE agent_id IN ('worker-2', 'worker-3')`,
+    );
+    // The test schema has no uuid default, so the id is supplied here.
+    const fallbackTaskUuid = '99999999-9999-4999-8999-999999999999';
+    await rawPool.query(
+      `INSERT INTO tasks (task_id, target_zone_id, assigned_agent_id, title, objective_spec, status, priority)
+       VALUES ($1, 'zone.foundry', 'worker-3', 'door fallback task', '{}'::jsonb, 'QUEUED', 100)`,
+      [fallbackTaskUuid],
+    );
+    const fallbackTaskId = fallbackTaskUuid;
+
+    const c2 = await gw.connectZone({
+      agentId: 'worker-3',
+      zoneId: 'zone.foundry',
+      plane: 'ACTION',
+      taskId: fallbackTaskId,
+    });
+    expect(c2.connected).toBe(true);
+
+    await rawPool.query(`DELETE FROM event_queue WHERE payload_json->>'zoneId' = 'zone.foundry'`);
+    // Put the task back to QUEUED so the fallback has something to dispatch.
+    await rawPool.query(`UPDATE tasks SET status = 'QUEUED' WHERE task_id = $1`, [fallbackTaskId]);
+
+    const disc2 = await gw.disconnectZone({
+      leaseId: c2.leaseId!,
+      agentId: 'worker-3',
+      zoneId: 'zone.foundry',
+    });
+    expect(disc2.released).toBe(true);
+    expect(disc2.wokenAgentId).toBe('worker-3');
+
+    const fallbackEvent = await rawPool.query<{ event_type: string; payload: string }>(
+      `SELECT event_type, payload_json->>'taskId' AS payload
+         FROM event_queue
+        WHERE payload_json->>'taskId' = $1`,
+      [fallbackTaskId],
+    );
+    expect(fallbackEvent.rows.map((row) => row.event_type)).toContain('TASK_DISPATCH');
+    expect(fallbackEvent.rows.some((row) => row.payload === fallbackTaskId)).toBe(true);
+
+    await rawPool.query(`DELETE FROM event_queue WHERE payload_json->>'taskId' = $1`, [fallbackTaskId]);
+    await rawPool.query(`DELETE FROM tasks WHERE task_id = $1`, [fallbackTaskId]);
+    await rawPool.query(`UPDATE agents SET lifecycle_state = 'IDLE' WHERE agent_id = 'worker-3'`);
+    await rawPool.query(`DELETE FROM zone_leases WHERE zone_id = 'zone.foundry'`);
 
     // 6. Forged evidence rejected 403
     await expect(

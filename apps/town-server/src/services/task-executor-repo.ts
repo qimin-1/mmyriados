@@ -6,6 +6,7 @@
  * placeholders and every value is bound.
  */
 import type { Pool } from 'pg';
+import { withTransaction } from '@ai-town/kernel-core';
 
 export interface TaskIdentityRow {
   task_id: string;
@@ -150,11 +151,96 @@ export async function completeTask(pool: Pool, taskId: string): Promise<void> {
   );
 }
 
+/**
+ * Frees the agent, releases its lease, and wakes the next waiter at the door.
+ *
+ * All three steps must happen together: a lease left open holds the slot until
+ * its TTL, and a waiter that is never enqueued waits forever because nothing else
+ * scans the door queue.
+ */
 export async function releaseAgent(pool: Pool, agentId: string): Promise<void> {
-  await pool.query(
-    'UPDATE agents SET lifecycle_state = $2, pinned_zone_id = NULL, active_task_id = NULL, current_zone_id = home_zone_id WHERE agent_id = $1',
-    [agentId, 'IDLE'],
-  );
+  await withTransaction(pool, async (client) => {
+    // 1. Which zone was this agent holding? Needed to pick the right waiter.
+    const lease = await client.query<{ zone_id: string }>(
+      `SELECT zone_id FROM zone_leases
+        WHERE agent_id = $1 AND released_at IS NULL
+        ORDER BY acquired_at DESC LIMIT 1`,
+      [agentId],
+    );
+    const zoneId = lease.rows[0]?.zone_id ?? null;
+
+    // 2. Release the lease before the agent row changes, so a concurrent claim
+    //    sees a free slot rather than a half-released one.
+    if (zoneId) {
+      await client.query(
+        `UPDATE zone_leases SET released_at = NOW()
+          WHERE agent_id = $1 AND released_at IS NULL`,
+        [agentId],
+      );
+    }
+
+    // 3. The agent itself: home, idle, no active task, no door reservation.
+    await client.query(
+      `UPDATE agents
+          SET lifecycle_state = 'IDLE',
+              pinned_zone_id = NULL,
+              active_task_id = NULL,
+              waiting_for_zone_id = NULL,
+              queued_since = NULL,
+              current_zone_id = home_zone_id
+        WHERE agent_id = $1`,
+      [agentId],
+    );
+
+    // 4. Wake the highest-priority agent waiting for that zone.
+    if (!zoneId) return;
+    const waiter = await client.query<{ agent_id: string; wait_priority: number }>(
+      `SELECT agent_id, wait_priority FROM agents
+        WHERE lifecycle_state = 'DISPATCHED' AND waiting_for_zone_id = $1
+        ORDER BY wait_priority DESC, queued_since ASC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED`,
+      [zoneId],
+    );
+    const next = waiter.rows[0];
+    if (next) {
+      await client.query(
+        `INSERT INTO event_queue (event_type, target_agent_id, coalesce_key, priority, payload_json)
+         VALUES ('ZONE_SLOT_OPENED', $1, $2, $3, $4::jsonb)`,
+        [
+          next.agent_id,
+          'zone_slot:' + zoneId,
+          next.wait_priority ?? 50,
+          JSON.stringify({ zoneId, releasedByAgentId: agentId }),
+        ],
+      );
+      return;
+    }
+
+    // Nobody is at the door, but a task may still be QUEUED for this zone: its
+    // dispatch event fired while its agent was busy, so nothing re-queued it.
+    // Without this the zone sits idle until a lease TTL happens to expire.
+    const queued = await client.query<{ task_id: string; assigned_agent_id: string | null }>(
+      `SELECT task_id, assigned_agent_id FROM tasks
+        WHERE target_zone_id = $1 AND status = 'QUEUED'
+        ORDER BY priority DESC, created_at ASC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED`,
+      [zoneId],
+    );
+    const task = queued.rows[0];
+    if (!task) return;
+
+    await client.query(
+      `INSERT INTO event_queue (event_type, target_agent_id, coalesce_key, priority, payload_json)
+       VALUES ('TASK_DISPATCH', $1, $2, 100, $3::jsonb)`,
+      [
+        task.assigned_agent_id,
+        'zone_task:' + zoneId,
+        JSON.stringify({ taskId: task.task_id, fromZoneSlotFreed: true, zoneId }),
+      ],
+    );
+  });
 }
 
 export async function nextQueuedTaskFor(
