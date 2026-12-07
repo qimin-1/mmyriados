@@ -82,6 +82,41 @@ async function main(): Promise<void> {
   });
   scheduleTicker.start();
 
+  // Spec 2.4 baseline: resident agents get three daily life pulses. The engine
+  // method existed but had no caller, so `agent_schedules` stayed nearly empty
+  // and the ticker above had nothing to fire. Only ALWAYS_ON homes qualify:
+  // a WARM_STANDBY zone must not be woken by its own schedule.
+  try {
+    const ownerTz = String(
+      await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+    );
+    const resident = await pool.query<{ agent_id: string; home_zone_id: string }>(
+      `SELECT a.agent_id, a.home_zone_id
+       FROM agents a
+       JOIN zones z ON z.zone_id = a.home_zone_id
+       WHERE z.lifecycle_mode = 'ALWAYS_ON'
+         AND a.agent_id NOT LIKE '%__clone_%'
+       ORDER BY a.agent_id`,
+    );
+    let seeded = 0;
+    for (const row of resident.rows) {
+      const schedules = await ctx.chrono.ensureBaselineLifePulses(
+        pool,
+        row.agent_id,
+        row.home_zone_id,
+        ownerTz,
+      );
+      seeded += schedules.length;
+    }
+    console.log(
+      `[chrono] baseline life pulses ready: ${resident.rowCount} agents, ${seeded} schedules`,
+    );
+  } catch (err) {
+    // A pulse-seeding failure must not stop the server: the town still serves
+    // requests, and the next boot retries.
+    console.error('[chrono] baseline pulse seeding failed', err);
+  }
+
   // Announce every new pending approval to IM + the 3D console.
   const approvalNotifier = new ApprovalNotifier({
     pool,
