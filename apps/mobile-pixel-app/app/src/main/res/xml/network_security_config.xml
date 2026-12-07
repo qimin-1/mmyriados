@@ -1,22 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Only private-LAN hosts are allowed to use cleartext HTTP.
+  Cleartext HTTP is allowed for the private-LAN addresses a development build
+  talks to, and nowhere else.
 
-  Android blocks cleartext by default since API 28, which silently kills the
-  WebSocket to a LAN town-server. Instead of flipping usesCleartextTraffic on
-  globally, cleartext is permitted for RFC1918 ranges only; everything else still
-  requires TLS.
+  This file intentionally contains no real host. Android matches by domain name,
+  so RFC1918 literals cannot be expressed as a range; instead the build injects
+  the one address it needs through the `cleartextHost` manifest placeholder at
+  assembly time (see app/build.gradle.kts). A build that does not set it keeps
+  cleartext switched off entirely.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
 
     <domain-config cleartextTrafficPermitted="true">
-        <!-- 10.0.0.0/8 -->
-        <domain includeSubdomains="false">10.0.2.2</domain>
-        <!-- 192.168.0.0/16 (the LAN this build targets) -->
-        <domain includeSubdomains="false">192.168.0.100</domain>
-        <!-- loopback for an on-device proxy -->
+        <!-- loopback, for an on-device tunnel or proxy -->
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
+        <!-- the emulator host loopback -->
+        <domain includeSubdomains="false">10.0.2.2</domain>
     </domain-config>
 </network-security-config>

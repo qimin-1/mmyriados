@@ -4,9 +4,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- SMS + notification listening are optional: the app works without them,
-         and the UI explains how to unlock "restricted settings" on 13-15. -->
+         and the permission tab reports the real state of each one. -->
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <application
         android:allowBackup="false"
@@ -24,5 +26,32 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Inbound SMS -> offline queue. Exported because the system sends this. -->
+        <receiver
+            android:name=".sensor.SmsBroadcastReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="900">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Notification access. The service name is what the permission check
+             matches against enabled_notification_listeners. -->
+        <service
+            android:name=".sensor.NotificationRelay"
+            android:exported="true"
+            android:label="AI Town Pixel 通知采集"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Keeps /ws/edge open and drains the offline queue. -->
+        <service
+            android:name=".sensor.EdgeUploaderService"
+            android:exported="false" />
     </application>
 </manifest>

@@ -18,17 +18,14 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
-        // Base URL is injected so the APK is not hardcoded to one host.
-        val baseUrl = (project.findProperty("townBaseUrl") as String?)
-            ?: System.getenv("TOWN_BASE_URL")
-            ?: "https://town.example.com"
-        buildConfigField("String", "TOWN_BASE_URL", "\"$baseUrl\"")
-        // WebSocket session ticket. Supplied at build time from a Gradle property
-        // (-PtownWsTicket=...) or TOWN_WS_TICKET, never committed.
-        val wsTicket = (project.findProperty("townWsTicket") as String?)
-            ?: System.getenv("TOWN_WS_TICKET")
+        // No server address and no credential are compiled in: the app pairs at
+        // runtime and stores what it receives. A build-time default was both a
+        // placeholder that could never work and a place a secret could leak from.
+        // `townDebugHost` only names the one cleartext host a debug build may use.
+        val debugHost = (project.findProperty("townDebugHost") as String?)
+            ?: System.getenv("TOWN_DEBUG_HOST")
             ?: ""
-        buildConfigField("String", "WS_TICKET", "\"$wsTicket\"")
+        buildConfigField("String", "DEBUG_CLEARTEXT_HOST", "\"$debugHost\"")
     }
 
     buildFeatures {
@@ -56,6 +53,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    // EncryptedSharedPreferences: the device credential must not sit in plaintext.
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
@@ -66,6 +65,9 @@ dependencies {
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    // Explicit coroutines: the sensors and the uploader service both launch work
+    // from non-composable scopes.
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     // Room: offline queue so a dropped connection cannot lose events.
     implementation("androidx.room:room-runtime:2.6.1")

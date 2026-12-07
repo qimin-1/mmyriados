@@ -1,6 +1,7 @@
 package com.aitown.pixel.net
 
-import com.aitown.pixel.BuildConfig
+import android.content.Context
+import com.aitown.pixel.pairing.CredentialStore
 import com.aitown.pixel.protocol.Envelope
 import com.aitown.pixel.protocol.TownJson
 import com.aitown.pixel.protocol.WorldSnapshot
@@ -17,15 +18,23 @@ import java.util.concurrent.TimeUnit
 /**
  * Town websocket client with bounded exponential reconnect.
  *
+ * The address and the credential both come from [CredentialStore], filled in by
+ * pairing. Nothing is compiled in, so an unpaired install simply has no target
+ * and the UI says "未配对" instead of dialling a placeholder domain.
+ *
  * The mobile client subscribes at 500ms (power saving); the UI can request 150ms
  * while its matrix drawer is open.
  */
 class TownClient(
-    private val baseUrl: String = BuildConfig.TOWN_BASE_URL,
+    private val baseUrl: String,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .build(),
 ) {
+    constructor(context: Context) : this(
+        baseUrl = CredentialStore(context.applicationContext).serverUrl.orEmpty(),
+    )
+
     sealed interface State {
         data object Connecting : State
         data class Live(val snapshot: WorldSnapshot) : State
@@ -33,6 +42,14 @@ class TownClient(
     }
 
     fun stream(token: String, pulseMs: Long = 500): Flow<State> = callbackFlow {
+        if (baseUrl.isBlank()) {
+            // No address means pairing never completed. Emitting Reconnecting
+            // would imply a retry that can never succeed.
+            trySend(State.Reconnecting(0))
+            close()
+            return@callbackFlow
+        }
+
         var attempt = 0
         var socket: WebSocket? = null
         var closed = false

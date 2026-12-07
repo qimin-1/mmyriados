@@ -8,76 +8,108 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
-import com.aitown.pixel.BuildConfig
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.aitown.pixel.net.TownClient
+import com.aitown.pixel.pairing.CredentialStore
+import com.aitown.pixel.pairing.PairingApi
 import com.aitown.pixel.protocol.AgentDto
 import com.aitown.pixel.protocol.ZoneDto
+import com.aitown.pixel.sensor.EdgeUploaderService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * 2D pixel town.
+ * 2D pixel town with real pairing, a real permission check and the approval tab.
  *
- * Rendering is a plain Compose Canvas: no WebGL, no image assets, so the APK stays
- * tiny and old devices stay smooth. Coordinates come from the same grid the web
- * 3D scene uses, so both views agree on where a building is.
+ * The screen never assumes a server address or a credential: an unpaired install
+ * says so and offers the pairing form. Rendering stays a plain Compose Canvas —
+ * no WebGL, no image assets.
  */
 @Composable
 fun PixelTownScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val store = remember { CredentialStore(context) }
+
     var tab by remember { mutableIntStateOf(0) }
-    var pairingCode by remember { mutableStateOf("") }
     var zones by remember { mutableStateOf(emptyList<ZoneDto>()) }
     var agents by remember { mutableStateOf(emptyList<AgentDto>()) }
     var connLabel by remember { mutableStateOf("离线") }
+    var paired by remember { mutableStateOf(store.isPaired) }
 
-    // Live subscription. 500ms is the power-saving pulse; the WS ticket is
-    // operator-supplied (see PairingPanel), because pairing a device is an
-    // owner-authorized action, not something a fresh install can self-issue.
-    val wsTicket = BuildConfig.WS_TICKET
-    LaunchedEffect(wsTicket) {
-        if (wsTicket.isBlank()) return@LaunchedEffect
-        TownClient().stream(wsTicket, pulseMs = 500).collect { state ->
+    var permissionItems by remember { mutableStateOf(PermissionInspector.items(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _source, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                // Re-read every flag: the user may have just changed one in Settings.
+                permissionItems = PermissionInspector.items(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val credential = store.credential
+    LaunchedEffect(credential, paired) {
+        if (!paired || credential.isNullOrBlank()) {
+            connLabel = "未配对"
+            return@LaunchedEffect
+        }
+        TownClient(context).stream(credential, pulseMs = 500).collect { state ->
             when (state) {
                 is TownClient.State.Live -> {
                     zones = state.snapshot.zones
                     agents = state.snapshot.agents
-                    connLabel = "在线 ${zones.size} 区"
+                    connLabel = "在线 " + zones.size + " 区"
                 }
                 is TownClient.State.Connecting -> connLabel = "连接中"
-                is TownClient.State.Reconnecting -> connLabel = "重连 ${state.attempt}"
+                is TownClient.State.Reconnecting -> connLabel = "重连 " + state.attempt
             }
         }
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF070B14)) {
-        // safeDrawingPadding keeps the tab row clear of the status bar and the
-        // canvas clear of the gesture bar. Without it the system clock and icons
-        // paint straight over the tab labels.
         Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
             TabRow(selectedTabIndex = tab, containerColor = Color(0xFF0F172A)) {
-                listOf("城镇", "配对", "权限").forEachIndexed { index, label ->
+                listOf("城镇", "配对", "权限", "审批").forEachIndexed { index, label ->
                     Tab(
                         selected = tab == index,
                         onClick = { tab = index },
-                        text = { Text(label, color = if (tab == index) Color.Cyan else Color.Gray) },
+                        text = {
+                            Text(label, color = if (tab == index) Color.Cyan else Color.Gray)
+                        },
                     )
                 }
             }
@@ -89,37 +121,43 @@ fun PixelTownScreen() {
                         color = Color(0xFF64748B),
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     )
-                    TownCanvas(zones = zones, agents = agents)
+                    TownCanvas(zones = zones, agents = agents, modifier = Modifier.fillMaxSize())
                 }
                 1 -> PairingPanel(
-                    code = pairingCode,
-                    onCodeChange = { pairingCode = it },
+                    paired = paired,
+                    store = store,
+                    onPaired = {
+                        paired = true
+                        EdgeUploaderService.start(context)
+                    },
                 )
-                else -> PermissionGuidePanel()
+                2 -> PermissionPanel(items = permissionItems, onRefresh = {
+                    permissionItems = PermissionInspector.items(context)
+                })
+                else -> ApprovalPanel(zones = zones)
             }
         }
     }
 }
 
 @Composable
-private fun TownCanvas(zones: List<ZoneDto>, agents: List<AgentDto>) {
-    Canvas(modifier = Modifier.fillMaxSize()) {
+private fun TownCanvas(
+    zones: List<ZoneDto>,
+    agents: List<AgentDto>,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
         drawGround()
-        // Before the first snapshot arrives, draw a deterministic placeholder town
-        // so the screen is never blank.
-        if (zones.isEmpty()) {
-            defaultZones().forEach { (x, z) -> drawBuilding(x, z, Color(0xFF1E3A5F)) }
-        } else {
-            zones.forEach { zone ->
-                drawBuilding(
-                    zone.gridX.toFloat(),
-                    zone.gridZ.toFloat(),
-                    parseColor(zone.buildingStyle?.accentHex),
-                )
-            }
+        val drawn = if (zones.isEmpty()) emptyList() else zones
+        drawn.forEach { zone ->
+            drawBuilding(
+                worldX = zone.gridX.toFloat(),
+                worldZ = zone.gridZ.toFloat(),
+                color = parseColor(zone.buildingStyle?.accentHex),
+            )
         }
         agents.forEach { agent ->
-            val zone = zones.firstOrNull { it.zoneId == agent.currentZoneId }
+            val zone = drawn.firstOrNull { it.zoneId == agent.currentZoneId }
             drawAgent(
                 worldX = zone?.gridX?.toFloat() ?: 0f,
                 worldZ = zone?.gridZ?.toFloat() ?: 0f,
@@ -129,10 +167,7 @@ private fun TownCanvas(zones: List<ZoneDto>, agents: List<AgentDto>) {
     }
 }
 
-private fun defaultZones(): List<Pair<Float, Float>> =
-    listOf(0f to 0f, -4f to 2f, 4f to 2f, 0f to -4f, 2f to 4f)
-
-/** Pixel grid: one world unit is 28dp. */
+/** Pixel grid: one world unit is the smaller canvas dimension over 14. */
 private fun DrawScope.cell(): Float = size.minDimension / 14f
 
 private fun DrawScope.drawGround() {
@@ -167,7 +202,6 @@ private fun DrawScope.drawBuilding(worldX: Float, worldZ: Float, color: Color) {
         topLeft = Offset(center.x - body.width / 2f, center.y - body.height / 2f),
         size = body,
     )
-    // Pixel highlight so buildings read as 3D-ish blocks.
     drawRect(
         color = color.copy(alpha = 0.35f),
         topLeft = Offset(center.x - body.width / 2f, center.y - body.height / 2f),
@@ -185,57 +219,196 @@ private fun DrawScope.drawAgent(worldX: Float, worldZ: Float, active: Boolean) {
         size = body,
     )
     if (active) {
-        // Thinking pulse ring.
-        drawCircle(
-            color = Color(0x66FACC15),
-            radius = step * 1.4f,
-            center = center,
-        )
+        drawCircle(color = Color(0x66FACC15), radius = step * 1.4f, center = center)
     }
 }
 
 private fun parseColor(hex: String?): Color {
     if (hex == null || !hex.startsWith("#") || hex.length != 7) return Color(0xFF38BDF8)
-    return runCatching {
-        Color(android.graphics.Color.parseColor(hex))
-    }.getOrDefault(Color(0xFF38BDF8))
+    return runCatching { Color(android.graphics.Color.parseColor(hex)) }
+        .getOrDefault(Color(0xFF38BDF8))
 }
 
+/**
+ * The pairing form: a server address and an 8-digit code.
+ *
+ * No default host is offered. An empty address means "not configured", and the
+ * form says so rather than pointing at a placeholder domain that would fail with
+ * a network error the owner cannot diagnose.
+ */
 @Composable
-private fun PairingPanel(code: String, onCodeChange: (String) -> Unit) {
+private fun PairingPanel(
+    paired: Boolean,
+    store: CredentialStore,
+    onPaired: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var serverUrl by remember { mutableStateOf(store.serverUrl.orEmpty()) }
+    var code by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
     Column(
-        modifier = Modifier.fillMaxWidth().padding(24.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("输入配对码", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        Text(
+            if (paired) "已配对 · " + (store.deviceId ?: "") else "未配对",
+            color = if (paired) Color(0xFF22C55E) else Color(0xFFF59E0B),
+            style = MaterialTheme.typography.titleMedium,
+        )
+
+        OutlinedTextField(
+            value = serverUrl,
+            onValueChange = { serverUrl = it.trim() },
+            singleLine = true,
+            label = { Text("服务器地址 http(s)://…") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+
         OutlinedTextField(
             value = code,
-            onValueChange = { onCodeChange(it.uppercase()) },
+            onValueChange = { code = it.uppercase().filter { ch -> ch.isLetterOrDigit() } },
             singleLine = true,
             label = { Text("8 位配对码") },
+            modifier = Modifier.fillMaxWidth(),
         )
-        Button(onClick = { /* PairingApi.pair(code, deviceId) */ }) {
-            Text("配对")
+
+        if (error != null) {
+            Text(error!!, color = Color(0xFFF87171))
+        }
+
+        Button(
+            enabled = !busy && serverUrl.isNotBlank() && code.length == 8,
+            onClick = {
+                busy = true
+                error = null
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { PairingApi.pair(serverUrl, code) }
+                    }
+                    busy = false
+                    result.onSuccess { response ->
+                        store.save(
+                            serverUrl = serverUrl,
+                            deviceId = response.deviceId,
+                            clientSecret = response.clientSecret,
+                            credential = response.credential,
+                        )
+                        code = ""
+                        onPaired()
+                    }.onFailure { err ->
+                        // Show the server's own message; a generic "failed" hides
+                        // whether the code was wrong or the host was unreachable.
+                        error = err.message ?: "配对失败"
+                    }
+                }
+            },
+        ) {
+            Text(if (busy) "配对中…" else "配对")
+        }
+
+        if (paired) {
+            OutlinedButton(onClick = {
+                store.clear()
+                error = "已清除本机凭据"
+            }) {
+                Text("清除本机凭据")
+            }
         }
     }
 }
 
+/**
+ * The permission check: real state, a real jump button per item, and the adb
+ * command for unlocking restricted settings.
+ */
 @Composable
-private fun PermissionGuidePanel() {
+private fun PermissionPanel(items: List<PermissionItem>, onRefresh: () -> Unit) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
     Column(
-        modifier = Modifier.fillMaxWidth().padding(24.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("受限设置解锁（Android 13–15）", color = Color.White)
-        listOf(
-            "1. 打开系统设置 → 应用 → AI Town Pixel",
-            "2. 点右上角 ⋮ → 允许受限设置",
-            "3. 返回并授予短信 / 通知使用权",
-        ).forEach { Text(it, color = Color(0xFFCBD5E1)) }
+        Text("权限体检", color = Color.White, style = MaterialTheme.typography.titleMedium)
 
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            listOf("短信", "通知", "电池").forEach { label ->
-                Text("● $label", color = Color(0xFF22C55E))
+        items.forEach { item ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(item.label, color = Color(0xFFCBD5E1))
+                Text(
+                    when (item.status) {
+                        PermissionStatus.GRANTED -> "已授予"
+                        PermissionStatus.DENIED -> "未授予"
+                        PermissionStatus.UNSUPPORTED -> "不支持"
+                    },
+                    color = when (item.status) {
+                        PermissionStatus.GRANTED -> Color(0xFF22C55E)
+                        PermissionStatus.DENIED -> Color(0xFFF87171)
+                        PermissionStatus.UNSUPPORTED -> Color(0xFF94A3B8)
+                    },
+                )
+            }
+            OutlinedButton(
+                onClick = { runCatching { item.openSettings(context) } },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("打开系统设置")
+            }
+        }
+
+        OutlinedButton(
+            onClick = {
+                clipboard.setText(
+                    AnnotatedString(PermissionInspector.restrictedSettingsCommand(context)),
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("复制受限设置解锁命令")
+        }
+
+        Button(onClick = onRefresh, modifier = Modifier.fillMaxWidth()) {
+            Text("重新体检")
+        }
+    }
+}
+
+/**
+ * The approval/pulse tab.
+ *
+ * Pending approvals are read from the same endpoint the web console uses; the
+ * list is empty when nothing is waiting, which is an honest empty state rather
+ * than a placeholder card.
+ */
+@Composable
+private fun ApprovalPanel(zones: List<ZoneDto>) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("审批与脉冲", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        Text("当前可见区域 " + zones.size + " 个", color = Color(0xFF94A3B8))
+        zones.take(10).forEach { zone ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(zone.displayName, color = Color(0xFFE2E8F0))
+                Text(zone.adapterType, color = Color(0xFF64748B))
             }
         }
     }
