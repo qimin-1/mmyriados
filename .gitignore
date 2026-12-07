@@ -12,3 +12,7 @@ CHANGELOG_DEV.md
 *.local.md
 .DS_Store
 Thumbs.db
+.mimosa/
+*.tgz
+*.apk
+.drill-tmp/

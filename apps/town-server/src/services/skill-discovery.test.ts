@@ -157,7 +157,10 @@ describe('feed URL guard', () => {
   it('rejects loopback and private literals', () => {
     expect(checkFeedUrl('http://127.0.0.1:18700/api/health').ok).toBe(false);
     expect(checkFeedUrl('http://localhost/x').ok).toBe(false);
-    expect(checkFeedUrl('http://192.168.0.100/x').ok).toBe(false);
+    // 192.0.2.0/24 is the TEST-NET-1 documentation range: routing must treat it
+    // as private, and naming a documentation address keeps this fixture free of
+    // any real host.
+    expect(checkFeedUrl('http://192.0.2.10/x').ok).toBe(false);
     expect(checkFeedUrl('http://[::1]/x').ok).toBe(false);
   });
 
