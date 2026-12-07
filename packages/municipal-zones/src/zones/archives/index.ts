@@ -70,5 +70,19 @@ export const archivesZone: MunicipalZonePlugin = {
         required: ['eventCategory', 'sourceId', 'summaryText'],
       },
     },
+    {
+      name: 'approve_or_reject_task',
+      description: 'Decide a VERIFY_PENDING task using a signed evidence_ref (HMAC verified in code).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string' },
+          decision: { type: 'string', enum: ['APPROVE', 'REJECT'] },
+          evidenceRef: { type: 'string' },
+          reason: { type: 'string' },
+        },
+        required: ['taskId', 'decision', 'evidenceRef'],
+      },
+    },
   ],
 };

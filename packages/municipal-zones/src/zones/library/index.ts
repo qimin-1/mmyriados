@@ -85,5 +85,31 @@ export const libraryZone: MunicipalZonePlugin = {
         required: ['scopeZoneId', 'queryText'],
       },
     },
+    {
+      name: 'core_memory_append',
+      description: 'Append to a labeled core memory block; flushed at step end, never mid-turn.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: { type: 'string' },
+          blockLabel: { type: 'string' },
+          text: { type: 'string' },
+        },
+        required: ['blockLabel', 'text'],
+      },
+    },
+    {
+      name: 'core_memory_replace',
+      description: 'Replace a labeled core memory block\'s full content (deferred to step end).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentId: { type: 'string' },
+          blockLabel: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['blockLabel', 'content'],
+      },
+    },
   ],
 };

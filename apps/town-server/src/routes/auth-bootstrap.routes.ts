@@ -64,6 +64,13 @@ async function checkHostBinary(
   return { available: false, path: null, version: null };
 }
 
+/** True when uv is already reachable from any of the probed locations. */
+async function isUvAvailable(ctx: { dataDir: string }): Promise<boolean> {
+  const dataUvPath = path.join(ctx.dataDir, 'bin', 'uv');
+  const probe = await checkHostBinary('uv', [dataUvPath, '/root/.local/bin/uv', '/usr/local/bin/uv']);
+  return probe.available;
+}
+
 export function registerAuthBootstrapRoutes(
   app: FastifyInstance,
   ctx: TownServerContext,
@@ -231,6 +238,69 @@ export function registerAuthBootstrapRoutes(
     const checks = { git, uv, python3, bwrap, pg_dump: pgDump };
     const allGreen = Object.values(checks).every((c) => c.available);
     return { checks, allGreen };
+  });
+
+  /**
+   * Spec 10.1: the doctor reports uv missing; this is the one-click fix.
+   *
+   * uv ships as a single binary, so it is downloaded straight into
+   * `data/bin/uv` — inside the data dir the doctor probes first. Nothing is
+   * written to /usr or /usr/local, so removing the file undoes the install.
+   */
+  app.post('/api/bootstrap/install-uv', async (_request, reply) => {
+    if (await isUvAvailable(ctx)) {
+      return { ok: true, alreadyInstalled: true };
+    }
+
+    const binDir = path.join(ctx.dataDir, 'bin');
+    const target = path.join(binDir, 'uv');
+    // `fs` here is the sync namespace; the async API lives on fs.promises.
+    const fsAsync = fs.promises;
+    await fsAsync.mkdir(binDir, { recursive: true, mode: 0o755 });
+
+    // Architecture is resolved from the live CPU, not from config, so an image
+    // built on amd64 does not fetch an arm64 binary on first boot.
+    const archMap: Record<string, string> = {
+      x64: 'x86_64',
+      arm64: 'aarch64',
+    };
+    const arch = archMap[process.arch];
+    if (!arch) {
+      return reply.code(400).send({
+        error: 'UNSUPPORTED_ARCH',
+        message: `No uv build mapping for ${process.arch}`,
+      });
+    }
+
+    const asset = `uv-${arch}-unknown-linux-gnu.tar.gz`;
+    const url = `https://github.com/astral-sh/uv/releases/latest/download/${asset}`;
+
+    try {
+      // execFile with an argv list: the URL is a constant built from a fixed
+      // template plus a whitelisted arch name, never from request input.
+      await execFileAsync(
+        'curl',
+        ['-fsSL', '--max-time', '120', '-o', path.join(binDir, asset), url],
+        { timeout: 150_000 },
+      );
+      await execFileAsync('tar', ['-xzf', path.join(binDir, asset), '-C', binDir], {
+        timeout: 60_000,
+      });
+      // The tarball unpacks to <prefix>/uv; move it to the probed location.
+      const unpacked = path.join(binDir, `uv-${arch}-unknown-linux-gnu`, 'uv');
+      await fsAsync.rename(unpacked, target);
+      await fsAsync.chmod(target, 0o755);
+
+      ctx.wsHub.publishAlert('TOAST_INFO', { message: `uv installed at ${target}` });
+      return { ok: true, path: target };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'install failed';
+      return reply.code(500).send({
+        error: 'INSTALL_FAILED',
+        message,
+        hint: '海外下载受限时可在宿主手动安装：pip3 install --break-system-packages uv',
+      });
+    }
   });
 
   app.get('/api/config', async () => {

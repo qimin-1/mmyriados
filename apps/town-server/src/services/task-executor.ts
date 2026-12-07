@@ -11,6 +11,12 @@
 import type { Pool } from 'pg';
 import type { ModelRouter } from '@ai-town/model-router';
 import type { QueuedEventRecord } from '@ai-town/kernel-core';
+import {
+  assembleAgentContext,
+  type CoreMemoryBlock,
+  type PlaybookCardInput,
+} from '@ai-town/memory-engine';
+import type { AgentRole } from '@ai-town/shared-types';
 import type { TownWebSocketHub } from '../ws/town-hub.js';
 
 import type { FoundryOrchestrator } from './foundry-orchestrator.js';
@@ -24,6 +30,8 @@ export interface TaskExecutorDeps {
   isEmergencyStopped: () => boolean;
   /** Present when the foundry path is available; foundry tasks need it. */
   foundryOrchestrator?: FoundryOrchestrator;
+  /** Owner timezone for the dynamic tail slot (spec 2.4). */
+  ownerTimezone?: string;
 }
 
 interface TaskRow {
@@ -43,6 +51,66 @@ interface AgentRow {
   role: string;
   current_zone_id: string;
   routing_tag: string;
+}
+
+/** Physical context window assumed when the endpoint does not declare one. */
+const DEFAULT_PHYSICAL_CONTEXT_LIMIT = 128_000;
+
+async function loadCoreMemoryBlocks(
+  pool: Pool,
+  agentId: string,
+): Promise<CoreMemoryBlock[]> {
+  const res = await pool.query<{
+    block_label: string;
+    block_content: string;
+    max_tokens: number;
+  }>(
+    `SELECT block_label, block_content, max_tokens
+       FROM agent_core_memory_blocks
+      WHERE agent_id = $1
+      ORDER BY block_label ASC`,
+    [agentId],
+  );
+  return res.rows.map((row) => ({
+    agentId,
+    blockLabel: row.block_label,
+    blockContent: row.block_content,
+    maxTokens: Number(row.max_tokens),
+  }));
+}
+
+/**
+ * Pre-task Top-6: iron laws first, then by confidence (spec 3.4).
+ *
+ * Zone-scoped only — a playbook learned in one zone is not automatically advice
+ * for another.
+ */
+async function loadZonePlaybooks(pool: Pool, zoneId: string): Promise<PlaybookCardInput[]> {
+  const res = await pool.query<{
+    playbook_id: string;
+    when_scenario: string;
+    pitfall_warning: string;
+    proven_solution: string;
+    confidence_score: string | number;
+    is_pinned_iron_law: boolean;
+  }>(
+    `SELECT playbook_id, when_scenario, pitfall_warning, proven_solution,
+            confidence_score, is_pinned_iron_law
+       FROM experience_playbooks
+      WHERE scope_zone_id = $1
+        AND status = 'ACTIVE'
+      ORDER BY is_pinned_iron_law DESC, confidence_score DESC
+      LIMIT 20`,
+    [zoneId],
+  );
+  return res.rows.map((row) => ({
+    playbookId: row.playbook_id,
+    whenScenario: row.when_scenario,
+    pitfallWarning: row.pitfall_warning,
+    provenSolution: row.proven_solution,
+    confidenceScore: Number(row.confidence_score),
+    isPinnedIronLaw: row.is_pinned_iron_law,
+  }));
 }
 
 
@@ -172,16 +240,36 @@ export class TaskExecutor {
     let tokensUsed = 0;
 
     try {
+      // Spec 3.3/3.4: the six slots go out as separate system messages in a
+      // fixed order. Slot 1 (tools + role prompt + core memory) is byte-stable
+      // across turns, which is what lets the upstream prefix cache hit; putting
+      // the objective first would invalidate the prefix on every task.
+      const [coreMemoryBlocks, playbooks] = await Promise.all([
+        loadCoreMemoryBlocks(this.deps.pool, agent.agent_id).catch(() => []),
+        loadZonePlaybooks(this.deps.pool, toZone).catch(() => []),
+      ]);
+
+      const assembled = assembleAgentContext({
+        role: agent.role as AgentRole,
+        physicalContextLimit: DEFAULT_PHYSICAL_CONTEXT_LIMIT,
+        tools: [],
+        rolePromptText:
+          `你是 ${agent.display_name}（${agent.role}），正在区域 ${toZone} 执行工单。` +
+          `请用一到三句话说明你完成了什么、产出是什么。`,
+        coreMemoryBlocks,
+        playbooks,
+        taskObjective: objective,
+        ownerTimezone: this.deps.ownerTimezone,
+      });
+
       const res = await this.deps.modelRouter.chatCompletion({
         routingTag: agent.routing_tag,
         messages: [
-          {
-            role: 'system',
-            content:
-              `你是 ${agent.display_name}（${agent.role}），正在区域 ${toZone} 执行工单。` +
-              `请用一到三句话说明你完成了什么、产出是什么。`,
-          },
-          { role: 'user', content: objective },
+          ...assembled.systemPromptMessages.map((content) => ({
+            role: 'system' as const,
+            content,
+          })),
+          { role: 'user' as const, content: objective },
         ],
         maxTokens: 300,
         quotaContext: {

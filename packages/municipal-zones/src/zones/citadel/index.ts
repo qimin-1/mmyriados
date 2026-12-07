@@ -106,5 +106,155 @@ export const citadelZone: MunicipalZonePlugin = {
         required: ['title', 'category', 'calendarType'],
       },
     },
+    {
+      name: 'connect_zone',
+      description: 'Acquire an exclusive interaction slot in a target zone; queues at the door when full.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+          plane: { type: 'string', enum: ['ACTION', 'INSPECTION'] },
+        },
+        required: ['zoneId'],
+      },
+    },
+    {
+      name: 'disconnect_zone',
+      description: 'Release the held zone slot; the queued agent at the door is woken in the same transaction.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+        },
+        required: ['zoneId'],
+      },
+    },
+    {
+      name: 'peek_town_context',
+      description: 'Read the current town digest: zones, agents, active leases, pending approvals.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          maxAgents: { type: 'number' },
+          includeLeases: { type: 'boolean' },
+        },
+      },
+    },
+    {
+      name: 'send_agent_message',
+      description: 'Send a durable message to another agent\'s mailbox; it is read on their next wake.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetAgentId: { type: 'string' },
+          content: { type: 'string' },
+          urgent: { type: 'boolean' },
+        },
+        required: ['targetAgentId', 'content'],
+      },
+    },
+    {
+      name: 'dispatch_task',
+      description: 'Create a task and dispatch it to a target zone (management only).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          targetZoneId: { type: 'string' },
+          assignedAgentId: { type: 'string' },
+          objectiveSpec: { type: 'object' },
+          virtualTokenLimit: { type: 'number' },
+          priority: { type: 'number' },
+        },
+        required: ['title', 'targetZoneId'],
+      },
+    },
+    {
+      name: 'create_agent_schedule',
+      description: 'Set a one-shot or repeating wakeup for yourself or a subordinate (30m/5m floor, 10 per zone).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetAgentId: { type: 'string' },
+          zoneId: { type: 'string' },
+          scheduleKind: { type: 'string', enum: ['AI_SELF_TIMER', 'USER_CUSTOM'] },
+          triggerMode: { type: 'string', enum: ['DELAY_ONCE', 'CRON_REPEAT'] },
+          cronExpr: { type: 'string' },
+          delayMinutes: { type: 'number' },
+          wakeReason: { type: 'string' },
+          maxRuns: { type: 'number' },
+        },
+        required: ['targetAgentId', 'zoneId', 'triggerMode', 'wakeReason'],
+      },
+    },
+    {
+      name: 'update_agent_schedule',
+      description: 'Modify an existing schedule\'s timing, budget or enabled flag.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scheduleId: { type: 'string' },
+          cronExpr: { type: 'string' },
+          delayMinutes: { type: 'number' },
+          perRunTokenBudget: { type: 'number' },
+          enabled: { type: 'boolean' },
+        },
+        required: ['scheduleId'],
+      },
+    },
+    {
+      name: 'cancel_agent_schedule',
+      description: 'Cancel a schedule permanently.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scheduleId: { type: 'string' },
+        },
+        required: ['scheduleId'],
+      },
+    },
+    {
+      name: 'list_my_schedules',
+      description: 'List schedules you created or that target you.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          includeDisabled: { type: 'boolean' },
+        },
+      },
+    },
+    {
+      name: 'spawn_tidal_clones',
+      description: 'Spawn temporary clones of an agent for a campaign (10-at-a-time ceiling).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          templateAgentId: { type: 'string' },
+          count: { type: 'number' },
+          targetZoneId: { type: 'string' },
+          taskId: { type: 'string' },
+        },
+        required: ['templateAgentId', 'count'],
+      },
+    },
+    {
+      name: 'update_strategic_horizon',
+      description: 'Roll or promote the H1/H2/H3 strategic sandbox for a scope.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scopeType: { type: 'string', enum: ['GLOBAL_TOWN', 'MINISTRY', 'ZONE'] },
+          scopeId: { type: 'string' },
+          ownerAgentId: { type: 'string' },
+          h1Current: { type: 'object' },
+          h2NextReady: { type: 'object' },
+          h3LongTerm: { type: 'object' },
+          lastScoutBrief: { type: 'string' },
+        },
+        required: ['scopeType', 'scopeId', 'ownerAgentId'],
+      },
+    },
   ],
 };

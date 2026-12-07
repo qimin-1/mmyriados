@@ -76,5 +76,31 @@ export const auditOpsZone: MunicipalZonePlugin = {
         required: ['zoneId'],
       },
     },
+    {
+      name: 'inspect_state_probe',
+      description: 'Read-only state probe: sample a live process\'s observable state for HMAC evidence.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+          probeKey: { type: 'string' },
+        },
+        required: ['zoneId', 'probeKey'],
+      },
+    },
+    {
+      name: 'inspect_workspace_diff',
+      description: 'Read-only workspace diff: what the task actually changed, as HMAC evidence.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+          maxLines: { type: 'number' },
+        },
+        required: ['zoneId'],
+      },
+    },
   ],
 };
