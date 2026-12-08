@@ -31,6 +31,13 @@ export interface MaintenanceTickerDeps {
    * holding a slot left the next agent waiting behind it forever.
    */
   reapLeases?: () => Promise<number>;
+  /**
+   * Retires ephemeral tidal clones that have no work left.
+   *
+   * `TidalCloneService.retireClone` existed with no caller, so clones piled up
+   * until the capacity ceiling refused to spawn any more.
+   */
+  retireIdleClones?: () => Promise<number>;
 }
 
 interface DigestWindow {
@@ -107,9 +114,25 @@ export class MaintenanceTicker {
     try {
       await this.sweepOtpGrants();
       await this.reapExpiredLeases();
+      await this.retireClones();
       await this.maybeSendDigest();
     } finally {
       this.ticking = false;
+    }
+  }
+
+  /** The tide going out: clones with nothing left to do go home. */
+  private async retireClones(): Promise<void> {
+    if (!this.deps.retireIdleClones) return;
+    try {
+      const retired = await this.deps.retireIdleClones();
+      if (retired > 0) {
+        this.deps.wsHub.publishVisual('TIDAL_CLONES_RETIRED', { count: retired });
+      }
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'clone retirement failed',
+      });
     }
   }
 

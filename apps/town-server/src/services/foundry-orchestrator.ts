@@ -347,5 +347,20 @@ export class FoundryOrchestrator {
       taskId,
       stageText: text,
     });
+    /*
+     * The foundry zone declares `{lane: 'CODE_FLOW'}` and nothing ever emitted a
+     * line on it, so the console's code lane stayed empty while the foundry was
+     * writing files. This is a progress line, not the code: it is scrubbed by
+     * the hub like every other pulse, and it names the phase rather than the
+     * content.
+     */
+    this.deps.wsHub.pushCyberPulse({
+      kind: 'MATRIX',
+      data: {
+        lane: 'CODE_FLOW',
+        level: 'INFO',
+        text: this.deps.scrubber.scrub(`[foundry ${taskId.slice(0, 8)}] ${text}`).slice(0, 240),
+      },
+    });
   }
 }

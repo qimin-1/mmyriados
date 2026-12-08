@@ -15,6 +15,7 @@ import {
 } from '@ai-town/kernel-core';
 import { appendArchiveEvent } from '@ai-town/municipal-zones';
 import type { TownServerContext } from '../context.js';
+import { conveneWarRoomRound } from '../services/war-room-convener.js';
 
 const ScopeTypeSchema = z.enum(['GLOBAL_TOWN', 'MINISTRY', 'ZONE']);
 const BranchSchema = z.enum(['success', 'blocked']);
@@ -149,6 +150,34 @@ export function registerStrategyRoutes(app: FastifyInstance, ctx: TownServerCont
       // Participant count is a hard 2..4 rule, so this is a client error.
       return reply.code(409).send({ error: 'WAR_ROOM_REJECTED', message });
     }
+  });
+
+  /**
+   * One round, argued by the seated agents.
+   *
+   * The route above takes the three views as input; this one produces them by
+   * asking each participant for its own position, so a war room can actually
+   * deliberate instead of waiting for someone outside to script it.
+   */
+  app.post('/api/war-room/:id/round/auto', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const result = await conveneWarRoomRound(
+      {
+        pool: ctx.pool,
+        warRoom,
+        modelRouter: ctx.modelRouter,
+        scrubber: ctx.scrubber,
+        publishVisual: (type, payload) => ctx.wsHub.publishVisual(type, payload),
+      },
+      id,
+    );
+    if (!result.ok) {
+      return reply.code(result.reason === 'war room not found' ? 404 : 409).send({
+        error: 'CONVENE_REJECTED',
+        message: ctx.scrubber.scrub(result.reason ?? 'round rejected'),
+      });
+    }
+    return reply.code(201).send({ ok: true, rounds: result.rounds, tokensUsed: result.tokensUsed });
   });
 
   app.post('/api/war-room/:id/round', async (request, reply) => {

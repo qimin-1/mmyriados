@@ -9,6 +9,14 @@
  * The round-2+ prompt is fed the previous failure verbatim: the agent has to read
  * its own error, not guess.
  */
+import { UiWidgetKindSchema } from '@ai-town/shared-types';
+
+/**
+ * Widget kinds the validator accepts, read from the schema so the prompt and the
+ * validator can never drift apart.
+ */
+const UI_WIDGET_KINDS: readonly string[] = UiWidgetKindSchema.options;
+
 export interface PromptTask {
   readonly title: string;
   readonly wishText: string;
@@ -51,6 +59,12 @@ export function authoringPrompt(task: PromptTask): string {
     '   形如 {"probes":[{"name":"<snake_case>","kind":"STATE","command":"<只读命令>"}]}。',
     '',
     '5. README.zone.md：写清楚这个工具做什么、怎么调用、给一个输入输出示例。',
+    '',
+    `6. zone.ui.schema.json：必填，校验器缺它直接判失败。形状：`,
+    '   {"schema_version":"1.0",',
+    '    "building_style":{"silhouette":"module","accent_hex":"#38bdf8","height_units":3},',
+    '    "widgets":[{"id":"<snake_case>","kind":"<下面任一>","title":"<一句标题>"}]}',
+    `   kind 只能取：${UI_WIDGET_KINDS.join(' / ')}。widgets 至少 1 个。`,
     '',
     '最后必须让适配器真的能跑：自己用 python3 或 node 直接执行一次验证，',
     '确认 stdout 有 JSON 输出且退出码为 0。',

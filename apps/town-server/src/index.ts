@@ -1,4 +1,9 @@
-import { createDbPool, ensureActiveHalfvecIndexes, runMigrations } from '@ai-town/kernel-core';
+import {
+  createDbPool,
+  ensureActiveHalfvecIndexes,
+  runMigrations,
+  TidalCloneService,
+} from '@ai-town/kernel-core';
 import { ingestExperienceCandidate, seedMunicipalTown } from '@ai-town/municipal-zones';
 import dotenv from 'dotenv';
 import fs from 'node:fs';
@@ -23,6 +28,7 @@ import { MaintenanceTicker } from './services/maintenance-ticker.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
 import { contextLimitFor } from './services/task-executor-repo.js';
 import { ensureZoneHttpAwake, stageDepotInputsForTask } from './services/zone-runtime-bridge.js';
+import { retireIdleClones } from './services/clone-reaper.js';
 
 export * from './app.js';
 export * from './auth-hook.js';
@@ -403,6 +409,9 @@ async function main(): Promise<void> {
     // A crashed executor still holds its slot until someone releases it; the
     // reaper is what turns "lease expired" into "the next agent starts".
     reapLeases: async () => (await ctx.gateway.reapExpiredLeases()).length,
+    // The tide goes out: a clone idle for fifteen minutes is dissolved and its
+    // dangling tasks go back to the parent template.
+    retireIdleClones: async () => retireIdleClones(pool, new TidalCloneService()),
   });
   maintenanceTicker.start();
 
