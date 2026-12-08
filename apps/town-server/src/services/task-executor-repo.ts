@@ -17,6 +17,8 @@ export interface TaskIdentityRow {
   status: string;
   objective_spec: Record<string, unknown>;
   virtual_token_limit: string | number;
+  /** Spent so far; read at each hop so the soft budget can be enforced mid-task. */
+  tokens_consumed: string | number;
   rework_count: number;
 }
 
@@ -31,7 +33,7 @@ export interface AgentIdentityRow {
 
 export async function loadTask(pool: Pool, taskId: string): Promise<TaskIdentityRow | null> {
   const res = await pool.query(
-    'SELECT task_id, title, target_zone_id, assigned_agent_id, reviewer_agent_id, status, objective_spec, virtual_token_limit, rework_count FROM tasks WHERE task_id = $1',
+    'SELECT task_id, title, target_zone_id, assigned_agent_id, reviewer_agent_id, status, objective_spec, virtual_token_limit, tokens_consumed, rework_count FROM tasks WHERE task_id = $1',
     [taskId],
   );
   return (res.rows[0] as TaskIdentityRow | undefined) ?? null;

@@ -156,7 +156,8 @@ export function registerOperationsRoutes(
         parsed.data.reviewerAgentId ?? null,
         parsed.data.priority ?? 50,
         JSON.stringify(parsed.data.objectiveSpec ?? {}),
-        parsed.data.virtualTokenLimit ?? 200_000,
+        // Spec §5.3: a normal task's soft budget is 150,000, matching the schema default.
+        parsed.data.virtualTokenLimit ?? 150_000,
       ],
     );
     const taskId = created.rows[0]!.task_id;

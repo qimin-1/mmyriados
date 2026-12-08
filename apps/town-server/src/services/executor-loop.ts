@@ -7,6 +7,7 @@
  * stop. Context, messages, tool execution and settlement are all supplied as
  * functions, so the loop can be driven with fakes and carries no storage logic.
  */
+import { QuotaBlockedError } from '@ai-town/model-router';
 import type { ChatMessage, ToolDefinition } from '@ai-town/model-router';
 import type { AgentRole } from '@ai-town/shared-types';
 
@@ -113,8 +114,24 @@ export async function runToolLoop(
   let replyText = '';
   const trace: StepTraceEntry[] = [];
 
+  // The soft budget is checked per hop rather than at settle: by the time a task
+  // settles it has already spent the overshoot, and the spec asks for a graceful
+  // interrupt that keeps the checkpoint (spec §5.3).
+  const taskBudget = Number(task.virtual_token_limit ?? 0);
+  const spentBefore = Number(task.tokens_consumed ?? 0);
+
   for (let step = 0; step < MAX_STEPS; step += 1) {
     if (deps.isEmergencyStopped()) break;
+
+    if (budgetExhausted(spentBefore + tokensUsed, taskBudget)) {
+      throw new QuotaBlockedError(
+        'ORANGE_SOFT_STOP',
+        'task ' + task.task_id + ' reached its token budget (' +
+          (spentBefore + tokensUsed) + ' / ' + taskBudget + ')',
+        'ZONE',
+        task.target_zone_id,
+      );
+    }
 
     deps.publishPulse({
       kind: 'THINKING' as const,
@@ -132,6 +149,9 @@ export async function runToolLoop(
       agentId: agent.agent_id,
       taskId: task.task_id,
       isSystemOverhead: false,
+      // YELLOW throttles the field workforce, not management: a worker's thinking
+      // drops one gear, a manager's does not (spec §5.3).
+      isWorkerNpc: agent.role === 'WORKER_NPC',
     };
 
     let raw = await deps.modelRouter.chatCompletion({
@@ -250,4 +270,10 @@ export async function runToolLoop(
 
   await deps.settle({ replyText, tokensUsed, agentRole: agent.role });
   return { replyText, tokensUsed, suspended: false };
+}
+
+/** True when a task has spent its soft budget; a zero limit means unbounded. */
+export function budgetExhausted(spentTokens: number, limitTokens: number): boolean {
+  if (!Number.isFinite(limitTokens) || limitTokens <= 0) return false;
+  return spentTokens >= limitTokens;
 }

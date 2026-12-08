@@ -11,9 +11,30 @@
  *   3. a paused zone holds the task without spending a token
  *   4. a transient error goes to the healing ladder, never to FAILED_ESCALATED
  */
+import { QuotaBlockedError } from '@ai-town/model-router';
 import type { QueuedEventRecord } from '@ai-town/kernel-core';
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
+
+/**
+ * Parks a task and its worker in `SUSPENDED_QUOTA`.
+ *
+ * Two writes because the two rows answer different questions: `tasks.status` is
+ * what the resume query looks at, and `agents.lifecycle_state` is what the 3D
+ * scene and the scheduler read to show the worker as waiting on budget rather
+ * than busy. The checkpoint is untouched, so resume continues mid-task.
+ */
+async function suspendTaskForQuota(
+  pool: Pool,
+  taskId: string,
+  agentId: string,
+): Promise<void> {
+  await pool.query("UPDATE tasks SET status = 'SUSPENDED_QUOTA' WHERE task_id = $1", [taskId]);
+  await pool.query(
+    "UPDATE agents SET lifecycle_state = 'SUSPENDED_QUOTA' WHERE agent_id = $1",
+    [agentId],
+  );
+}
 
 import type { AgentToolDispatcher } from './agent-tool-dispatcher.js';
 import { runAssembledLoop, type AssemblyDeps } from './executor-assembly.js';
@@ -236,6 +257,25 @@ export class TaskExecutor {
       }
       nextState = 'VERIFY_PENDING';
     } catch (err) {
+      /*
+       * A quota block is not a failure, so it must not enter the healing ladder.
+       * Parking the task as QUEUED re-dispatched it straight back into the same
+       * exhausted budget, which is a hot loop rather than a retry (spec §5.3).
+       * The task parks in SUSPENDED_QUOTA instead, keeping its checkpoint, and
+       * `/api/quota/topup` resumes it once the budget is restored.
+       */
+      if (err instanceof QuotaBlockedError) {
+        await suspendTaskForQuota(this.deps.pool, task.task_id, agent.agent_id);
+        this.deps.wsHub.publishAlert('QUOTA_SOFT_STOP', {
+          reason: err.reason,
+          scopeType: err.scopeType ?? null,
+          scopeId: err.scopeId ?? null,
+          taskId: task.task_id,
+          message: this.deps.scrubber.scrub(err.message).slice(0, 200),
+        });
+        return;
+      }
+
       // Never park in FAILED_ESCALATED on a transient error: the healing ladder
       // gets first refusal (spec 7.1 L1..L4).
       await parkTaskAtDoor(this.deps.pool, task.task_id);
