@@ -25,6 +25,38 @@ export interface BuildTownAppOptions {
 }
 
 /**
+ * Which hops may be believed when deriving the client address.
+ *
+ * The town server only ever sits behind loopback proxies: nginx on the same
+ * host, or `frpc` running locally and forwarding for the public relay. So the
+ * TCP peer is always 127.0.0.1 and the real client address arrives in
+ * `X-Forwarded-For`.
+ *
+ * Fastify is told to trust *only* that loopback hop. With this setting
+ * `request.ip` resolves to the right-most address that was not added by a
+ * trusted proxy — an address the client cannot forge, because each proxy
+ * appends rather than replaces. Trusting the whole chain instead would hand
+ * `request.ip` to the left-most `X-Forwarded-For` entry, which is caller
+ * supplied, and every rate limit keyed on it could be bypassed by rotating a
+ * fake value per attempt.
+ */
+const TRUSTED_PROXY_HOPS = '127.0.0.1';
+
+/**
+ * Whether the session cookie should carry the `Secure` attribute.
+ *
+ * Derived from the request rather than from `NODE_ENV`: the same build is
+ * served over HTTPS on the public domain and over plain HTTP on the LAN, and a
+ * cookie marked Secure is silently dropped on the latter. An explicit
+ * `TOWN_COOKIE_SECURE` wins when set, so an operator can pin the behaviour.
+ *
+ * The implementation lives in `services/cookie-policy.ts` because both this
+ * module and the auth routes need it, and importing it from here would create a
+ * cycle.
+ */
+export { sessionCookieSecure } from './services/cookie-policy.js';
+
+/**
  * Which browser origins may hold a credentialed session.
  *
  * Allowed: no Origin at all (native app, CLI, same-origin navigation), loopback,
@@ -62,6 +94,8 @@ export async function buildTownApp(
   const app = Fastify({
     logger: options.logger ?? false,
     bodyLimit: 32 * 1024 * 1024,
+    // See TRUSTED_PROXY_HOPS: only the local reverse proxy may be believed.
+    trustProxy: TRUSTED_PROXY_HOPS,
   });
 
   await app.register(fastifyCookie, {

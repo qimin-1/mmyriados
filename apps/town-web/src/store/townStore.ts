@@ -74,6 +74,17 @@ function saveDraftToStorage(agentId: string, text: string): void {
 export interface TownStoreState {
   authUser: TownUser | null;
   authRequired: boolean;
+  /**
+   * Whether the session state has been established at all.
+   *
+   * `authRequired` cannot express "not yet known": it is `false` before the
+   * first request returns, so a page opened without a session would render the
+   * town — including placeholder zones and agents — until a later 401 flipped
+   * the flag and a login dialog appeared over the already-painted scene. The
+   * gate reads this flag first and shows the login screen until the server has
+   * actually answered.
+   */
+  authChecked: boolean;
   wsConnected: boolean;
   bootstrapStatus: BootstrapStatus | null;
   hostDoctor: HostDoctorReport | null;
@@ -100,6 +111,7 @@ export interface TownStoreState {
 
   setAuthUser: (user: TownUser | null) => void;
   setAuthRequired: (required: boolean) => void;
+  markAuthChecked: () => void;
   setWsConnected: (connected: boolean) => void;
   setBootstrapStatus: (status: BootstrapStatus | null) => void;
   setHostDoctor: (report: HostDoctorReport | null) => void;
@@ -135,6 +147,7 @@ export interface TownStoreState {
 export const useTownStore = create<TownStoreState>((set, get) => ({
   authUser: null,
   authRequired: false,
+  authChecked: false,
   wsConnected: false,
   bootstrapStatus: null,
   hostDoctor: null,
@@ -159,8 +172,9 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
   draftByAgent: {},
   toasts: [],
 
-  setAuthUser: (user) => set({ authUser: user, authRequired: user === null }),
+  setAuthUser: (user) => set({ authUser: user, authRequired: user === null, authChecked: true }),
   setAuthRequired: (required) => set({ authRequired: required }),
+  markAuthChecked: () => set({ authChecked: true }),
   setWsConnected: (connected) => set({ wsConnected: connected }),
   setBootstrapStatus: (status) => set({ bootstrapStatus: status }),
   setHostDoctor: (report) => set({ hostDoctor: report }),
@@ -222,11 +236,20 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
         agents: agentsRes.agents.length > 0 ? agentsRes.agents : DEFAULT_AGENTS,
         quotaLedgers: quotaRes.ledgers,
         authRequired: false,
+        // The town data only loads for an authenticated caller, so reaching
+        // this branch is itself proof that the session is valid.
+        authChecked: true,
       });
     } catch (err) {
       const status = typeof err === 'object' && err !== null && 'status' in err ? (err as { status: number }).status : 0;
       if (status === 401) {
-        set({ authRequired: true });
+        set({ authRequired: true, authChecked: true });
+      } else {
+        // Backend unreachable: the session state is unknown, not granted. Mark
+        // it checked so a down or misrouted backend shows a diagnosable error
+        // instead of an endless spinner, but keep authRequired as it was so a
+        // stale session is not silently treated as fresh.
+        set({ authChecked: true });
       }
     }
   },

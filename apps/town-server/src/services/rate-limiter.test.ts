@@ -92,11 +92,35 @@ describe('clientIpFor', () => {
     expect(clientIpFor(request, true)).toBe('9.9.9.9');
   });
 
-  it('takes the left-most entry when the header is a chain', () => {
+  it('takes the hop nearest to us when the header is a chain', () => {
+    // Each proxy appends the address it received the request from, so the
+    // right-most entry was written by the proxy closest to the server.
+    // Everything to its left arrived in the original request and is caller
+    // controlled.
     const request = {
       ip: '10.1.2.3',
       headers: { 'x-forwarded-for': '9.9.9.9, 10.0.0.1, 10.0.0.2' },
     };
-    expect(clientIpFor(request, true)).toBe('9.9.9.9');
+    expect(clientIpFor(request, true)).toBe('10.0.0.2');
+  });
+
+  it('is not fooled by a client that prepends a fresh fake origin per attempt', () => {
+    // The attack this guards against: the attacker sends
+    // `X-Forwarded-For: <random>` and the proxy appends the real peer. Reading
+    // the left-most value would hand the limiter a brand-new identity on every
+    // request, so the budget would never be spent.
+    const attacker = (fakeOrigin: string) => ({
+      ip: '10.1.2.3',
+      headers: { 'x-forwarded-for': `${fakeOrigin}, 203.0.113.7` },
+    });
+    expect(clientIpFor(attacker('198.51.100.1'), true)).toBe('203.0.113.7');
+    expect(clientIpFor(attacker('198.51.100.2'), true)).toBe('203.0.113.7');
+  });
+
+  it('falls back to X-Real-IP when no forwarded chain is present', () => {
+    const request = { ip: '10.1.2.3', headers: { 'x-real-ip': '203.0.113.9' } };
+    expect(clientIpFor(request, true)).toBe('203.0.113.9');
+    // Still ignored when the caller has not opted into trusting a proxy.
+    expect(clientIpFor(request, false)).toBe('10.1.2.3');
   });
 });

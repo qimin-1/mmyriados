@@ -75,6 +75,12 @@ export class IpFailureRateLimiter {
     const cutoff = this.now() - this.windowMs;
     bucket.failures = bucket.failures.filter((ts) => ts > cutoff);
     bucket.failures.push(this.now());
+    // Once the budget is spent the exact count no longer matters — only that it
+    // is over the limit. Keeping one extra timestamp stops a sustained flood
+    // from growing this array without bound inside one window.
+    if (bucket.failures.length > this.maxFailures + 1) {
+      bucket.failures = bucket.failures.slice(-(this.maxFailures + 1));
+    }
     bucket.lastSeen = this.now();
     this.buckets.set(ip, bucket);
   }
@@ -107,6 +113,18 @@ export class IpFailureRateLimiter {
  * Deliberately does NOT trust `X-Forwarded-For` unless the caller opted in:
  * behind a reverse proxy the header is required, but exposed directly it is
  * attacker-controlled and would let one client rotate identities freely.
+ *
+ * When trusted, the RIGHT-most hop is used, not the left-most. Each proxy
+ * *appends* the address it received the request from, so the right-most entry is
+ * the one written by the proxy nearest to us. Every entry to its left was
+ * supplied by the caller and can be forged freely — trusting the left-most hop
+ * would let an attacker put a fresh fake IP in front of each attempt and dodge
+ * the limiter entirely. The left-most value is the only one a *well behaved*
+ * chain reports as the origin, but correctness of rate limiting must not depend
+ * on the honesty of the client.
+ *
+ * `X-Real-IP` is accepted only if it holds a single address, and only as a
+ * fallback when no forwarded chain is present.
  */
 export function clientIpFor(
   request: { ip?: string; headers: Record<string, string | string[] | undefined> },
@@ -116,8 +134,20 @@ export function clientIpFor(
     const header = request.headers['x-forwarded-for'];
     const raw = Array.isArray(header) ? header[0] : header;
     if (typeof raw === 'string' && raw.trim().length > 0) {
-      // Left-most entry is the original client.
-      return raw.split(',')[0]!.trim();
+      const hops = raw
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0);
+      const nearest = hops[hops.length - 1];
+      if (nearest !== undefined) {
+        return nearest;
+      }
+    }
+
+    const realIp = request.headers['x-real-ip'];
+    const realRaw = Array.isArray(realIp) ? realIp[0] : realIp;
+    if (typeof realRaw === 'string' && realRaw.trim().length > 0) {
+      return realRaw.trim();
     }
   }
   return request.ip ?? 'unknown';

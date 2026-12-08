@@ -7,6 +7,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { SESSION_COOKIE_NAME } from '../auth-hook.js';
 import type { TownServerContext } from '../context.js';
+import { SESSION_TTL_DAYS, sessionCookieSecure } from '../services/cookie-policy.js';
 import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
 const execFileAsync = promisify(execFile);
@@ -15,6 +16,14 @@ const execFileAsync = promisify(execFile);
  * Login is the other unauthenticated route. Failures are counted per source IP;
  * a successful login clears the counter so an owner who mistyped once is not
  * penalised for the rest of the window.
+ *
+ * One limiter, one key. An earlier revision kept a second counting Map keyed on
+ * `request.ip` next to this one; behind the relay `request.ip` was the proxy
+ * address, so the second counter lumped every visitor together (fifteen wrong
+ * guesses anywhere locked the whole world out) while the first one was keyed on
+ * `clientIpFor(..., false)`, which also resolved to the proxy. Both are gone:
+ * the request now carries the real client address via `trustProxy`, and this
+ * limiter is the single place that spends the budget.
  */
 const loginLimiter = new IpFailureRateLimiter();
 
@@ -32,13 +41,6 @@ const PatchConfigBodySchema = z.union([
     updates: z.record(z.string(), z.unknown()),
   }),
 ]);
-
-interface LoginAttemptRecord {
-  count: number;
-  resetAt: number;
-}
-
-const SESSION_TTL_DAYS = 7;
 
 async function checkHostBinary(
   name: string,
@@ -83,8 +85,6 @@ export function registerAuthBootstrapRoutes(
   app: FastifyInstance,
   ctx: TownServerContext,
 ): void {
-  const loginAttempts = new Map<string, LoginAttemptRecord>();
-
   app.get('/api/health', async () => {
     await ctx.pool.query('SELECT 1');
     return {
@@ -131,7 +131,9 @@ export function registerAuthBootstrapRoutes(
       sameSite: 'lax',
       path: '/',
       expires: expiresAt,
-      secure: process.env['NODE_ENV'] === 'production',
+      // Per-request, not per-build: HTTPS on the public domain, plain HTTP on
+      // the LAN where a Secure cookie would simply be discarded.
+      secure: sessionCookieSecure(request.protocol),
     });
 
     return reply.code(201).send({
@@ -142,6 +144,9 @@ export function registerAuthBootstrapRoutes(
   });
 
   app.post('/api/auth/login', async (request, reply) => {
+    // `trustProxy` is configured in app.ts, so `request.ip` is already the real
+    // client address as reported by the local reverse proxy. Reading a
+    // forwarded header here as well would be a second, disagreeing source.
     const sourceIp = clientIpFor(request, false);
     const decision = loginLimiter.check(sourceIp);
     if (!decision.allowed) {
@@ -149,16 +154,6 @@ export function registerAuthBootstrapRoutes(
         .code(429)
         .header('Retry-After', String(decision.retryAfterSec ?? 60))
         .send({ error: 'RATE_LIMITED', message: 'Too many failed login attempts' });
-    }
-
-    const ip = request.ip || 'unknown';
-    const now = Date.now();
-    const attempt = loginAttempts.get(ip);
-    if (attempt && attempt.resetAt > now && attempt.count >= 15) {
-      return reply.code(429).send({
-        error: 'TOO_MANY_ATTEMPTS',
-        message: 'Too many failed login attempts; retry shortly',
-      });
     }
 
     const parsed = CredentialsSchema.safeParse(request.body);
@@ -179,13 +174,10 @@ export function registerAuthBootstrapRoutes(
 
     const user = userRes.rows[0];
     if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
-      const nextCount = attempt && attempt.resetAt > now ? attempt.count + 1 : 1;
-      loginAttempts.set(ip, { count: nextCount, resetAt: now + 60_000 });
       loginLimiter.recordFailure(sourceIp);
       return reply.code(401).send({ error: 'INVALID_CREDENTIALS', message: 'Invalid username or password' });
     }
 
-    loginAttempts.delete(ip);
     loginLimiter.recordSuccess(sourceIp);
     const { token, tokenHash } = createSessionToken();
     const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86_400_000);
@@ -200,7 +192,7 @@ export function registerAuthBootstrapRoutes(
       sameSite: 'lax',
       path: '/',
       expires: expiresAt,
-      secure: process.env['NODE_ENV'] === 'production',
+      secure: sessionCookieSecure(request.protocol),
     });
 
     return {

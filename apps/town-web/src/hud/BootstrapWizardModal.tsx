@@ -8,6 +8,7 @@ export function BootstrapWizardModal() {
   const bootstrapStatus = useTownStore((s) => s.bootstrapStatus);
   const hostDoctor = useTownStore((s) => s.hostDoctor);
   const authRequired = useTownStore((s) => s.authRequired);
+  const authChecked = useTownStore((s) => s.authChecked);
   const setAuthUser = useTownStore((s) => s.setAuthUser);
   const setHostDoctor = useTownStore((s) => s.setHostDoctor);
   const hydrateInitialState = useTownStore((s) => s.hydrateInitialState);
@@ -34,13 +35,29 @@ export function BootstrapWizardModal() {
 
   const needsWizard =
     !dismissed &&
+    // Nothing is rendered until the session state is known: showing the setup
+    // wizard and then replacing it with the login form would flash the wrong
+    // screen at every cold load.
+    authChecked &&
     (authRequired ||
       bootstrapStatus?.needsUserSetup === true ||
       bootstrapStatus?.needsModelSetup === true);
 
   if (!needsWizard) return null;
 
-  const isLoginOnly = authRequired && bootstrapStatus?.needsUserSetup === false;
+  /*
+   * `/api/bootstrap/status` sits behind the auth hook, so an unauthenticated
+   * visitor never receives it — `bootstrapStatus` stays null. Testing
+   * `needsUserSetup === false` would therefore be false for exactly the person
+   * who needs the login form, and the modal would fall through to the
+   * three-step setup wizard with its "take a look around first" dismiss button.
+   * The only reliable statement available before login is the absence of a
+   * positive `needsUserSetup`, which is what this tests.
+   */
+  const isLoginOnly = authRequired && bootstrapStatus?.needsUserSetup !== true;
+  // Dismissing is only meaningful for the setup wizard, never for the login
+  // gate: there is nothing behind it to look at yet.
+  const canDismiss = !authRequired;
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -182,14 +199,16 @@ export function BootstrapWizardModal() {
             <Sparkles className="w-5 h-5" />
             <span>3 步开荒点火向导 · AI Town OS</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setDismissed(true)}
-            className="text-xs text-slate-400 hover:text-slate-100 flex items-center gap-1 cursor-pointer"
-          >
-            <span>先逛城镇</span>
-            <X className="w-4 h-4" />
-          </button>
+          {canDismiss ? (
+            <button
+              type="button"
+              onClick={() => setDismissed(true)}
+              className="text-xs text-slate-400 hover:text-slate-100 flex items-center gap-1 cursor-pointer"
+            >
+              <span>先逛城镇</span>
+              <X className="w-4 h-4" />
+            </button>
+          ) : null}
         </div>
 
         {/* Step Indicator */}
