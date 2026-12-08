@@ -12,6 +12,27 @@
    ```
 3. 单元测试与集成测试默认连接隔离测试库 `ai_town_os_test`（通过 `TEST_DATABASE_URL` 配置），避免污染主库 `ai_town_os`。
 
+### 测试对数据库的依赖（重要）
+
+`packages/model-router` 下的两组集成测试会连真实 PostgreSQL，因此 **`pnpm test` 需要先配好 `TEST_DATABASE_URL`**：
+
+```bash
+# 1. 建一个专用测试库（不要用主库）
+createdb ai_town_os_test
+
+# 2. 写进 .env
+echo 'TEST_DATABASE_URL=postgresql://<user>:<pw>@127.0.0.1:5432/ai_town_os_test' >> .env
+```
+
+**没配库时会怎样**：这两组测试会 **skip**（不是 fail），`pnpm test` 仍然 exit 0，
+并在输出里打印 `[skip] no test database configured …`。因此：
+
+- 首次克隆后想跑全量 283 个用例 → 必须先配库，否则会看到 `275 passed | 8 skipped`
+- 看到 `8 skipped` 不代表代码有问题，是环境没配齐；此时**这些用例什么都没验证**
+
+CI 若以 `pnpm test` 作为门禁，务必注入 `TEST_DATABASE_URL`（或一个指向临时 PG 服务的连接串），
+否则 8 个数据库用例会被静默跳过。
+
 ## 2. 单一全量自检命令
 
 每次提交或交付里程碑前，必须执行统一门禁命令并确保零错误通过：

@@ -18,7 +18,30 @@ import {
 } from './index.js';
 import type { ChatMessage, SecretProviderPort } from './types.js';
 
-describe('ModelRouter, ThinkingAdapter, QuotaLedger & InternalProxy', () => {
+// These suites talk to a real PostgreSQL database. Without one they would throw
+// in beforeAll and fail the whole run, which reads as "the code is broken" to
+// somebody who just cloned the repo. Skipping is the honest outcome: nothing was
+// verified, so nothing passes and nothing fails.
+// Ask the same helper the suite itself uses, instead of reading process.env:
+// `loadTestDatabaseUrl` also loads the repo's `.env` first, so a machine that is
+// configured through that file would otherwise look unconfigured here.
+function probeTestDatabase(): boolean {
+  try {
+    loadTestDatabaseUrl();
+    return true;
+  } catch {
+    return false;
+  }
+}
+const TEST_DB_READY = probeTestDatabase();
+if (!TEST_DB_READY) {
+  console.warn(
+    '[skip] no test database configured — database-backed suites are skipped. ' +
+      'Set TEST_DATABASE_URL (see CONTRIBUTING.md) to run them.',
+  );
+}
+
+describe.skipIf(!TEST_DB_READY)('ModelRouter, ThinkingAdapter, QuotaLedger & InternalProxy', () => {
   let pool: Pool;
   let mockServer: MockUpstreamLLMServer;
   let baseUrl: string;
