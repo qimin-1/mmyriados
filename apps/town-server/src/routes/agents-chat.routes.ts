@@ -194,7 +194,21 @@ export function registerAgentsChatRoutes(
     const mode = parsed.data.mode;
 
     if (mode === 'SIDEBAND') {
-      // Strictly read-only snapshot path: NEVER mutates task_checkpoints
+      /**
+       * Read-only conversational channel.
+       *
+       * The spec (§8.1 rule 5) asks for two things at once: never touch the
+       * running task's context, *and* still answer the owner properly. The
+       * first version of this branch satisfied the first half by dropping
+       * almost everything into the prompt — no persona, no conversation
+       * history, no core memory — and then instructed the model to "reply
+       * concisely in read-only status mode". The model complied and echoed a
+       * status line for every question, which reads as a broken assistant.
+       *
+       * Everything below is read-only: three SELECTs and nothing else. No
+       * `task_checkpoints` write, no business tool, so a long-running task is
+       * untouched while the owner talks to the agent.
+       */
       const userMsgRes = await ctx.pool.query<Record<string, unknown>>(
         `INSERT INTO agent_chat_messages
            (agent_id, sender_type, chat_mode, content, attachments_json)
@@ -204,53 +218,144 @@ export function registerAgentsChatRoutes(
       );
       const userMessage = userMsgRes.rows[0]!;
 
+      /*
+       * Announce the attachments on the chat stream (spec §10.2
+       * `CHAT_ATTACHMENT`). The upload itself already landed in
+       * `attachments_json`; this frame exists so a second browser tab, or the
+       * pixel companion app, learns about the attachment without polling the
+       * message list. Only sent when there is something to announce.
+       */
+      if (parsed.data.attachments.length > 0) {
+        ctx.wsHub.publishChat('CHAT_ATTACHMENT', {
+          agentId: id,
+          mode: 'SIDEBAND',
+          messageSeq: Number(userMessage['message_seq']),
+          attachments: parsed.data.attachments,
+        });
+      }
+
       const activeTaskId = agent['active_task_id'] ? String(agent['active_task_id']) : null;
       let taskSnapshot: Record<string, unknown> | null = null;
       let checkpointSnapshot: Record<string, unknown> | null = null;
 
-      if (activeTaskId) {
-        const [tRes, cpRes] = await Promise.all([
-          ctx.pool.query<Record<string, unknown>>(
-            `SELECT task_id, title, status, target_zone_id, rework_count FROM tasks WHERE task_id = $1`,
-            [activeTaskId],
-          ),
-          ctx.pool.query<Record<string, unknown>>(
-            `SELECT step_seq, plan_checklist_json, compacted_summary FROM task_checkpoints WHERE task_id = $1`,
-            [activeTaskId],
-          ),
-        ]);
-        taskSnapshot = tRes.rows[0] ?? null;
-        checkpointSnapshot = cpRes.rows[0] ?? null;
-      }
+      const [taskAndCheckpoint, historyRes, memoryRes, zoneRes] = await Promise.all([
+        activeTaskId
+          ? Promise.all([
+              ctx.pool.query<Record<string, unknown>>(
+                `SELECT task_id, title, status, target_zone_id, rework_count FROM tasks WHERE task_id = $1`,
+                [activeTaskId],
+              ),
+              ctx.pool.query<Record<string, unknown>>(
+                `SELECT step_seq, plan_checklist_json, compacted_summary FROM task_checkpoints WHERE task_id = $1`,
+                [activeTaskId],
+              ),
+            ])
+          : Promise.resolve([{ rows: [] }, { rows: [] }] as const),
+        // The conversation so far, oldest first, excluding the message just
+        // inserted. Without this every turn starts from zero and the agent
+        // cannot follow a follow-up question.
+        ctx.pool.query<{ sender_type: string; content: string }>(
+          `SELECT sender_type, content
+             FROM (
+               SELECT message_seq, sender_type, content
+                 FROM agent_chat_messages
+                WHERE agent_id = $1
+                ORDER BY message_seq DESC
+                LIMIT 12
+             ) recent
+            ORDER BY message_seq ASC`,
+          [id],
+        ),
+        // Standing self-knowledge the agent already maintains elsewhere.
+        ctx.pool.query<{ block_label: string; block_content: string }>(
+          `SELECT block_label, block_content
+             FROM agent_core_memory_blocks
+            WHERE agent_id = $1
+            ORDER BY block_label`,
+          [id],
+        ),
+        ctx.pool.query<{ display_name: string }>(
+          `SELECT display_name FROM zones WHERE zone_id = $1`,
+          [String(agent['current_zone_id'])],
+        ),
+      ]);
+
+      const [tRes, cpRes] = taskAndCheckpoint;
+      taskSnapshot = tRes.rows[0] ?? null;
+      checkpointSnapshot = cpRes.rows[0] ?? null;
 
       const snapshotSummary = {
         agentId: id,
         lifecycleState: String(agent['lifecycle_state']),
         currentZoneId: String(agent['current_zone_id']),
+        currentZoneName: zoneRes.rows[0]?.display_name ?? null,
         activeTaskId,
         taskStatus: taskSnapshot ? String(taskSnapshot['status']) : null,
         stepSeq: checkpointSnapshot ? Number(checkpointSnapshot['step_seq']) : null,
       };
 
-      let replyText =
+      const fallbackSnapshotText =
         `[SIDEBAND 只读快照] 智能体 ${id} 当前处于 ${snapshotSummary.lifecycleState} 状态，` +
         `位于 ${snapshotSummary.currentZoneId}` +
         (snapshotSummary.activeTaskId
           ? `，正在处理工单 ${snapshotSummary.activeTaskId} (${snapshotSummary.taskStatus ?? 'UNKNOWN'} / step ${snapshotSummary.stepSeq ?? 0})。`
           : `，当前无阻塞运行工单。`);
+      let replyText = fallbackSnapshotText;
       let tokensUsed = 0;
 
-      const systemPrompt =
-        `You are ${String(agent['display_name'])} (${String(agent['role'])}). ` +
-        `Reply concisely in SIDEBAND read-only status mode based on snapshot: ${JSON.stringify(snapshotSummary)}.`;
+      /*
+       * The prompt has three parts, in the order the spec's 6-slot layout
+       * calls for: who the agent is (§4.1 persona), what it remembers about
+       * itself (core memory blocks), and where it currently stands (snapshot).
+       * The snapshot is context, not the topic — the earlier version made it
+       * the *whole* instruction, which is why every reply was a status line.
+       */
+      const persona = String(agent['persona_card'] ?? '').trim();
+
+      const memoryBlock = memoryRes.rows.length
+        ? memoryRes.rows
+            .map((row) => `- ${row.block_label}: ${row.block_content}`)
+            .join('\n')
+        : '';
+
+      const statusLine = snapshotSummary.activeTaskId
+        ? `当前工单：${snapshotSummary.activeTaskId}（${snapshotSummary.taskStatus ?? 'UNKNOWN'}，第 ${snapshotSummary.stepSeq ?? 0} 步）`
+        : '当前没有在跑的工单，处于空闲状态。';
+
+      const systemPrompt = [
+        persona.length > 0
+          ? persona
+          : `你是 ${String(agent['display_name'])}，角色是 ${String(agent['role'])}。`,
+        memoryBlock.length > 0 ? `\n你长期记住的要点：\n${memoryBlock}` : '',
+        `\n你现在的位置：${snapshotSummary.currentZoneId}` +
+          (snapshotSummary.currentZoneName ? `（${snapshotSummary.currentZoneName}）` : '') +
+          `，状态 ${snapshotSummary.lifecycleState}。`,
+        statusLine,
+        '\n规则：像正常的同事一样直接回答主人的问题，用中文，简洁自然。',
+        '这个通道是只读的：不会打断或修改你正在执行的任务，你也不需要调用任何工具。',
+        '只有当主人明确问起你的工作进度时，才提上面的工单信息；其他问题正常聊，不要每次都复述状态。',
+      ]
+        .filter((part) => part.length > 0)
+        .join('\n');
+
+      const historyMessages = historyRes.rows
+        // The row just inserted is the current turn and goes in as the user
+        // message below, so it must not be repeated here.
+        .filter((row, index, all) => !(index === all.length - 1 && row.sender_type === 'USER'))
+        .map((row) => ({
+          role: row.sender_type === 'USER' ? ('user' as const) : ('assistant' as const),
+          content: row.content,
+        }));
+
       const llmRequest = {
         modelId: agent['preferred_model_id'] ? String(agent['preferred_model_id']) : undefined,
         routingTag: String(agent['routing_tag'] ?? 'tier:workhorse'),
         messages: [
           { role: 'system' as const, content: systemPrompt },
+          ...historyMessages,
           { role: 'user' as const, content: scrubbedInput },
         ],
-        maxTokens: 256,
+        maxTokens: 1024,
         quotaContext: {
           zoneId: String(agent['current_zone_id']),
           agentId: id,
@@ -262,7 +367,7 @@ export function registerAgentsChatRoutes(
       ctx.wsHub.publishChat('CHAT_STAGE', {
         agentId: id,
         mode: 'SIDEBAND',
-        stageText: '旁路只读快照推理中',
+        stageText: '旁路对话推理中',
       });
 
       let streamedText = '';
@@ -309,9 +414,17 @@ export function registerAgentsChatRoutes(
           }
           tokensUsed = llmRes.usage.totalTokens;
         } catch (err) {
-          if (!(err instanceof NoHealthyModelError)) {
-            // Non-fatal fallback to snapshot summary so SIDEBAND always stays responsive
-          }
+          /*
+           * Both transports failed. The reply used to fall through to the
+           * status line here, which is indistinguishable from "the agent only
+           * ever answers with its status" — the exact symptom this branch was
+           * fixed to remove. Say plainly that the model call failed instead of
+           * substituting a plausible-looking answer, and log the reason.
+           */
+          const reason = err instanceof Error ? err.message : String(err);
+          request.log.error({ agentId: id, reason }, 'sidestream+blocking both failed');
+          const detail = err instanceof NoHealthyModelError ? '当前没有可用的健康模型' : reason;
+          replyText = `[模型调用失败] ${detail}。这条不是智能体的回答——请检查「密匙算力库」里的端点与模型配置后重试。`;
         }
       }
 
@@ -408,6 +521,17 @@ export function registerAgentsChatRoutes(
       taskId: directiveResult.targetTaskId,
       queuedEventId: directiveResult.eventId,
     });
+
+    // Same announcement as the SIDEBAND path, emitted after the transaction so
+    // subscribers never see an attachment that could still roll back.
+    if (parsed.data.attachments.length > 0) {
+      ctx.wsHub.publishChat('CHAT_ATTACHMENT', {
+        agentId: id,
+        mode: 'DIRECTIVE',
+        messageSeq: Number(directiveResult.userMessage['message_seq']),
+        attachments: parsed.data.attachments,
+      });
+    }
 
     if (correctionSignal.isCorrection) {
       // Skip exact repeats: the same correction sent twice is one lesson, and

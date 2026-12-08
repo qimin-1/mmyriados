@@ -212,6 +212,22 @@ export class TaskExecutor {
         bridgeColor: 'cyan',
       });
 
+      /*
+       * `SESSION_CONNECTING` is only the bridge being thrown. Without the
+       * matching CONNECTED frame the 3D scene keeps the bridge in its
+       * "connecting" state forever — the front end has always listened for
+       * both, but only the first was ever published. CONNECTED is emitted once
+       * the lease is held and the step loop is about to run, which is exactly
+       * when the bridge should settle.
+       */
+      this.deps.wsHub.publishVisual('SESSION_CONNECTED', {
+        agentId: agent.agent_id,
+        fromZoneId: agent.current_zone_id,
+        toZoneId: task.target_zone_id,
+        plane: 'ACTION',
+        bridgeColor: 'cyan',
+      });
+
       const outcome: LoopOutcome = await runAssembledLoop(this.assembly, task, agent);
 
       if (outcome.suspended) {
@@ -245,6 +261,20 @@ export class TaskExecutor {
           nextState,
         })
         .catch(() => ({ released: false, wokenAgentId: null }));
+
+      /*
+       * Closes the bridge opened above. Emitted for every exit path — clean
+       * finish, suspension, and failure — because the scene must not keep a
+       * glowing bridge for an agent that is no longer in the zone. `nextState`
+       * tells the viewer where the agent went.
+       */
+      this.deps.wsHub.publishVisual('SESSION_DISCONNECTED', {
+        agentId: agent.agent_id,
+        fromZoneId: task.target_zone_id,
+        toZoneId: agent.current_zone_id,
+        plane: 'ACTION',
+        nextState,
+      });
 
       // A waiter was woken by the release: hand it its task at highest priority.
       if (released.wokenAgentId) {
@@ -280,6 +310,13 @@ export class TaskExecutor {
     await claimTask(this.deps.pool, task.task_id);
     await markAgentRunning(this.deps.pool, agent.agent_id, task.task_id, task.target_zone_id);
     this.deps.wsHub.publishVisual('SESSION_CONNECTING', {
+      agentId: agent.agent_id,
+      fromZoneId: agent.current_zone_id,
+      toZoneId: task.target_zone_id,
+      plane: 'ACTION',
+      bridgeColor: 'amber',
+    });
+    this.deps.wsHub.publishVisual('SESSION_CONNECTED', {
       agentId: agent.agent_id,
       fromZoneId: agent.current_zone_id,
       toZoneId: task.target_zone_id,
@@ -332,6 +369,14 @@ export class TaskExecutor {
       }
     } finally {
       await releaseAgent(this.deps.pool, agent.agent_id).catch(() => undefined);
+      // Same closure as the step-loop path: the foundry bridge must not stay lit.
+      this.deps.wsHub.publishVisual('SESSION_DISCONNECTED', {
+        agentId: agent.agent_id,
+        fromZoneId: task.target_zone_id,
+        toZoneId: agent.current_zone_id,
+        plane: 'ACTION',
+        nextState: 'IDLE',
+      });
     }
   }
 

@@ -38,6 +38,7 @@ import {
   taskSnapshot,
 } from './tool-repo-tasks.js';
 import {
+  parkTaskOnAsyncJob,
   resumeAgent,
   suspendedAgentIds,
   suspendTaskForHuman,
@@ -212,6 +213,8 @@ export class AgentToolDispatcher {
         return this.grantReserveQuota(args);
       case 'request_human_screen_assist':
         return this.requestHumanAssist(args, agent);
+      case 'register_async_job':
+        return this.registerAsyncJob(args, agent);
       case 'inspect_state_probe':
       case 'inspect_terminal_tail':
       case 'inspect_workspace_diff':
@@ -458,6 +461,40 @@ export class AgentToolDispatcher {
     return {
       content: `task suspended for human assistance: ${reason}`,
       orbType: 'INSPECTION',
+      suspendTask: true,
+      productive: true,
+    };
+  }
+
+  /**
+   * Park the turn behind a background job (§10.4 `register_async_job`).
+   *
+   * Returns `suspendTask: true` so the executor loop stops stepping: the point
+   * of the call is that the agent releases its interaction slot and burns no
+   * tokens until the job reports back through `ZONE_JOB_FINISHED`. The job
+   * reference is stored so that callback can confirm it is resuming the task
+   * that actually asked for the work.
+   */
+  private async registerAsyncJob(
+    args: Record<string, unknown>,
+    agent: { agentId: string; zoneId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    const jobRef = this.deps.scrubber.scrub(String(args['jobRef'] ?? '')).trim();
+    if (jobRef.length === 0) {
+      return {
+        content: 'register_async_job requires a non-empty jobRef',
+        productive: false,
+      };
+    }
+
+    await parkTaskOnAsyncJob(this.deps.pool, agent.taskId, agent.agentId, jobRef);
+
+    const note = typeof args['note'] === 'string' ? this.deps.scrubber.scrub(args['note']) : '';
+    return {
+      content:
+        `task parked on async job "${jobRef}"; the zone slot is released and this agent ` +
+        `will be woken by ZONE_JOB_FINISHED${note.length > 0 ? ` (${note})` : ''}`,
+      orbType: 'TOOL_CALL',
       suspendTask: true,
       productive: true,
     };

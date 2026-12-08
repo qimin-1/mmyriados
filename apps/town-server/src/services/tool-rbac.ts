@@ -45,6 +45,7 @@ export const MANAGEMENT_TOOLS = [
 export const ZONE_TOOLS = [
   'save_depot_artifact',
   'request_human_screen_assist',
+  'register_async_job',
   'upsert_life_concierge_item',
 ] as const;
 

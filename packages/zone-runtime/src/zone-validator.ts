@@ -29,11 +29,27 @@ const FORBIDDEN_HOST_PATHS = [
   'TOWN_MASTER_KEY',
 ];
 
+/**
+ * Which adapter a tool entry may declare.
+ *
+ * `EDGE_NODE` is included because spec §6.1 lists it as one of the three native
+ * adapters: a zone may map a tool onto a paired external node (Linux box,
+ * Windows desktop, phone) reached over the reverse WebSocket. The runtime
+ * dispatches that case through the edge socket registry rather than the process
+ * supervisor, so the validator must let it through.
+ *
+ * `EXTERNAL_DOCKER` is deliberately absent. It is the spec's opt-in fallback,
+ * disabled by default, and a zone that asks for it should be told so plainly
+ * instead of being silently downgraded or failing a generic schema check. The
+ * refine below produces that message.
+ */
+export const TOOL_ADAPTERS = ['LOCAL_CLI_PTY', 'LOCAL_HTTP_SERVICE', 'INTERNAL', 'EDGE_NODE'] as const;
+
 export const ToolMapEntrySchema = z.object({
   name: z.string().regex(/^[a-z][a-z0-9_]{1,63}$/),
   description: z.string().min(1).max(512),
   inputSchema: z.record(z.unknown()).default({ type: 'object', properties: {} }),
-  adapter: z.enum(['LOCAL_CLI_PTY', 'LOCAL_HTTP_SERVICE', 'INTERNAL']).optional(),
+  adapter: z.enum(TOOL_ADAPTERS).optional(),
   bin: z.string().min(1).optional(),
   args: z.array(z.string()).default([]),
   httpMethod: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).optional(),
@@ -41,6 +57,21 @@ export const ToolMapEntrySchema = z.object({
   timeoutSec: z.number().int().min(1).max(3600).optional(),
 });
 export type ToolMapEntry = z.infer<typeof ToolMapEntrySchema>;
+
+/**
+ * Rejects `EXTERNAL_DOCKER` with the reason, before the enum produces a generic
+ * "invalid option" message. Called by the zone validator for each tool entry so
+ * an operator who reaches for the Docker fallback learns why it is unavailable.
+ */
+export function assertAdapterAvailable(adapterDeclared: unknown): string | null {
+  if (adapterDeclared === 'EXTERNAL_DOCKER') {
+    return (
+      'EXTERNAL_DOCKER is a disabled optional fallback (spec §6.1): the core runs ' +
+      'without Docker by design. Use LOCAL_CLI_PTY, LOCAL_HTTP_SERVICE or EDGE_NODE instead.'
+    );
+  }
+  return null;
+}
 
 export const ToolsMapFileSchema = z.union([
   z.array(ToolMapEntrySchema),
@@ -182,6 +213,25 @@ export async function validateZonePackage(
   } else if (toolsRes.parseError) {
     errors.push(toolsRes.parseError);
   } else {
+    /*
+     * Check for the disabled adapter before schema validation, so the operator
+     * gets the reason rather than an "invalid enum option" message that does not
+     * say why or what to use instead.
+     */
+    const rawList = Array.isArray(toolsRes.data)
+      ? toolsRes.data
+      : (toolsRes.data as { tools?: unknown }).tools;
+    if (Array.isArray(rawList)) {
+      for (const raw of rawList) {
+        const declared = (raw as { adapter?: unknown }).adapter;
+        const refusal = assertAdapterAvailable(declared);
+        if (refusal) {
+          const name = String((raw as { name?: unknown }).name ?? '?');
+          errors.push(`tools.map.json[${name}]: ${refusal}`);
+        }
+      }
+    }
+
     const parsed = ToolsMapFileSchema.safeParse(toolsRes.data);
     if (!parsed.success) {
       for (const issue of parsed.error.issues) {

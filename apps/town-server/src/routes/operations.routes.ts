@@ -365,6 +365,15 @@ export function registerOperationsRoutes(
       reason: parsed.data.reason,
       otpWindowMinutes: 5,
     });
+    // Also push to paired phones: the edge protocol exists so the owner can
+    // approve from the companion app without the web console being open.
+    ctx.wsHub.pushApprovalToEdgeDevices({
+      approvalKind: 'HUMAN_SCREEN_ASSIST',
+      taskId: id,
+      zoneId,
+      reason: parsed.data.reason,
+      otpWindowMinutes: 5,
+    });
     ctx.wsHub.publishVisual('AGENT_STATE_CHANGED', {
       agentId: task.assigned_agent_id ?? 'unknown',
       lifecycleState: 'SUSPENDED_HUMAN_ASSIST',

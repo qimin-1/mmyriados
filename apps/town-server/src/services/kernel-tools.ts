@@ -87,6 +87,26 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'register_async_job',
+      description:
+        'Park the current task on a long-running background job and release the zone slot. ' +
+        'You are woken by ZONE_JOB_FINISHED when the job reports back.',
+      parameters: {
+        type: 'object',
+        properties: {
+          jobRef: {
+            type: 'string',
+            description: 'Stable handle for the background job, echoed back on completion.',
+          },
+          note: { type: 'string', description: 'Optional short note for the wake-up context.' },
+        },
+        required: ['jobRef'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'dispatch_task',
       description: 'Create and queue a task in another zone (management).',
       parameters: {

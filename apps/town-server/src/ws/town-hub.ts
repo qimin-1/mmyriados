@@ -41,6 +41,37 @@ export class TownWebSocketHub {
   edgeSocketFor(deviceId: string): WebSocket | undefined {
     return this.edgeSockets.get(deviceId);
   }
+
+  /**
+   * Push an approval / screen-assist card to every connected edge device
+   * (spec §10.3 `EDGE_APPROVAL_PUSH`).
+   *
+   * The pixel app can show and act on an approval without the owner opening the
+   * web console, which is the point of the whole edge protocol — a card that
+   * only ever appears in the browser makes the companion app decorative. Goes
+   * out on `town.alert.stream` too, so a browser tab that is open stays in sync
+   * with the phone.
+   *
+   * Delivered best-effort: an offline device simply misses the push and picks
+   * the pending list up on its next `EDGE_HELLO`, so a send failure here must
+   * never abort the approval itself.
+   */
+  pushApprovalToEdgeDevices(payload: Record<string, unknown>): number {
+    const body = JSON.stringify({ type: 'EDGE_APPROVAL_PUSH', ...payload });
+    let delivered = 0;
+    for (const socket of this.edgeSockets.values()) {
+      if (socket.readyState === 1) {
+        try {
+          socket.send(body);
+          delivered += 1;
+        } catch {
+          // One dead socket must not stop the rest.
+        }
+      }
+    }
+    this.publishAlert('APPROVAL_REQUIRED', payload);
+    return delivered;
+  }
   private readonly seenEdgeEventIds = new Set<string>();
   private webQueue: CyberPulseItem[] = [];
   private mobileQueue: CyberPulseItem[] = [];
