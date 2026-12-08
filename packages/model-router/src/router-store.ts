@@ -286,12 +286,23 @@ export class ModelRouterStore {
     tokensPerSec: number | null;
     supportsToolCalling?: boolean;
   }): Promise<void> {
+    // The columns bound what may be written: last_tokens_per_sec is NUMERIC(6,2)
+    // (max 9999.99) and last_latency_ms is INT. A very fast, very short reply
+    // produces a throughput no schema can hold, so clamp instead of throwing.
+    const latency = Number.isFinite(params.latencyMs)
+      ? Math.min(2_147_483_647, Math.max(0, Math.round(params.latencyMs)))
+      : null;
+    const tokensPerSec =
+      params.tokensPerSec === null || !Number.isFinite(params.tokensPerSec)
+        ? null
+        : Math.min(9999.99, Math.max(0, Math.round(params.tokensPerSec * 100) / 100));
+
     if (params.supportsToolCalling !== undefined) {
       await this.pool.query(
         `UPDATE api_models
          SET last_latency_ms = $1, last_tokens_per_sec = $2, supports_tool_calling = $3, updated_at = NOW()
          WHERE model_id = $4`,
-        [params.latencyMs, params.tokensPerSec, params.supportsToolCalling, params.modelId],
+        [latency, tokensPerSec, params.supportsToolCalling, params.modelId],
       );
       return;
     }
@@ -299,7 +310,7 @@ export class ModelRouterStore {
       `UPDATE api_models
        SET last_latency_ms = $1, last_tokens_per_sec = $2, updated_at = NOW()
        WHERE model_id = $3`,
-      [params.latencyMs, params.tokensPerSec, params.modelId],
+      [latency, tokensPerSec, params.modelId],
     );
   }
 }
