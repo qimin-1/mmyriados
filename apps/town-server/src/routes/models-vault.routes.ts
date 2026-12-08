@@ -189,10 +189,107 @@ export function registerModelsVaultRoutes(
     }
   });
 
+  /*
+   * Clone a channel (spec §5.2, item 2 of the five).
+   *
+   * The router has had `cloneEndpoint` all along with no route on top of it, so
+   * adding a second account at the same vendor meant retyping the base URL, the
+   * protocol and every concurrency knob. The clone copies the parent's settings
+   * and shares its vault reference, so rotating the key in one place covers both.
+   */
+  app.post('/api/endpoints/:id/clone', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z
+      .object({
+        endpointId: z.string().min(1).max(64),
+        displayName: z.string().min(1).max(128),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    try {
+      const endpoint = await ctx.modelRouter.cloneEndpoint(
+        id,
+        parsed.data.endpointId,
+        parsed.data.displayName,
+      );
+      return reply.code(201).send({ endpoint });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return reply.code(409).send({
+          error: 'ENDPOINT_EXISTS',
+          message: `Endpoint ${parsed.data.endpointId} already exists`,
+        });
+      }
+      const message = err instanceof Error ? err.message : 'clone failed';
+      return reply.code(404).send({ error: 'CLONE_REJECTED', message: ctx.scrubber.scrub(message) });
+    }
+  });
+
   app.post('/api/endpoints/:id/unban', async (request) => {
     const { id } = request.params as { id: string };
     await ctx.modelRouter.clearEndpointCooldown(id);
     return { ok: true, endpointId: id };
+  });
+
+  /*
+   * Clone a model onto another channel (spec §5.2, item 2 of the five).
+   *
+   * Same model, different account: the thinking profile, tool-calling support and
+   * context window carry over because they describe the model, not the account
+   * serving it. Only the id and the parent endpoint change.
+   */
+  app.post('/api/models/:id/clone', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z
+      .object({
+        targetEndpointId: z.string().min(1).max(64),
+        modelId: z.string().min(1).max(96),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const source = await ctx.modelRouter.getModel(id);
+    if (!source) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: `Model ${id} not found` });
+    }
+
+    try {
+      const model = await ctx.modelRouter.createModel({
+        model_id: parsed.data.modelId,
+        endpoint_id: parsed.data.targetEndpointId,
+        model_name: source.model_name,
+        model_kind: source.model_kind,
+        embedding_dim: source.embedding_dim,
+        routing_tags: [...source.routing_tags],
+        priority_weight: source.priority_weight,
+        thinking_capability: source.thinking_capability,
+        supported_thinking_gears: [...source.supported_thinking_gears],
+        preserve_reasoning_field: source.preserve_reasoning_field,
+        supports_tool_calling: source.supports_tool_calling,
+        physical_context_limit: source.physical_context_limit,
+      });
+
+      // Chain #1 applies to a clone as much as to a freshly created model.
+      await registerModelNode(
+        { pool: ctx.pool, nexus: ctx.nexus },
+        { endpointId: model.endpoint_id, modelId: model.model_id },
+      ).catch(() => undefined);
+
+      return reply.code(201).send({ model });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return reply.code(409).send({
+          error: 'MODEL_EXISTS',
+          message: `Model ${parsed.data.modelId} already exists`,
+        });
+      }
+      throw err;
+    }
   });
 
   // Models

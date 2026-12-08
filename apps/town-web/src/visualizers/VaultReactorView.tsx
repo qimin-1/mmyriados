@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import type { ProtocolType, ThinkingGear } from '@ai-town/shared-types';
-import { Cpu, Gauge, Plus, RefreshCw, Zap } from 'lucide-react';
+import { Copy, Cpu, Gauge, Plus, RefreshCw, Zap } from 'lucide-react';
 import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
 import type { ApiEndpointRecord, ApiModelRecord } from '../types/town';
@@ -177,6 +177,70 @@ export function VaultReactorView() {
     }
   };
 
+  /*
+   * Cloning (spec §5.2 item 2 of the five).
+   *
+   * The id is derived from the source plus a short suffix rather than asked for:
+   * a second account at the same vendor is by definition the same model on a new
+   * channel, and typing an id by hand is how two models end up with names that
+   * do not say which account serves them.
+   */
+  const handleCloneEndpoint = async (endpoint: ApiEndpointRecord) => {
+    setBusyId(`clone-ep-${endpoint.endpoint_id}`);
+    const suffix = Date.now().toString(36).slice(-4);
+    try {
+      await townApi.cloneEndpoint(endpoint.endpoint_id, {
+        endpointId: `${endpoint.endpoint_id}_copy_${suffix}`,
+        displayName: `${endpoint.display_name} (副本)`,
+      });
+      await loadData();
+      addToast({ title: '渠道已克隆', message: endpoint.display_name, level: 'info' });
+    } catch (err) {
+      addToast({ title: '克隆失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCloneModel = async (model: ApiModelRecord, targetEndpointId: string) => {
+    if (!targetEndpointId) return;
+    setBusyId(`clone-model-${model.model_id}`);
+    try {
+      await townApi.cloneModel(model.model_id, {
+        targetEndpointId,
+        modelId: `${targetEndpointId}:${model.model_name}`,
+      });
+      await loadData();
+      addToast({ title: '模型已克隆', message: `${model.model_name} → ${targetEndpointId}`, level: 'info' });
+    } catch (err) {
+      addToast({ title: '克隆失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  /*
+   * Priority is a plain numeric column, so "drag to reorder" is a swap of two
+   * values rather than a list reindex. Swapping keeps the set of weights stable:
+   * a re-index would silently renumber every model and change routing order
+   * beyond the two the owner moved.
+   */
+  const handleSwapPriority = async (a: ApiModelRecord, b: ApiModelRecord) => {
+    setBusyId(`prio-${a.model_id}`);
+    try {
+      await Promise.all([
+        townApi.patchModel(a.model_id, { priority_weight: b.priority_weight }),
+        townApi.patchModel(b.model_id, { priority_weight: a.priority_weight }),
+      ]);
+      await loadData();
+      addToast({ title: '优先级已调整', message: `${a.model_name} ⇅ ${b.model_name}`, level: 'info' });
+    } catch (err) {
+      addToast({ title: '调整失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleTopup = async (scopeType: string, scopeId: string) => {
     try {
       await townApi.topupQuota({ scopeType, scopeId, tokens: 500_000 });
@@ -319,15 +383,26 @@ export function VaultReactorView() {
                     {ep.protocol_type} · {ep.base_url}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={busyId === `fetch-${ep.endpoint_id}`}
-                  onClick={() => void handleFetchModels(ep.endpoint_id)}
-                  className="px-2 py-1 rounded-lg bg-cyan-500/20 border border-cyan-400/35 text-cyan-200 flex items-center gap-1 shrink-0 cursor-pointer"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>拉模型</span>
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busyId === `clone-ep-${ep.endpoint_id}`}
+                    onClick={() => void handleCloneEndpoint(ep)}
+                    className="px-2 py-1 rounded-lg bg-violet-500/20 border border-violet-400/35 text-violet-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>克隆</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyId === `fetch-${ep.endpoint_id}`}
+                    onClick={() => void handleFetchModels(ep.endpoint_id)}
+                    className="px-2 py-1 rounded-lg bg-cyan-500/20 border border-cyan-400/35 text-cyan-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>拉模型</span>
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -377,9 +452,12 @@ export function VaultReactorView() {
           </div>
 
           <div className="space-y-2 max-h-48 overflow-y-auto holo-scroll">
-            {models.map((m) => {
+            {[...models]
+              .sort((a, b) => b.priority_weight - a.priority_weight)
+              .map((m) => {
               const supported = m.supported_thinking_gears ?? [];
               const isNoneCap = m.thinking_capability === 'NONE';
+              const peers = models.filter((other) => other.model_id !== m.model_id);
               return (
                 <div key={m.model_id} className="p-2.5 rounded-xl bg-slate-950/75 border border-slate-800 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
@@ -388,16 +466,62 @@ export function VaultReactorView() {
                       <span className="text-[10px] text-cyan-300">
                         [{m.model_kind}] · {m.thinking_capability}
                       </span>
+                      <span className="text-[10px] text-amber-300 ml-1">
+                        权重 {m.priority_weight}
+                      </span>
                     </div>
-                    <button
-                      type="button"
-                      disabled={busyId === `probe-${m.model_id}`}
-                      onClick={() => void handleProbe(m.model_id)}
-                      className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-sky-200 flex items-center gap-1 shrink-0 cursor-pointer"
-                    >
-                      <Gauge className="w-3 h-3" />
-                      <span>体检 {m.last_latency_ms ? `${m.last_latency_ms}ms` : ''}</span>
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {/*
+                        Swap with a peer rather than drag: two values trade places
+                        and every other model keeps its weight. A drag-and-reindex
+                        would renumber the whole list, changing routing order for
+                        models the owner never touched.
+                      */}
+                      <select
+                        value=""
+                        disabled={peers.length === 0 || busyId === `prio-${m.model_id}`}
+                        onChange={(e) => {
+                          const peer = peers.find((p) => p.model_id === e.target.value);
+                          if (peer) void handleSwapPriority(m, peer);
+                        }}
+                        className="rounded bg-slate-900 border border-amber-500/40 text-amber-200 text-[10px] px-1 py-0.5 cursor-pointer"
+                        title="与另一模型交换优先级权重"
+                      >
+                        <option value="">⇅</option>
+                        {peers.map((peer) => (
+                          <option key={peer.model_id} value={peer.model_id}>
+                            {peer.model_name} ({peer.priority_weight})
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value=""
+                        disabled={endpoints.length < 2 || busyId === `clone-model-${m.model_id}`}
+                        onChange={(e) => {
+                          if (e.target.value) void handleCloneModel(m, e.target.value);
+                        }}
+                        className="rounded bg-slate-900 border border-violet-500/40 text-violet-200 text-[10px] px-1 py-0.5 cursor-pointer"
+                        title="克隆到另一个渠道"
+                      >
+                        <option value="">📋</option>
+                        {endpoints
+                          .filter((ep) => ep.endpoint_id !== m.endpoint_id)
+                          .map((ep) => (
+                            <option key={ep.endpoint_id} value={ep.endpoint_id}>
+                              {ep.display_name}
+                            </option>
+                          ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={busyId === `probe-${m.model_id}`}
+                        onClick={() => void handleProbe(m.model_id)}
+                        className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-sky-200 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Gauge className="w-3 h-3" />
+                        <span>体检 {m.last_latency_ms ? `${m.last_latency_ms}ms` : ''}</span>
+                      </button>
+                    </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
                     <span className="text-[10px] text-slate-400 mr-1">思考档位:</span>
