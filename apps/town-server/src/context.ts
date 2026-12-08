@@ -63,6 +63,14 @@ export interface TownServerContext {
   selfHealing: SelfHealingService;
   /** Populated by the entrypoint once the hunt scheduler is constructed. */
   skillHunt?: { huntNow(): Promise<{ indexed: number; rejected: number; skipped: number }>; status(): unknown };
+  /**
+   * Cancels the in-flight model/tool call for an agent.
+   *
+   * Populated by the entrypoint, which owns the controller registry. Returns
+   * true when something was actually cancelled. Without this, “abort” only
+   * marked rows and the running request kept going until it finished.
+   */
+  abortAgent?: (agentId: string) => boolean;
   readonly wsHub: TownWebSocketHub;
   internalProxy: InternalProxyHandle | null;
   readonly dataDir: string;

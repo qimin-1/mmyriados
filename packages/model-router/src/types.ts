@@ -190,6 +190,13 @@ export interface ChatCompletionRequest {
   contextWindowTokens?: number;
   quotaContext?: QuotaChargeContext;
   timeoutMs?: number;
+  /**
+   * Cancels the upstream request.
+   *
+   * The owner's "abort" has to reach the socket, otherwise the call keeps
+   * running (and keeps billing) after the task was marked failed.
+   */
+  signal?: AbortSignal;
 }
 
 export interface TokenUsage {

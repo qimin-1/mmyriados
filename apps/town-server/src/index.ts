@@ -94,6 +94,14 @@ async function main(): Promise<void> {
   // Tool execution and per-agent abort control. The dispatcher holds no SQL:
   // each tool call goes through a typed repository function.
   const activeAbortControllers = new Map<string, AbortController>();
+  // The abort route runs in the HTTP layer and the controllers live here, so the
+  // context carries the cancel entry point rather than a second registry.
+  ctx.abortAgent = (agentId: string) => {
+    const controller = activeAbortControllers.get(agentId);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  };
 
   const dispatcher = new AgentToolDispatcher({
     pool,

@@ -35,8 +35,10 @@ export function assembleLoopDeps(
   deps: AssemblyDeps,
   task: TaskIdentityRow,
   agent: AgentIdentityRow,
+  signal?: AbortSignal,
 ): LoopDeps {
   const loopDeps: LoopDeps = {
+    ...(signal ? { signal } : {}),
     loadZoneTools: async (zoneId: string) => {
       const schema = await zoneUiSchema(deps.pool, zoneId).catch(() => null);
       const declared = extractZoneTools(schema);
@@ -85,6 +87,7 @@ export async function runAssembledLoop(
   deps: AssemblyDeps,
   task: TaskIdentityRow,
   agent: AgentIdentityRow,
+  signal?: AbortSignal,
 ): Promise<Awaited<ReturnType<typeof runToolLoop>>> {
-  return runToolLoop(assembleLoopDeps(deps, task, agent), task, agent);
+  return runToolLoop(assembleLoopDeps(deps, task, agent, signal), task, agent);
 }

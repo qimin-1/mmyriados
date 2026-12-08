@@ -653,6 +653,12 @@ export function registerAgentsChatRoutes(
     }
 
     const activeTaskId = agent['active_task_id'] ? String(agent['active_task_id']) : null;
+
+    // Cancel first. Marking the task FAILED_ESCALATED does not stop a model call
+    // that is already in flight, and that call used to keep running (and keep
+    // writing) until it returned on its own.
+    const cancelled = ctx.abortAgent?.(id) ?? false;
+
     if (activeTaskId) {
       await ctx.pool.query(
         `UPDATE tasks SET status = 'FAILED_ESCALATED', completed_at = NOW()
@@ -674,7 +680,7 @@ export function registerAgentsChatRoutes(
     );
 
     ctx.wsHub.publishVisual('AGENT_STATE_CHANGED', { agentId: id, lifecycleState: 'IDLE' });
-    return { ok: true, agentId: id, abortedTaskId: activeTaskId };
+    return { ok: true, agentId: id, abortedTaskId: activeTaskId, cancelledInFlight: cancelled };
   });
 
   // Prompt templates CRUD & reset

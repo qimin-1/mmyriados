@@ -33,6 +33,8 @@ export interface LoopOutcome {
   readonly replyText: string;
   readonly tokensUsed: number;
   readonly suspended: boolean;
+  /** True when the suspension is a background job, not a waiting human. */
+  readonly parkedAsync?: boolean;
 }
 
 export interface LoopDeps {
@@ -46,11 +48,14 @@ export interface LoopDeps {
       messages: ChatMessage[];
       maxTokens?: number;
       quotaContext?: Record<string, unknown>;
+      signal?: AbortSignal;
     }): Promise<{
       message: { content: string | null; tool_calls?: ToolCallLike[]; reasoning_content?: string };
       usage: { totalTokens: number };
     }>;
   };
+  /** Owner-initiated cancellation, forwarded to every model hop. */
+  signal?: AbortSignal;
   dispatcher: CallDeps['dispatcher'];
   scrubber: CallDeps['scrubber'];
   isEmergencyStopped: () => boolean;
@@ -159,6 +164,7 @@ export async function runToolLoop(
       messages,
       maxTokens: MAX_TOKENS_PER_HOP,
       quotaContext,
+      ...(deps.signal ? { signal: deps.signal } : {}),
     });
 
     // Seed the recovered call ids with task+step so they are stable per hop.
@@ -194,6 +200,7 @@ export async function runToolLoop(
         messages,
         maxTokens: MAX_TOKENS_PER_HOP * 2,
         quotaContext,
+        ...(deps.signal ? { signal: deps.signal } : {}),
       });
       hop = readHopResponse(raw, `${task.task_id}-s${step}-retry`);
     }
@@ -209,6 +216,7 @@ export async function runToolLoop(
     messages.push(assistantTurn(hop.content, hop.toolCalls, hop.reasoning));
 
     let suspended = false;
+    let parkedAsync = false;
     const resultPreviews: string[] = [];
     for (const call of hop.toolCalls) {
       const outcome = await executeToolCall({ dispatcher: deps.dispatcher, scrubber: deps.scrubber }, call, {
@@ -239,6 +247,7 @@ export async function runToolLoop(
 
       if (outcome.suspendTask) {
         suspended = true;
+        if (outcome.parkedAsync) parkedAsync = true;
         break;
       }
     }
@@ -257,7 +266,7 @@ export async function runToolLoop(
     );
 
     if (suspended) {
-      return { replyText, tokensUsed, suspended: true };
+      return { replyText, tokensUsed, suspended: true, ...(parkedAsync ? { parkedAsync: true } : {}) };
     }
   }
 

@@ -219,7 +219,10 @@ export class TaskExecutor {
     }
 
     const heartbeat = this.startHeartbeat(leaseId);
-    this.deps.activeAbortControllers.set(agent.agent_id, new AbortController());
+    // Held for the whole run so `POST /api/agents/:id/abort` can cancel the hop
+    // that is actually in flight, not just the rows describing it.
+    const abortController = new AbortController();
+    this.deps.activeAbortControllers.set(agent.agent_id, abortController);
 
     let nextState = 'IDLE';
     try {
@@ -249,10 +252,17 @@ export class TaskExecutor {
         bridgeColor: 'cyan',
       });
 
-      const outcome: LoopOutcome = await runAssembledLoop(this.assembly, task, agent);
+      const outcome: LoopOutcome = await runAssembledLoop(
+        this.assembly,
+        task,
+        agent,
+        abortController.signal,
+      );
 
       if (outcome.suspended) {
-        nextState = 'SUSPENDED_HUMAN_ASSIST';
+        // Two different parks: a person (short lease, captcha) or a background
+        // job (slot released, woken by ZONE_JOB_FINISHED).
+        nextState = outcome.parkedAsync ? 'WAITING_ASYNC' : 'SUSPENDED_HUMAN_ASSIST';
         return;
       }
       nextState = 'VERIFY_PENDING';
@@ -278,6 +288,14 @@ export class TaskExecutor {
           taskId: task.task_id,
           message: this.deps.scrubber.scrub(err.message).slice(0, 200),
         });
+        return;
+      }
+
+      // The owner cancelled this run. The abort route already closed the task and
+// released the lease, so parking it back in the queue would resurrect work the
+// owner just killed.
+      if (abortController.signal.aborted) {
+        nextState = 'IDLE';
         return;
       }
 

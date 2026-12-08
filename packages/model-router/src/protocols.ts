@@ -125,12 +125,16 @@ async function fetchJsonWithTimeout(params: {
   headers: Record<string, string>;
   body?: unknown;
   timeoutMs: number;
+  signal?: AbortSignal;
 }): Promise<Record<string, unknown>> {
+  // The caller's signal (owner hit abort) and the request timeout both have to
+  // be able to end this fetch. `AbortSignal.any` keeps whichever fires first.
+  const timeout = AbortSignal.timeout(params.timeoutMs);
   const response = await fetch(params.url, {
     method: params.method,
     headers: params.headers,
     body: params.body !== undefined ? JSON.stringify(params.body) : undefined,
-    signal: AbortSignal.timeout(params.timeoutMs),
+    signal: params.signal ? AbortSignal.any([timeout, params.signal]) : timeout,
   });
 
   const bodyText = await response.text();
@@ -174,6 +178,8 @@ export async function executeChatCompletion(params: {
   toolChoice?: ToolChoice;
   timeoutMs?: number;
   skipJitter?: boolean;
+  /** Owner-initiated cancellation; ends the HTTP request early. */
+  signal?: AbortSignal;
   semaphores: EndpointSemaphorePool;
   sleepFn?: SleepFn;
 }): Promise<ChatCompletionResponse> {
@@ -214,6 +220,7 @@ export async function executeChatCompletion(params: {
       headers: built.headers,
       body: built.body,
       timeoutMs: params.timeoutMs ?? 60_000,
+      ...(params.signal ? { signal: params.signal } : {}),
     });
     const parsed = parseChatResponse(params.endpoint.protocol_type, raw);
     const latencyMs = Math.max(1, Date.now() - startedAt);

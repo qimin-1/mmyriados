@@ -42,6 +42,7 @@ import {
 } from './tool-repo-tasks.js';
 import {
   claimReserveGrant,
+  parkTaskOnAsyncJob,
   resumeAgent,
   suspendedAgentIds,
   suspendTaskForHuman,
@@ -63,6 +64,12 @@ export interface ToolExecutionResult {
   readonly orbType?: OrbType;
   /** Set when the tool ended the turn (human assist, abort). */
   readonly suspendTask?: boolean;
+  /**
+   * Set together with `suspendTask` when the task is waiting on a background
+   * job rather than a person. The two park in different states (`WAITING_ASYNC`
+   * vs `SUSPENDED_HUMAN_ASSIST`) and only one of them has a timeout.
+   */
+  readonly parkedAsync?: boolean;
   /** Counts as a productive step for schedule backoff purposes. */
   readonly productive: boolean;
 }
@@ -256,6 +263,8 @@ export class AgentToolDispatcher {
         return this.grantReserveQuota(args, agent);
       case 'request_human_screen_assist':
         return this.requestHumanAssist(args, agent);
+      case 'register_async_job':
+        return this.registerAsyncJob(args, agent);
       case 'inspect_state_probe':
       case 'inspect_terminal_tail':
       case 'inspect_workspace_diff':
@@ -559,6 +568,34 @@ export class AgentToolDispatcher {
     return {
       content: `granted ${extraTokens} tokens to ${zoneId}; ${suspended.length} suspended agent(s) resumed`,
       orbType: 'TOOL_CALL',
+      productive: true,
+    };
+  }
+
+  /**
+   * Parks the task behind a long-running background job (spec §2.3 / §10.4).
+   *
+   * `WAITING_ASYNC` releases the interaction slot without waiting for a person:
+   * the job handle is recorded, the agent sleeps at zero token cost, and
+   * `ZONE_JOB_FINISHED` wakes it. The tool was declared and routed but had no
+   * handler, so the only way into that state was not reachable.
+   */
+  private async registerAsyncJob(
+    args: Record<string, unknown>,
+    agent: { agentId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    const jobRef = String(args['jobRef'] ?? '').trim();
+    if (!jobRef) {
+      return { content: 'ERROR: jobRef is required', productive: false };
+    }
+
+    await parkTaskOnAsyncJob(this.deps.pool, agent.taskId, agent.agentId, jobRef);
+
+    return {
+      content: `task parked on background job ${jobRef}; ZONE_JOB_FINISHED will wake it`,
+      orbType: 'TOOL_CALL',
+      suspendTask: true,
+      parkedAsync: true,
       productive: true,
     };
   }

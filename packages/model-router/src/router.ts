@@ -336,6 +336,7 @@ export class ModelRouter {
           tools: request.tools,
           toolChoice: request.toolChoice,
           timeoutMs: request.timeoutMs,
+          ...(request.signal ? { signal: request.signal } : {}),
           semaphores: this.semaphores,
           sleepFn: this.sleepFn,
         });
