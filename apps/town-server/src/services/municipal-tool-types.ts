@@ -30,6 +30,8 @@ export interface MunicipalDeps {
   readonly hmacSecret: string;
   readonly ownerTimezone: string;
   readonly scrubber: { scrub(input: string): string };
+  /** Vectorises a playbook card; absent means the card is stored without one. */
+  readonly embedText?: (text: string) => Promise<number[] | null>;
   /** Queues a foundry task. The entrypoint owns this; routes never see it. */
   readonly enqueueFoundryTask?: (input: {
     kind: 'FOUNDRY_WISH' | 'FOUNDRY_IMPORT_REPO';

@@ -95,14 +95,22 @@ async function runTool(
         };
       }
 
-      const result = await ingestExperienceCandidate(deps.pool, deps.sanitizer, {
-        scopeZoneId,
-        whenScenario,
-        pitfallWarning,
-        provenSolution,
-        isPinnedIronLaw: args['isPinnedIronLaw'] === true,
-        sourceTaskIds: agent.taskId ? [agent.taskId] : [],
-      });
+      const result = await ingestExperienceCandidate(
+        deps.pool,
+        deps.sanitizer,
+        {
+          scopeZoneId,
+          whenScenario,
+          pitfallWarning,
+          provenSolution,
+          isPinnedIronLaw: args['isPinnedIronLaw'] === true,
+          sourceTaskIds: agent.taskId ? [agent.taskId] : [],
+        },
+        {
+          scrubber: deps.scrubber,
+          ...(deps.embedText ? { embed: deps.embedText } : {}),
+        },
+      );
 
       // A flagged card is still stored, but parked — say which flags, because
       // whoever reads this line decides whether to rewrite it.

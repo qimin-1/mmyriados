@@ -122,6 +122,11 @@ export interface TaskExecutorDeps {
   };
   /** Abort controllers keyed by agent, so the abort route can cancel a live call. */
   activeAbortControllers: Map<string, AbortController>;
+  /** Long-term recall ports: without them `memories` is written and never read. */
+  memorySearch?: AssemblyDeps['memorySearch'];
+  embedQuery?: AssemblyDeps['embedQuery'];
+  activeEmbeddingDim?: number | null;
+  contextLimitFor?: AssemblyDeps['contextLimitFor'];
 }
 
 export class TaskExecutor {
@@ -140,6 +145,12 @@ export class TaskExecutor {
       publishVisual: (kind, frame) => deps.wsHub.publishVisual(kind, frame),
       publishAlert: (kind, frame) => deps.wsHub.publishAlert(kind, frame),
       ...(deps.ownerTimezone ? { ownerTimezone: deps.ownerTimezone } : {}),
+      ...(deps.memorySearch ? { memorySearch: deps.memorySearch } : {}),
+      ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}),
+      ...(deps.activeEmbeddingDim !== undefined
+        ? { activeEmbeddingDim: deps.activeEmbeddingDim }
+        : {}),
+      ...(deps.contextLimitFor ? { contextLimitFor: deps.contextLimitFor } : {}),
     };
   }
 

@@ -1,5 +1,5 @@
-import { createDbPool, runMigrations } from '@ai-town/kernel-core';
-import { seedMunicipalTown } from '@ai-town/municipal-zones';
+import { createDbPool, ensureActiveHalfvecIndexes, runMigrations } from '@ai-town/kernel-core';
+import { ingestExperienceCandidate, seedMunicipalTown } from '@ai-town/municipal-zones';
 import dotenv from 'dotenv';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,6 +21,7 @@ import { ScheduleTicker } from './services/schedule-ticker.js';
 import { DepotNotifier } from './services/depot-notifier.js';
 import { MaintenanceTicker } from './services/maintenance-ticker.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
+import { contextLimitFor } from './services/task-executor-repo.js';
 
 export * from './app.js';
 export * from './auth-hook.js';
@@ -41,6 +42,39 @@ async function main(): Promise<void> {
   });
 
   await seedMunicipalTown(pool, ctx.configStore);
+
+  /*
+   * Vector search needs an expression index that the base migration cannot
+   * declare, because the dimension is unknown until an embedding model exists.
+   * `ensureActiveHalfvecIndexes` was written for this and only ever called from
+   * a test, so a configured embedding model still meant full-table scans.
+   *
+   * Dimension source: `embedding.active_dimension` when set, otherwise the
+   * largest enabled EMBEDDING model's declared `embedding_dim`.
+   */
+  let activeEmbeddingDim: number | null = null;
+  try {
+    const configured = await ctx.configStore.getValue('embedding.active_dimension').catch(() => null);
+    if (typeof configured === 'number' && Number.isInteger(configured)) {
+      activeEmbeddingDim = configured;
+    } else {
+      const res = await pool.query<{ dim: string | number | null }>(
+        "SELECT MAX(embedding_dim) AS dim FROM api_models WHERE enabled = TRUE AND model_kind = 'EMBEDDING' AND embedding_dim BETWEEN 256 AND 4000",
+      );
+      const dim = Number(res.rows[0]?.dim ?? 0);
+      activeEmbeddingDim = dim >= 256 ? dim : null;
+    }
+    if (activeEmbeddingDim !== null) {
+      await ensureActiveHalfvecIndexes(pool, activeEmbeddingDim);
+    }
+  } catch (err) {
+    activeEmbeddingDim = null;
+    ctx.wsHub.publishAlert('TOAST_WARNING', {
+      reason:
+        'halfvec index setup failed, retrieval stays trigram-only: ' +
+        (err instanceof Error ? err.message : String(err)).slice(0, 200),
+    });
+  }
 
   // pi is installed into the foundry runtime sandbox, not the repo deps.
   const foundryPiCliPath = path.join(
@@ -151,6 +185,7 @@ async function main(): Promise<void> {
       modelRouter: ctx.modelRouter,
       gateway: ctx.gateway,
       hmacSecret: ctx.hmacSecret,
+      embedText: ctx.embedQuery,
       ownerTimezone: String(
         await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
       ),
@@ -191,6 +226,10 @@ async function main(): Promise<void> {
     scrubber: ctx.scrubber,
     isEmergencyStopped: () => ctx.emergencyStopped,
     activeAbortControllers,
+    memorySearch: ctx.memorySearch,
+    embedQuery: ctx.embedQuery,
+    activeEmbeddingDim,
+    contextLimitFor: (agentId: string) => contextLimitFor(pool, agentId),
     ownerTimezone: String(
       await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
     ),
@@ -371,6 +410,29 @@ async function main(): Promise<void> {
     selfHeal: async (taskId: string) => {
       await ctx.selfHealing.heal(taskId);
     },
+    /**
+     * Rejection → sanitized card. The port existed on the runner but was never
+     * supplied, so every rejection reason was thrown away.
+     */
+    ingestPlaybook: async (input: {
+      zoneId: string;
+      whenScenario: string;
+      pitfallWarning: string;
+      provenSolution: string;
+      confidenceScore: number;
+    }) =>
+      ingestExperienceCandidate(
+        ctx.pool,
+        ctx.sanitizer,
+        {
+          scopeZoneId: input.zoneId,
+          whenScenario: input.whenScenario,
+          pitfallWarning: input.pitfallWarning,
+          provenSolution: input.provenSolution,
+          confidenceScore: input.confidenceScore,
+        },
+        { scrubber: ctx.scrubber, embed: ctx.embedQuery },
+      ),
     requeueForRework: async ({ taskId, zoneId, agentId }) => {
       await pool.query("UPDATE tasks SET status = 'QUEUED' WHERE task_id = $1", [taskId]);
       await pool.query(

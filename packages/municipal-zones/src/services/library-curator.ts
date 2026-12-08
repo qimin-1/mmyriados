@@ -65,15 +65,30 @@ function clampFieldToTokens(text: string, maxTokens: number): string {
 /**
  * Sanitize an experience candidate through `PlaybookSanitizer`, enforce the 180-token card cap,
  * and persist it into `experience_playbooks`.
+ *
+ * Optional ports:
+ *   * `scrubber` — strips credential fragments before the card is stored. Only
+ *     the sanitizer used to run, and its rules cover injection beacons, not
+ *     `sk-…` / DSN strings, so a key could land in the table verbatim.
+ *   * `embed` — writes `embedding` / `embedding_dim`, without which the vector
+ *     branch of retrieval has no candidates at all.
+ *   * `initialConfidence` — the spec's 0.70 factory value, configurable.
  */
 export async function ingestExperienceCandidate(
   pool: Pool,
   sanitizer: PlaybookSanitizer,
   input: IngestExperienceCandidateInput,
+  ports: {
+    scrubber?: { scrub(text: string): string };
+    embed?: (text: string) => Promise<number[] | null>;
+    initialConfidence?: number;
+  } = {},
 ): Promise<IngestExperienceResult> {
-  const sWhen = sanitizer.sanitize(input.whenScenario);
-  const sWarn = sanitizer.sanitize(input.pitfallWarning);
-  const sSol = sanitizer.sanitize(input.provenSolution);
+  const scrub = (text: string): string => (ports.scrubber ? ports.scrubber.scrub(text) : text);
+
+  const sWhen = sanitizer.sanitize(scrub(input.whenScenario));
+  const sWarn = sanitizer.sanitize(scrub(input.pitfallWarning));
+  const sSol = sanitizer.sanitize(scrub(input.provenSolution));
 
   const flags = Array.from(new Set([...sWhen.flags, ...sWarn.flags, ...sSol.flags]));
   const safe = flags.length === 0;
@@ -90,12 +105,16 @@ export async function ingestExperienceCandidate(
 
   const totalTokens = estimateTokens(`${whenText}\n${warnText}\n${solText}`);
   const status = safe || input.forceActiveAfterSanitize ? 'ACTIVE' : 'NEEDS_REVIEW';
-  const confidence = input.confidenceScore ?? 0.7;
+  const confidence = input.confidenceScore ?? ports.initialConfidence ?? 0.7;
+
+  const vector = ports.embed
+    ? await ports.embed(`${whenText}\n${warnText}`).catch(() => null)
+    : null;
 
   const res = await pool.query<Record<string, unknown>>(
     `INSERT INTO experience_playbooks
-       (scope_zone_id, when_scenario, pitfall_warning, proven_solution, confidence_score, is_pinned_iron_law, status, source_task_ids)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid[])
+       (scope_zone_id, when_scenario, pitfall_warning, proven_solution, confidence_score, is_pinned_iron_law, status, source_task_ids, embedding, embedding_dim)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid[], $9::vector, $10)
      RETURNING *`,
     [
       input.scopeZoneId,
@@ -106,6 +125,8 @@ export async function ingestExperienceCandidate(
       input.isPinnedIronLaw ?? false,
       status,
       [...(input.sourceTaskIds ?? [])],
+      vector ? JSON.stringify(vector) : null,
+      vector ? vector.length : null,
     ],
   );
 

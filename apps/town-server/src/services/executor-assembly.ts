@@ -10,7 +10,7 @@ import type { Pool } from 'pg';
 import { getMunicipalZone } from '@ai-town/municipal-zones';
 
 import type { AgentToolDispatcher } from './agent-tool-dispatcher.js';
-import { buildStepContext } from './executor-context.js';
+import { buildStepContext, type ContextInput } from './executor-context.js';
 import { runToolLoop, type LoopDeps } from './executor-loop.js';
 import { settleFromLoop } from './executor-settle-from-loop.js';
 import { extractZoneTools } from './task-executor-support.js';
@@ -28,6 +28,12 @@ export interface AssemblyDeps {
   publishVisual: LoopDeps['publishVisual'];
   publishAlert: (kind: string, frame: Record<string, unknown>) => void;
   ownerTimezone?: string;
+  /** Long-term recall: memories written by settle are read back before a step. */
+  memorySearch?: ContextInput['memorySearch'];
+  embedQuery?: ContextInput['embedQuery'];
+  activeEmbeddingDim?: number | null;
+  /** Real model window for this agent, resolved per step. */
+  contextLimitFor?: (agentId: string) => Promise<number>;
 }
 
 /** Builds the loop dependency object for one task/agent pair. */
@@ -49,11 +55,19 @@ export function assembleLoopDeps(
       const plugin = getMunicipalZone(zoneId);
       return plugin ? extractZoneTools({ tools: plugin.tools }) : declared;
     },
-    loadContext: async (input) =>
-      buildStepContext({
+    loadContext: async (input) => {
+      const physical = await deps.contextLimitFor?.(input.agentId).catch(() => null);
+      return buildStepContext({
         ...input,
         pool: deps.pool,
-      }),
+        ...(deps.memorySearch ? { memorySearch: deps.memorySearch } : {}),
+        ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}),
+        ...(deps.activeEmbeddingDim !== undefined
+          ? { activeEmbeddingDim: deps.activeEmbeddingDim }
+          : {}),
+        ...(physical ? { physicalContextLimit: physical } : {}),
+      });
+    },
     modelRouter: deps.modelRouter,
     dispatcher: deps.dispatcher,
     scrubber: deps.scrubber,

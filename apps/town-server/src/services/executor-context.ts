@@ -23,6 +23,7 @@ import {
 } from './task-executor-repo.js';
 import {
   defaultRolePrompt,
+  memoryNamespaceFor,
   normalizeDirectives,
   rolePromptKey,
   stepIdempotencyKey,
@@ -38,6 +39,22 @@ export interface StepContext {
 /** Physical context window assumed when the endpoint does not declare one. */
 const DEFAULT_PHYSICAL_CONTEXT_LIMIT = 128_000;
 
+/** Long-term memories pulled into slot 6 per step. */
+const MEMORY_RECALL_LIMIT = 5;
+
+export interface MemoryRecallPort {
+  searchMemories(input: {
+    namespace: string;
+    queryText: string;
+    activeEmbeddingDim: number | null;
+    queryEmbedding?: readonly number[] | null;
+    limit?: number;
+  }): Promise<{
+    mode: string;
+    results: ReadonlyArray<{ category: string; content: string; score: number }>;
+  }>;
+}
+
 export interface ContextInput {
   readonly pool: Pool;
   readonly agentId: string;
@@ -48,6 +65,13 @@ export interface ContextInput {
   /** Tools already in model shape (kernel + zone, already converted). */
   readonly tools: readonly ToolDefinition[];
   readonly ownerTimezone?: string;
+  /** Long-term memory retrieval; absent means "no recall this step". */
+  readonly memorySearch?: MemoryRecallPort;
+  /** Vectorises the query with the model that vectorised the facts. */
+  readonly embedQuery?: (text: string) => Promise<number[] | null>;
+  readonly activeEmbeddingDim?: number | null;
+  /** Real model window; the assembler clamps this against the role ceiling. */
+  readonly physicalContextLimit?: number;
 }
 
 export async function buildStepContext(input: ContextInput): Promise<StepContext> {
@@ -77,7 +101,7 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
 
   const assembled = assembleAgentContext({
     role: input.role as AgentRole,
-    physicalContextLimit: DEFAULT_PHYSICAL_CONTEXT_LIMIT,
+    physicalContextLimit: input.physicalContextLimit ?? DEFAULT_PHYSICAL_CONTEXT_LIMIT,
     tools: modelToolsToZoneTools(input.tools),
     rolePromptText: roleText,
     coreMemoryBlocks: memoryBlocks,
@@ -99,10 +123,54 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
     ).catch(() => undefined);
   }
 
+  const memories = await recallMemories(input);
+  const messages = [...assembled.systemPromptMessages];
+  if (memories.length > 0) {
+    messages.push(['[LONG_TERM_MEMORY]', ...memories].join('\n'));
+  }
+
   return {
-    systemPromptMessages: assembled.systemPromptMessages,
+    systemPromptMessages: messages,
     injectedPlaybookIds: assembled.injectedPlaybookIds,
   };
+}
+
+/**
+ * Pulls the agent's own long-term memories plus the public knowledge base.
+ *
+ * Every settle already spent a model call writing `memories`; nothing ever read
+ * them back, so the table grew without ever changing a prompt. The block goes at
+ * the end of the system messages (slot 6 tail) so slot 1 stays byte-stable and
+ * the prefix cache still hits.
+ */
+async function recallMemories(input: ContextInput): Promise<string[]> {
+  if (!input.memorySearch) return [];
+
+  const namespace = memoryNamespaceFor(input.agentId, input.role, input.zoneId);
+  const namespaces = namespace === 'kb:public' ? [namespace] : [namespace, 'kb:public'];
+  const queryText = input.objective.slice(0, 400);
+  const queryEmbedding = input.embedQuery
+    ? await input.embedQuery(queryText).catch(() => null)
+    : null;
+
+  const lines: string[] = [];
+  for (const ns of namespaces) {
+    const res = await input.memorySearch
+      .searchMemories({
+        namespace: ns,
+        queryText,
+        activeEmbeddingDim: input.activeEmbeddingDim ?? null,
+        ...(queryEmbedding ? { queryEmbedding } : {}),
+        limit: MEMORY_RECALL_LIMIT,
+      })
+      .catch(() => null);
+    if (!res) continue;
+    for (const hit of res.results) {
+      lines.push(`- [${hit.category}] ${hit.content}`);
+    }
+  }
+
+  return lines.slice(0, MEMORY_RECALL_LIMIT * 2);
 }
 
 /** Reads the role master prompt from the templates table, with a fallback. */

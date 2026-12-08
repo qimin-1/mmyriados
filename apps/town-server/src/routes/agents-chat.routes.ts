@@ -606,17 +606,22 @@ export function registerAgentsChatRoutes(
 
       if (!alreadyLearned) {
         // Best-effort: a failed card write must not fail the directive itself.
-        void ingestExperienceCandidate(ctx.pool, ctx.sanitizer, {
-        scopeZoneId: String(agent['current_zone_id'] ?? 'zone.citadel'),
-        ...draftCorrectionCard(scrubbedInput, {
-          agentRole: String(agent['role']),
-          zoneId: String(agent['current_zone_id'] ?? 'zone.citadel'),
-        }),
-        // Drafted from the message text alone, so it needs a human (or a later
-        // model pass) to sharpen — never auto-trusted as an iron law.
-        confidenceScore: 0.5,
-        sourceTaskIds: [],
-        }).catch((err: unknown) => {
+        void ingestExperienceCandidate(
+          ctx.pool,
+          ctx.sanitizer,
+          {
+            scopeZoneId: String(agent['current_zone_id'] ?? 'zone.citadel'),
+            ...draftCorrectionCard(scrubbedInput, {
+              agentRole: String(agent['role']),
+              zoneId: String(agent['current_zone_id'] ?? 'zone.citadel'),
+            }),
+            // Drafted from the message text alone, so it needs a human (or a later
+            // model pass) to sharpen — never auto-trusted as an iron law.
+            confidenceScore: 0.5,
+            sourceTaskIds: [],
+          },
+          { scrubber: ctx.scrubber, embed: ctx.embedQuery },
+        ).catch((err: unknown) => {
           request.log.warn(
             { agentId: id, reason: err instanceof Error ? err.message : String(err) },
             'correction card ingest failed',

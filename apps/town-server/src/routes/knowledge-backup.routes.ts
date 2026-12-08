@@ -93,7 +93,12 @@ export function registerKnowledgeBackupRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
-    const result = await ingestExperienceCandidate(ctx.pool, ctx.sanitizer, parsed.data);
+    const result = await ingestExperienceCandidate(
+      ctx.pool,
+      ctx.sanitizer,
+      parsed.data,
+      { scrubber: ctx.scrubber, embed: ctx.embedQuery },
+    );
     return reply.code(201).send(result);
   });
 

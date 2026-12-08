@@ -52,6 +52,32 @@ export async function zoneStatus(pool: Pool, zoneId: string): Promise<string | n
   return res.rows[0] ? String(res.rows[0]['runtime_status']) : null;
 }
 
+/**
+ * The real context window for an agent's next call.
+ *
+ * The assembler used to be handed a constant 128 000, which clamped the spec's
+ * 500K (worker) / 1M (manager) ceilings to a fifth of their budget and made the
+ * 85% compaction threshold fire at ~109K. Resolution order: the agent's pinned
+ * model, then the largest enabled chat model, then the old constant as a floor.
+ */
+export async function contextLimitFor(pool: Pool, agentId: string): Promise<number> {
+  const res = await pool.query<{ lim: string | number }>(
+    `SELECT COALESCE(
+       (SELECT COALESCE(am.override_context_window, am.physical_context_limit)
+          FROM api_models am
+         WHERE am.model_id = a.preferred_model_id AND am.enabled = TRUE),
+       (SELECT MAX(COALESCE(am.override_context_window, am.physical_context_limit))
+          FROM api_models am
+         WHERE am.enabled = TRUE AND am.model_kind = 'CHAT'),
+       128000
+     )::int AS lim
+       FROM agents a
+      WHERE a.agent_id = $1`,
+    [agentId],
+  );
+  return Number(res.rows[0]?.lim ?? 128_000);
+}
+
 export async function parkTaskAtDoor(pool: Pool, taskId: string): Promise<void> {
   await pool.query('UPDATE tasks SET status = $2 WHERE task_id = $1', [taskId, 'QUEUED']);
 }

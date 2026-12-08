@@ -56,6 +56,8 @@ export interface TownServerContext {
   readonly gateway: ZoneGatewayService;
   readonly depot: DepotService;
   readonly memorySearch: MemorySearchService;
+  /** Vectorises a retrieval query with the same model that vectorised the facts. */
+  readonly embedQuery: (text: string) => Promise<number[] | null>;
   readonly factExtractor: NativeFactExtractor;
   readonly proxyTokenRegistry: InternalProxyTokenRegistry;
   readonly imNotifier: ImNotifier;
@@ -263,6 +265,25 @@ export async function createTownServerContext(
   });
 
   const memorySearch = new MemorySearchService(pool);
+
+  /*
+   * One embedding entry point, used for both directions: facts are vectorised on
+   * write and the task objective is vectorised on read. Retrieval existed but
+   * had no caller, so a `HYBRID_RRF` query could never be built — and without a
+   * query vector `searchMemories` silently degrades to trigram-only.
+   */
+  const embedSystemText = async (text: string): Promise<number[] | null> => {
+    const res = await modelRouter.createEmbedding({
+      input: [text],
+      quotaContext: { isSystemOverhead: true, zoneId: 'zone.library' },
+    });
+    if (!res || !Array.isArray(res.embeddings) || res.embeddings.length === 0) {
+      return null;
+    }
+    const vector = res.embeddings[0];
+    return Array.isArray(vector) && vector.length > 0 ? vector : null;
+  };
+
   const factExtractor = new NativeFactExtractor({
     pool,
     llm: {
@@ -295,17 +316,7 @@ export async function createTownServerContext(
      * which the extractor treats as "store without a vector" — that is the
      * documented TRGM_ONLY_FALLBACK state, not an error.
      */
-    embed: async (text: string) => {
-      const res = await modelRouter.createEmbedding({
-        input: [text],
-        quotaContext: { isSystemOverhead: true, zoneId: 'zone.library' },
-      });
-      if (!res || !Array.isArray(res.embeddings) || res.embeddings.length === 0) {
-        return null;
-      }
-      const vector = res.embeddings[0];
-      return Array.isArray(vector) && vector.length > 0 ? vector : null;
-    },
+    embed: embedSystemText,
   });
 
   const proxyTokenRegistry = new InternalProxyTokenRegistry();
@@ -339,6 +350,7 @@ export async function createTownServerContext(
     gateway,
     depot,
     memorySearch,
+    embedQuery: embedSystemText,
     factExtractor,
     proxyTokenRegistry,
     imNotifier,
