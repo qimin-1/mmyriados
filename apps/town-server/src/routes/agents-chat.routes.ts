@@ -389,7 +389,32 @@ export function registerAgentsChatRoutes(
             });
           },
         });
-        if (streamed.text) replyText = streamedText;
+        request.log.info(
+          {
+            agentId: id,
+            streamedTextLen: streamedText.length,
+            streamTextLen: typeof streamed.text === 'string' ? streamed.text.length : -1,
+            reasoningChars,
+            tokens: streamed.usage.totalTokens,
+          },
+          'sidestream result',
+        );
+        /*
+         * Trust the accumulated deltas, not `streamed.text`.
+         *
+         * The stream helper reports `.text` from its own buffer while the deltas
+         * arrive through `onDelta`; when the two disagree the reply was dropped
+         * and `replyText` silently kept its initial value — the status snapshot.
+         * That is exactly the "it only ever answers with its status" symptom, and
+         * it survived the prompt rewrite because the prompt was never reached:
+         * tokens were billed, the text was thrown away, and the snapshot string
+         * was stored as the answer.
+         */
+        if (streamedText.trim().length > 0) {
+          replyText = streamedText;
+        } else if (streamed.text.trim().length > 0) {
+          replyText = ctx.scrubber.scrub(streamed.text);
+        }
         tokensUsed = streamed.usage.totalTokens;
       } catch (streamErr) {
         // Streaming is the preferred transport, not a requirement: log the

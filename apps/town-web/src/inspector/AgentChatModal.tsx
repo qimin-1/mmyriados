@@ -25,6 +25,20 @@ import { useTownStore } from '../store/townStore';
 import type { AgentChatMessage } from '../types/town';
 
 /**
+ * The prompt_templates key for a role's master prompt.
+ *
+ * The server stores these as `role:` + the raw role enum (`role:MAYOR`), which
+ * is what `rolePromptKey` in the executor does and what the seed data writes.
+ * This file used to build the key itself as `role.` + lowercased role
+ * (`role.mayor`), so the editor's read always came back empty and saving
+ * inserted a second, never-read row under the wrong key. One function, one
+ * convention, matching the server.
+ */
+function rolePromptKey(role: string): string {
+  return `role:${role}`;
+}
+
+/**
  * Safe Markdown renderer that never injects raw HTML and strictly blocks
  * external image beacons `![...](http...)` per Section 8.1 Rule 7.
  */
@@ -170,7 +184,7 @@ export function AgentChatModal() {
   // Load prompt template on prompt tab
   useEffect(() => {
     if (tab !== 'prompt' || !agent || promptLoadedFor === agent.agent_id) return;
-    const key = `role.${agent.role.toLowerCase()}`;
+    const key = rolePromptKey(agent.role);
     void townApi
       .getPrompt(key)
       .then((res) => {
@@ -259,7 +273,7 @@ export function AgentChatModal() {
   };
 
   const handleSavePrompt = async () => {
-    const key = `role.${agent.role.toLowerCase()}`;
+    const key = rolePromptKey(agent.role);
     try {
       await townApi.updatePrompt(key, promptText);
       addToast({ title: '提示词已热更新', message: `${agent.display_name} 下步立即生效`, level: 'info' });

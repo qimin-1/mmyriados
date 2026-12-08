@@ -242,6 +242,35 @@ export async function seedMunicipalTown(
     );
   }
 
+  /*
+   * Provision the standing core-memory slots for management agents (spec §3.1).
+   *
+   * `core_memory_append` / `core_memory_replace` have always existed, but
+   * nothing ever created the rows they write into, and the three block names the
+   * spec names (`owner_preferences`, `domain_playbook`, `active_focus`) appeared
+   * nowhere in the codebase. An agent therefore had no standing slots to fill and
+   * the table stayed empty, which is what the live database showed: 48 memories,
+   * zero core blocks.
+   *
+   * Seeded empty on purpose. The content is the agent's own to write — pre-filled
+   * text would put words in its mouth. `ON CONFLICT DO NOTHING` means re-seeding
+   * never overwrites what an agent has since written.
+   */
+  const managementRoles = new Set(['MAYOR', 'MINISTRY_DIRECTOR', 'ZONE_MANAGER']);
+  const coreMemoryBlocks = ['owner_preferences', 'domain_playbook', 'active_focus'];
+
+  for (const agent of CORE_RESIDENT_AGENTS) {
+    if (!managementRoles.has(agent.role)) continue;
+    for (const blockLabel of coreMemoryBlocks) {
+      await pool.query(
+        `INSERT INTO agent_core_memory_blocks (agent_id, block_label, block_content, max_tokens)
+         VALUES ($1, $2, '', 1500)
+         ON CONFLICT (agent_id, block_label) DO NOTHING`,
+        [agent.agentId, blockLabel],
+      );
+    }
+  }
+
   const nexus = new NexusGraphService();
   for (const zone of MUNICIPAL_ZONES) {
     await nexus.upsertNode(pool, {
