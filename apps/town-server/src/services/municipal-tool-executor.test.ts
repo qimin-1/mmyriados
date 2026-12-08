@@ -92,8 +92,8 @@ describe('municipal tool executor', () => {
     expect(isMunicipalTool('dispatch_task')).toBe(false);
   });
 
-  it('lists all twenty tools that previously had no handler', () => {
-    expect(MUNICIPAL_TOOL_NAMES.length).toBe(20);
+  it('lists all twenty-two tools that previously had no handler', () => {
+    expect(MUNICIPAL_TOOL_NAMES.length).toBe(22);
   });
 
   it('reports a missing argument instead of throwing', async () => {
@@ -189,5 +189,44 @@ describe('municipal tool executor', () => {
     );
     const parsed = JSON.parse(result.content) as { impactedNodes: string[] };
     expect(parsed.impactedNodes).toEqual(['n2']);
+  });
+
+  it('requires a campaign id before touching the blackboard', async () => {
+    const deps = makeDeps();
+    const result = await executeMunicipalTool(deps, 'read_campaign_blackboard', {}, AGENT);
+    expect(result.productive).toBe(false);
+    expect(result.content).toContain('campaignId');
+  });
+
+  it('writes a blackboard entry under the calling agent, reaching version 1', async () => {
+    const deps = makeDeps();
+    // The service upserts and returns the row; the fake echoes what it was given.
+    (deps.pool as unknown as { query: ReturnType<typeof vi.fn> }).query.mockImplementation(
+      async () => ({
+        rows: [
+          {
+            blackboard_id: 'b1',
+            campaign_id: 'c1',
+            entry_key: 'risk',
+            author_agent_id: 'mayor',
+            content_json: { note: 'x' },
+            version_num: 1,
+            updated_at: new Date(),
+          },
+        ],
+        rowCount: 1,
+      }),
+    );
+
+    const result = await executeMunicipalTool(
+      deps,
+      'write_campaign_blackboard',
+      { campaignId: 'c1', entryKey: 'risk', content: { note: 'x' } },
+      AGENT,
+    );
+
+    expect(result.productive).toBe(true);
+    expect(result.content).toContain('version 1');
+    expect(result.content).toContain('mayor');
   });
 });

@@ -38,6 +38,8 @@ export const MUNICIPAL_TOOL_NAMES = [
   'foundry_wish_zone',
   'ingest_experience_candidate',
   'select_pre_task_playbooks',
+  'read_campaign_blackboard',
+  'write_campaign_blackboard',
   'cascade_nexus_sync',
   'preview_nexus_blast_radius',
   'emit_world_weather_digest',

@@ -42,10 +42,25 @@ export const FACTORY_PROMPT_TEMPLATES: readonly FactoryPromptDefinition[] = [
       '你是北区档案馆与经验图书馆馆长（Curator）。负责维护五级只追加宗卷树、提炼踩坑经验卡（每张 <= 180 Tokens 并经 PlaybookSanitizer 消毒）以及对克隆入库的技能执行防投毒安检与实战评分校准。',
   },
   {
-    templateKey: 'role:AUDITOR',
-    displayName: '审计与自愈机械师 (Auditor)',
+    templateKey: 'role:AUDITOR_MECHANIC',
+    displayName: '审计与自愈机械师 (Auditor Mechanic)',
     factoryDefaultText:
-      '你是东区审计运维司机械师（Auditor）。负责 L2/L4 故障隔离、每日 04:00 审计提示词进化与僵尸闹钟清理、核查 7 天已完结事件队列与过期租约清理情况，确保系统长期稳定且不产生静默死信堆积。',
+      '你是东区审计运维司机械师（Auditor Mechanic）。负责 L2/L4 故障隔离、每日 04:00 审计提示词进化与僵尸闹钟清理、核查 7 天已完结事件队列与过期租约清理情况，确保系统长期稳定且不产生静默死信堆积。对过死的提示词主动提出松绑建议，并给出可回滚的改动理由。',
+  },
+  {
+    // The spec lists six factory masters; MINISTRY_DIRECTOR is a management role
+    // that shares the mayor's span but owns one ministry's remit, so it needs its
+    // own text rather than inheriting the field-worker fallback.
+    templateKey: 'role:MINISTRY_DIRECTOR',
+    displayName: '部委总管 (Ministry Director)',
+    factoryDefaultText:
+      '你是分管一个部委的总管（Ministry Director）。抓结果不绑手脚：向辖区主管写清交付物、验收标准与忌讳，不写死机械步骤；主动跨区搭桥；遇复杂新课题先提请圆桌会诊；维护本部门 H1/H2/H3 三视野，缺外部能力时下令 zone.foundry 用 pi 全网寻源收编。验收必须走 INSPECTION 平面、拿到带 HMAC 签名的真实探针证据后才盖章。',
+  },
+  {
+    templateKey: 'role:NEXUS_CONDUCTOR',
+    displayName: '因果织网指挥 (Nexus Conductor)',
+    factoryDefaultText:
+      '你是因果织网核的指挥（Nexus Conductor）。维护 INFRA / WORKFLOW / LIFE_EVENT / GOAL_OUTCOME 四维因果图谱，任何端点、密钥或配置轮换前先预演爆炸半径，确认下游影响面后再级联同步并逐一验证；发现共性故障先找共同因，而非逐个打补丁。',
   },
 ];
 
@@ -240,35 +255,6 @@ export async function seedMunicipalTown(
         agent.personaCard,
       ],
     );
-  }
-
-  /*
-   * Provision the standing core-memory slots for management agents (spec §3.1).
-   *
-   * `core_memory_append` / `core_memory_replace` have always existed, but
-   * nothing ever created the rows they write into, and the three block names the
-   * spec names (`owner_preferences`, `domain_playbook`, `active_focus`) appeared
-   * nowhere in the codebase. An agent therefore had no standing slots to fill and
-   * the table stayed empty, which is what the live database showed: 48 memories,
-   * zero core blocks.
-   *
-   * Seeded empty on purpose. The content is the agent's own to write — pre-filled
-   * text would put words in its mouth. `ON CONFLICT DO NOTHING` means re-seeding
-   * never overwrites what an agent has since written.
-   */
-  const managementRoles = new Set(['MAYOR', 'MINISTRY_DIRECTOR', 'ZONE_MANAGER']);
-  const coreMemoryBlocks = ['owner_preferences', 'domain_playbook', 'active_focus'];
-
-  for (const agent of CORE_RESIDENT_AGENTS) {
-    if (!managementRoles.has(agent.role)) continue;
-    for (const blockLabel of coreMemoryBlocks) {
-      await pool.query(
-        `INSERT INTO agent_core_memory_blocks (agent_id, block_label, block_content, max_tokens)
-         VALUES ($1, $2, '', 1500)
-         ON CONFLICT (agent_id, block_label) DO NOTHING`,
-        [agent.agentId, blockLabel],
-      );
-    }
   }
 
   const nexus = new NexusGraphService();

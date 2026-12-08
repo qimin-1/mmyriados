@@ -16,6 +16,7 @@ import {
   upsertLifeConciergeItem,
 } from '@ai-town/municipal-zones';
 import {
+  CampaignBlackboardService,
   StrategicHorizonService,
   TidalCloneService,
   WarRoomService,
@@ -39,6 +40,8 @@ export type ZonedToolName =
   | 'update_town_config'
   | 'foundry_import_repo'
   | 'foundry_wish_zone'
+  | 'read_campaign_blackboard'
+  | 'write_campaign_blackboard'
   | 'cascade_nexus_sync'
   | 'preview_nexus_blast_radius'
   | 'emit_world_weather_digest'
@@ -74,6 +77,10 @@ export async function handleZonedTool(
     case 'foundry_import_repo':
     case 'foundry_wish_zone':
       return enqueueFoundry(deps, toolName, args);
+    case 'read_campaign_blackboard':
+      return readBlackboard(deps, args);
+    case 'write_campaign_blackboard':
+      return writeBlackboard(deps, args, agent);
     case 'cascade_nexus_sync':
       return cascadeNexus(deps, args);
     case 'preview_nexus_blast_radius':
@@ -411,6 +418,65 @@ async function enqueueFoundry(
   });
   return {
     content: `repo import queued as task ${taskId}`,
+    orbType: 'TOOL_CALL',
+    productive: true,
+  };
+}
+
+async function readBlackboard(
+  deps: MunicipalDeps,
+  args: Record<string, unknown>,
+): Promise<MunicipalToolResult> {
+  const campaignId = String(args['campaignId'] ?? '');
+  if (!campaignId) return { content: 'ERROR: campaignId is required', productive: false };
+
+  const board = new CampaignBlackboardService();
+  const entryKey = args['entryKey'] ? String(args['entryKey']) : '';
+
+  if (entryKey.length > 0) {
+    const entry = await board.getEntry(deps.pool, campaignId, entryKey);
+    return {
+      content: entry === null ? `no entry "${entryKey}" on this campaign` : JSON.stringify(entry),
+      orbType: 'INSPECTION',
+      productive: false,
+    };
+  }
+
+  const entries = await board.readBoard(deps.pool, campaignId);
+  return {
+    content: JSON.stringify(entries),
+    orbType: 'INSPECTION',
+    productive: false,
+  };
+}
+
+async function writeBlackboard(
+  deps: MunicipalDeps,
+  args: Record<string, unknown>,
+  agent: MunicipalAgent,
+): Promise<MunicipalToolResult> {
+  const campaignId = String(args['campaignId'] ?? '');
+  const entryKey = String(args['entryKey'] ?? '');
+  const content = args['content'];
+  if (!campaignId || !entryKey || content === undefined) {
+    return {
+      content: 'ERROR: campaignId, entryKey and content are required',
+      productive: false,
+    };
+  }
+
+  const board = new CampaignBlackboardService();
+  const entry = await board.upsertEntry(deps.pool, {
+    campaignId,
+    entryKey,
+    authorAgentId: agent.agentId,
+    content: content as Record<string, unknown>,
+  });
+
+  return {
+    content:
+      `blackboard entry "${entryKey}" on campaign ${campaignId} is now at version ` +
+      `${entry.versionNum} (author ${entry.authorAgentId})`,
     orbType: 'TOOL_CALL',
     productive: true,
   };

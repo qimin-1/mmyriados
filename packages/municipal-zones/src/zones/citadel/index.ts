@@ -256,5 +256,31 @@ export const citadelZone: MunicipalZonePlugin = {
         required: ['scopeType', 'scopeId', 'ownerAgentId'],
       },
     },
+    {
+      name: 'read_campaign_blackboard',
+      description:
+        'Read the shared campaign blackboard so cross-zone agents work from one set of facts.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          campaignId: { type: 'string' },
+          entryKey: { type: 'string' },
+        },
+        required: ['campaignId'],
+      },
+    },
+    {
+      name: 'write_campaign_blackboard',
+      description: 'Write one keyed fact onto the shared campaign blackboard.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          campaignId: { type: 'string' },
+          entryKey: { type: 'string' },
+          content: { type: 'object' },
+        },
+        required: ['campaignId', 'entryKey', 'content'],
+      },
+    },
   ],
 };

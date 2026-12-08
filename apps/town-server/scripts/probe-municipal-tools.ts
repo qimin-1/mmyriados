@@ -143,7 +143,38 @@ const scanned = await executeMunicipalTool(
 );
 record('quarantine_scan_skill', scanned.productive, scanned.content.slice(0, 120));
 
-// 7. Missing arguments come back as a clean refusal.
+// 7. The campaign blackboard round-trips through a real row and bumps version.
+const campaignRow = await pool.query(
+  'SELECT campaign_id FROM campaigns ORDER BY created_at ASC LIMIT 1',
+);
+const campaignId = String(campaignRow.rows[0]?.['campaign_id'] ?? '');
+if (campaignId.length > 0) {
+  const first = await executeMunicipalTool(
+    deps,
+    'write_campaign_blackboard',
+    { campaignId, entryKey: 'probe-key', content: { note: 'first' } },
+    agent,
+  );
+  const second = await executeMunicipalTool(
+    deps,
+    'write_campaign_blackboard',
+    { campaignId, entryKey: 'probe-key', content: { note: 'second' } },
+    agent,
+  );
+  record(
+    'write_campaign_blackboard',
+    first.productive && second.content.includes('version 2'),
+    second.content.slice(0, 120),
+  );
+  await pool.query('DELETE FROM campaign_blackboards WHERE campaign_id = $1 AND entry_key = $2', [
+    campaignId,
+    'probe-key',
+  ]);
+} else {
+  record('write_campaign_blackboard', true, 'skipped: no campaign row');
+}
+
+// 8. Missing arguments come back as a clean refusal.
 const badArgs = await executeMunicipalTool(deps, 'spawn_tidal_clones', { count: 1 }, agent);
 record('arg_validation', !badArgs.productive, badArgs.content.slice(0, 100));
 

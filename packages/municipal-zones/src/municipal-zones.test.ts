@@ -137,9 +137,11 @@ describe('seedMunicipalTown idempotency', () => {
       `SELECT template_key, active_prompt_text FROM prompt_templates ORDER BY template_key`,
     );
     expect(tplRes.rows.map((r) => r.template_key)).toEqual([
-      'role:AUDITOR',
+      'role:AUDITOR_MECHANIC',
       'role:CURATOR',
       'role:MAYOR',
+      'role:MINISTRY_DIRECTOR',
+      'role:NEXUS_CONDUCTOR',
       'role:SENTINEL',
       'role:WORKER_NPC',
       'role:ZONE_MANAGER',
@@ -147,6 +149,18 @@ describe('seedMunicipalTown idempotency', () => {
     expect(tplRes.rows.find((r) => r.template_key === 'role:MAYOR')?.active_prompt_text).toBe(
       'CUSTOM MAYOR PROMPT',
     );
+
+    // Every role an agent can hold must have its own master prompt. A missing key
+    // does not fail loudly — `resolveRolePrompt` falls back to the field-worker
+    // text — so an auditor would run on a worker's instructions and nothing in
+    // the log would say so. This is the assertion that keeps that from happening.
+    const roleRes = await testPool.query<{ role: string }>(
+      `SELECT DISTINCT role FROM agents ORDER BY role`,
+    );
+    const templateKeys = new Set(tplRes.rows.map((r) => r.template_key));
+    for (const { role } of roleRes.rows) {
+      expect(templateKeys.has(`role:${role}`), `no master prompt for role ${role}`).toBe(true);
+    }
 
     const agentsRes = await testPool.query<{ agent_id: string }>(
       `SELECT agent_id FROM agents ORDER BY agent_id`,
