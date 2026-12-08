@@ -83,6 +83,22 @@ export function authoringPrompt(task: PromptTask): string {
         ? '注意：上游是 AGPL，必须在 README.zone.md 与 manifest 里注明许可与来源。'
         : '',
     );
+  } else if (task.kind === 'FOUNDRY_WISH') {
+    // Spec 7.2.1: SCOUT searches before ARCHITECT writes. The rules are here
+    // because this agent is the scout: it has the network, the shell and the
+    // repository checkout, so the comparison has to happen in its own run.
+    lines.push(
+      '',
+      '造区前先寻源（SCOUT），不要默认从零手写：',
+      '1. 用可用的网络代理/镜像（环境变量 HTTPS_PROXY/HTTP_PROXY，若已配置）搜索 GitHub 或 npm，',
+      '   找能直接当命令行/后台进程调用的现成实现。',
+      '2. 最多比较 3 个候选，按维护活跃度（最近提交）、开源协议、无头可调用度、本地体量排序；',
+      '   遇到 AGPL 必须在 README.zone.md 里明确标警告。',
+      '3. 选定后把仓库地址与 commit_sha 写进 README.zone.md 的「来源」一节，再按剥壳封装 /',
+      '   轻量复刻 / 契约桥接三档之一收编。',
+      '4. 找不到合适现成实现时才完全自写，并在 README 注明「已寻源，无合适现成实现」。',
+      '5. 网络不可用时直接写「寻源不可用（无网络）」，严禁编造不存在的仓库或 commit。',
+    );
   }
 
   lines.push(

@@ -70,6 +70,12 @@ export interface ReviewerRunnerDeps {
     zoneId: string;
     agentId: string;
   }) => Promise<void>;
+  /**
+   * H1 结单 0 等待晋升 (spec 4.2): if this task was a horizon's H1, the staged H2
+   * takes over the moment the task closes. Optional so a host without horizons
+   * runs unchanged.
+   */
+  promoteHorizon?: (taskId: string) => Promise<unknown>;
 }
 
 interface ReviewTaskRow {
@@ -293,6 +299,12 @@ export class ReviewerRunner {
       ],
     );
 
+    // Zero-wait promotion, before the reviewer is released: the next plan is
+    // already H1 by the time anyone looks. Failure here must not fail the close.
+    if (this.deps.promoteHorizon) {
+      await this.deps.promoteHorizon(task.task_id).catch(() => undefined);
+    }
+
     this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
       agentId: reviewerId,
       lifecycleState: 'IDLE',
@@ -371,6 +383,10 @@ export class ReviewerRunner {
         WHERE active_task_id = $1`,
       [taskId],
     );
+    // A closure is a closure: if this task was H1, the next plan still starts now.
+    if (this.deps.promoteHorizon) {
+      await this.deps.promoteHorizon(taskId).catch(() => undefined);
+    }
     this.deps.wsHub.publishVisual('TOAST_ERROR', { reason: why, taskId });
   }
 }

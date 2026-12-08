@@ -42,6 +42,11 @@ export interface AuthorDeps {
   readonly proxyBaseUrl: string;
   /** Model ids the agent may select. */
   readonly modelIds: readonly string[];
+  /**
+   * Optional egress proxy for the agent's own source search (spec 7.2.1 keeps the
+   * proxy configurable). Read per round so a config edit applies without restart.
+   */
+  readonly getNetworkProxy?: () => Promise<string | null>;
   /** Loads the RPC client class from the sandbox (pi is not a repo dependency). */
   readonly loadClient: () => Promise<{
     new (options: {
@@ -72,6 +77,23 @@ export class FoundryAuthor {
     return this.lastDisposition;
   }
 
+  /**
+   * Proxy env for the agent's own search. A local proxy is the normal case, so
+   * private hosts are allowed here; only the scheme is constrained.
+   */
+  private async networkProxyEnv(): Promise<Record<string, string>> {
+    if (!this.deps.getNetworkProxy) return {};
+    const raw = await this.deps.getNetworkProxy().catch(() => null);
+    if (!raw) return {};
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return {};
+      return { HTTPS_PROXY: raw, HTTP_PROXY: raw };
+    } catch {
+      return {};
+    }
+  }
+
   async runRound(input: AuthorRoundInput): Promise<AuthorRoundResult> {
     const Client = await this.deps.loadClient();
     const proxyToken = this.deps.issueProxyToken(input.taskId);
@@ -99,6 +121,7 @@ export class FoundryAuthor {
         LANG: 'C.UTF-8',
         PI_CODING_AGENT_DIR: this.deps.agentDir,
         TOWN_PROXY_TOKEN: proxyToken,
+        ...(await this.networkProxyEnv()),
       },
     });
 

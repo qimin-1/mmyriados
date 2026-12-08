@@ -86,7 +86,11 @@ describe('runScheduledWake', () => {
 
     expect(result.productive).toBe(true);
     expect(result.summary).toContain('task-9');
-    expect(visuals[0]?.kind).toBe('SCHEDULE_WAKE_DISPATCHED');
+    // A baseline pulse first records the scout brief, then hands over the work.
+    expect(visuals.map((v) => v.kind)).toEqual([
+      'SCOUT_BRIEF_READY',
+      'SCHEDULE_WAKE_DISPATCHED',
+    ]);
     // No model call should be made when there is real work to hand over.
     expect(captured.some((c) => c.sql.includes('INSERT INTO agent_activation_logs'))).toBe(false);
   });

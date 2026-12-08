@@ -16,8 +16,10 @@ import { EventDispatcher } from './services/event-dispatcher.js';
 import { recoverStrandedReviews } from './services/review-recovery.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
+import { promoteHorizonForClosedTask } from './services/scout-brief.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { FoundryAuthor } from './services/foundry-author.js';
+import { cloneUpstreamRepo } from './services/foundry-clone.js';
 import { loadPiRpcClient } from './services/pi-rpc-client.js';
 import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
 import { createFeedReader } from './services/skill-feed-reader.js';
@@ -121,11 +123,30 @@ async function main(): Promise<void> {
         String(Number(process.env['TOWN_INTERNAL_PROXY_PORT'] ?? 18701)) +
         '/internal/llm-proxy/v1',
       modelIds: ['town-workhorse'],
+      /** Spec 7.2.1: the SCOUT search may need a configurable proxy/mirror. */
+      getNetworkProxy: () =>
+        ctx.configStore
+          .getValue('network.proxy_url')
+          .then((v) => (typeof v === 'string' && v ? v : null))
+          .catch(() => null),
       loadClient: async () => {
         const mod = await loadPiRpcClient(foundryPiCliPath);
         return mod.RpcClient;
       },
     }),
+    /**
+     * Real `git clone` for import-repo tasks. Without it the task scaffolded a
+     * blank template and told the agent to import a repo that was never fetched.
+     */
+    cloneUpstream: async (repoUrl: string, targetDir: string) => {
+      const proxy = await ctx.configStore.getValue('network.proxy_url').catch(() => null);
+      return cloneUpstreamRepo({
+        repoUrl,
+        targetDir,
+        timeoutMs: 120_000,
+        ...(typeof proxy === 'string' && proxy ? { proxyUrl: proxy } : {}),
+      });
+    },
     maxSmokeRounds: 5,
     roundTimeoutMs: 300_000,
   });
@@ -492,6 +513,8 @@ async function main(): Promise<void> {
         payload: { taskId, zoneId, fromRework: true },
       });
     },
+    /** H1 结单 0 等待晋升 (spec 4.2): closure promotes the staged H2 in place. */
+    promoteHorizon: (taskId: string) => promoteHorizonForClosedTask(pool, taskId),
   });
 
   // Every event type is routed explicitly; unknown types are reported, not dropped.
@@ -514,6 +537,11 @@ async function main(): Promise<void> {
           wsHub: ctx.wsHub,
           scrubber: ctx.scrubber,
           modelRouter: ctx.modelRouter as never,
+          getOwnerTimezone: () =>
+            ctx.configStore
+              .getValue('global.owner_timezone')
+              .then((v) => (typeof v === 'string' && v ? v : 'Asia/Shanghai'))
+              .catch(() => 'Asia/Shanghai'),
         },
         input,
       ),

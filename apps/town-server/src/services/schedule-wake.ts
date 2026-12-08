@@ -10,11 +10,17 @@
  */
 import type { Pool } from 'pg';
 
+import { recordScoutBrief } from './scout-brief.js';
+
 export interface WakeDeps {
   pool: Pool;
   wsHub: {
     publishVisual(kind: string, frame: Record<string, unknown>): void;
   };
+  /** Owner timezone for the brief's stamp; the chrono engine owns the default. */
+  ownerTimezone?: string;
+  /** Reads `global.owner_timezone` at wake time so an edit applies immediately. */
+  getOwnerTimezone?: () => Promise<string>;
   /** Optional model hook; when absent the wake is a deterministic sweep. */
   modelRouter?: {
     chatCompletion(input: Record<string, unknown>): Promise<{
@@ -85,6 +91,33 @@ export async function runScheduledWake(
   deps: WakeDeps,
   input: ScheduledWakeInput,
 ): Promise<ScheduledWakeResult> {
+  // Spec 4.2: a baseline pulse starts with the Analyst NPC surveying the town,
+  // and management rolls H1/H2/H3 from that brief. The brief is recorded first,
+  // so the patrol prompt below reads this pulse's own snapshot rather than last
+  // week's. A brief failure must not cancel the wake.
+  let scoutBrief: string | null = null;
+  if (input.kind === 'SYSTEM_LIFE_PULSE') {
+    try {
+      const liveTz = deps.getOwnerTimezone
+        ? await deps.getOwnerTimezone().catch(() => null)
+        : null;
+      const timezone = liveTz ?? deps.ownerTimezone;
+      const recorded = await recordScoutBrief(deps.pool, {
+        ...(timezone ? { ownerTimezone: timezone } : {}),
+      });
+      scoutBrief = recorded.lastScoutBrief;
+      deps.wsHub.publishVisual('SCOUT_BRIEF_READY', {
+        agentId: input.agentId,
+        rollCount: recorded.rollCount,
+        brief: recorded.lastScoutBrief.slice(0, 400),
+      });
+    } catch {
+      // The patrol still runs on the raw wake reason; the missing brief is
+      // visible in the horizon's unchanged roll_count.
+      scoutBrief = null;
+    }
+  }
+
   // A wake with an agent that has queued work is productive by definition: it
   // hands the work to the executor.
   const queued = await deps.pool.query<{ task_id: string }>(
@@ -133,7 +166,12 @@ export async function runScheduledWake(
         content:
           '你正在做例行巡镇。如果发现需要处理的事项，用一句话说明；如果无事，只回答 [NOOP]。',
       },
-      { role: 'user', content: input.wakeReason },
+      {
+        role: 'user',
+        content: scoutBrief
+          ? `${scoutBrief}\n\n本次唤醒：${input.wakeReason}`
+          : input.wakeReason,
+      },
     ],
     maxTokens: 120,
     quotaContext: {
