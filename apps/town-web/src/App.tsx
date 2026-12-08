@@ -3,10 +3,12 @@ import { townApi, TownWsClient } from './api/client';
 import { BootstrapWizardModal } from './hud/BootstrapWizardModal';
 import { HudPanelsModal } from './hud/HudPanelsModal';
 import { TopHudBar } from './hud/TopHudBar';
+import { RichFrameTray } from './hud/RichFrameTray';
 import { ZoneEnvRebuildBar } from './hud/ZoneEnvRebuildBar';
 import { AgentChatModal } from './inspector/AgentChatModal';
 import { TownCanvas3D } from './scene3d/TownCanvas3D';
 import { useTownStore } from './store/townStore';
+import { applyRichFrame } from './store/rich-frames';
 import { applyZoneEnvFrame } from './store/zone-env-progress';
 import { BuildingModal } from './visualizers/BuildingModal';
 
@@ -35,6 +37,7 @@ export function App() {
       // with the town store. Both see the same socket.
       onFrame: (frame) => {
         applyZoneEnvFrame(frame.type, frame.payload);
+        applyRichFrame(frame.type, frame.payload);
         applyWsFrame(frame);
       },
       onStatusChange: (connected) => setWsConnected(connected),
@@ -62,6 +65,7 @@ export function App() {
           <TownCanvas3D />
           <TopHudBar />
           <ZoneEnvRebuildBar />
+          <RichFrameTray />
           <HudPanelsModal />
           <BuildingModal />
           <AgentChatModal />

@@ -81,8 +81,11 @@ export function registerKnowledgeBackupRoutes(
       clauses.push(`status = $${values.length}`);
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    // `do_rule` is the name the library view was written against; the column has
+    // always been `proven_solution`, so every card rendered with an empty rule
+    // and every save wrote back nothing. Both names now describe the same value.
     const res = await ctx.pool.query(
-      `SELECT * FROM experience_playbooks ${whereSql} ORDER BY is_pinned_iron_law DESC, confidence_score DESC, updated_at DESC`,
+      `SELECT *, proven_solution AS do_rule FROM experience_playbooks ${whereSql} ORDER BY is_pinned_iron_law DESC, confidence_score DESC, updated_at DESC`,
       values,
     );
     return { playbooks: res.rows };
@@ -104,15 +107,30 @@ export function registerKnowledgeBackupRoutes(
 
   app.patch('/api/library/playbooks/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const body = (request.body ?? {}) as { status?: string; isPinnedIronLaw?: boolean };
+    // The library view sends `is_pinned_iron_law` and `do_rule` (the DB column
+    // names) while the REST contract documents camelCase; accepting both is the
+    // only way a toggle and a rule edit both land.
+    const body = (request.body ?? {}) as {
+      status?: string;
+      isPinnedIronLaw?: boolean;
+      is_pinned_iron_law?: boolean;
+      doRule?: string;
+      do_rule?: string;
+      provenSolution?: string;
+      proven_solution?: string;
+    };
+    const pinned =
+      body.isPinnedIronLaw !== undefined ? body.isPinnedIronLaw : body.is_pinned_iron_law;
+    const rule = body.provenSolution ?? body.proven_solution ?? body.doRule ?? body.do_rule;
     const res = await ctx.pool.query(
       `UPDATE experience_playbooks
        SET status = COALESCE($2, status),
            is_pinned_iron_law = COALESCE($3, is_pinned_iron_law),
+           proven_solution = COALESCE($4, proven_solution),
            updated_at = NOW()
        WHERE playbook_id = $1
-       RETURNING *`,
-      [id, body.status ?? null, body.isPinnedIronLaw ?? null],
+       RETURNING *, proven_solution AS do_rule`,
+      [id, body.status ?? null, pinned ?? null, rule ?? null],
     );
     if (res.rowCount === 0) return reply.code(404).send({ error: 'NOT_FOUND' });
     return { playbook: res.rows[0] };

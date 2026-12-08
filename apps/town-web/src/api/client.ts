@@ -322,8 +322,31 @@ export const townApi = {
     });
   },
   fetchEndpointModels: (endpointId: string) =>
-    requestJson<{ models: string[] }>(`/api/endpoints/${encodeURIComponent(endpointId)}/fetch-models`, {
+    requestJson<{
+      ok: boolean;
+      models: Array<{ id: string; displayName?: string; contextLimit?: number }>;
+      modelIds: string[];
+    }>(`/api/endpoints/${encodeURIComponent(endpointId)}/fetch-models`, {
       method: 'POST',
+    }),
+  /**
+   * Imports several ticked models at once.
+   *
+   * One call instead of N: a partial failure still reports every line, so the
+   * wizard can show "9 added, 3 already existed" rather than a stack trace.
+   */
+  importModels: (
+    endpointId: string,
+    models: Array<{ modelName: string; contextLimit?: number }>,
+  ) =>
+    requestJson<{
+      endpointId: string;
+      created: number;
+      failed: number;
+      results: Array<{ modelName: string; modelId?: string; ok: boolean; error?: string }>;
+    }>('/api/models/batch', {
+      method: 'POST',
+      body: JSON.stringify({ endpointId, models }),
     }),
   unbanEndpoint: (endpointId: string) =>
     requestJson<{ ok: boolean }>(`/api/endpoints/${encodeURIComponent(endpointId)}/unban`, { method: 'POST' }),
@@ -680,16 +703,59 @@ export const townApi = {
       body: JSON.stringify({}),
     }),
 
-  exportBackup: (transferPassphrase: string) =>
-    requestJson<{ ok: boolean; archivePath?: string; downloadUrl?: string }>('/api/backup/export', {
+  /*
+   * Backup export/restore, matching the server's actual contract.
+   *
+   * Export returns the whole bundle as base64 (`bundleBase64`), not a path: the
+   * archive is built in one call so nothing has to sit on the server waiting to
+   * be picked up. The browser saves it as a download, and `archivePath` in the
+   * result is the file name to show — the field the panel already reads.
+   * Restore takes that base64 back; a server-side path is not accepted and must
+   * not be (that would be an arbitrary-file-read primitive).
+   */
+  exportBackup: async (transferPassphrase: string) => {
+    const res = await requestJson<{
+      ok: boolean;
+      fileName: string;
+      byteSize: number;
+      sha256: string;
+      bundleBase64: string;
+      pgDumpIncluded?: boolean;
+      transferVaultIncluded?: boolean;
+      entries?: string[];
+    }>('/api/backup/export', {
       method: 'POST',
       body: JSON.stringify({ transferPassphrase }),
-    }),
-  restoreBackup: (transferPassphrase: string, archivePath: string) =>
-    requestJson<{ ok: boolean }>('/api/backup/restore', {
-      method: 'POST',
-      body: JSON.stringify({ transferPassphrase, archivePath }),
-    }),
+    });
+    try {
+      const binary = atob(res.bundleBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/gzip' }));
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = res.fileName;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      // The download is a convenience; the caller still gets the metadata.
+    }
+    return {
+      ok: res.ok,
+      archivePath: res.fileName,
+      byteSize: res.byteSize,
+      sha256: res.sha256,
+      bundleBase64: res.bundleBase64,
+    };
+  },
+  restoreBackup: (transferPassphrase: string, bundleBase64: string) =>
+    requestJson<{ ok: boolean; pgRestore?: string; configRestored?: boolean }>(
+      '/api/backup/restore',
+      {
+        method: 'POST',
+        body: JSON.stringify({ transferPassphrase, bundleBase64: bundleBase64.trim() }),
+      },
+    ),
 
   dispatchMechanicHeal: (healActionId: string) =>
     requestJson<{ ok: boolean; message?: string }>('/api/foundry/wish', {

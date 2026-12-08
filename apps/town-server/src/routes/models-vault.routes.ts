@@ -181,12 +181,105 @@ export function registerModelsVaultRoutes(
   app.post('/api/endpoints/:id/fetch-models', async (request, reply) => {
     const { id } = request.params as { id: string };
     try {
-      const models = await ctx.modelRouter.fetchUpstreamModels(id);
-      return { ok: true, endpointId: id, models };
+      const found = await ctx.modelRouter.fetchUpstreamModels(id);
+      // `models` keeps the full records (the API test and the wizard both read
+      // `models[].id`); `modelIds` is the same list flattened for callers that
+      // only need ids. Declaring `string[]` on the client while the server sent
+      // objects was the mismatch — both shapes are now explicit.
+      return {
+        ok: true,
+        endpointId: id,
+        models: found,
+        modelIds: found.map((m) => m.id),
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to fetch upstream models';
       return reply.code(502).send({ error: 'UPSTREAM_FETCH_FAILED', message: ctx.scrubber.scrub(msg) });
     }
+  });
+
+  /*
+   * Imports several models from one endpoint in one call.
+   *
+   * The wizard lets the owner tick a dozen models after a fetch; without this,
+   * each tick is a separate POST /api/models and a failure halfway leaves no
+   * summary of what landed. Every item is reported, so a duplicate is a line in
+   * the result rather than a silent skip.
+   */
+  app.post('/api/models/batch', async (request, reply) => {
+    const parsed = z
+      .object({
+        endpointId: z.string().min(1).max(64),
+        models: z
+          .array(
+            z.object({
+              modelName: z.string().min(1).max(128),
+              displayName: z.string().min(1).max(128).optional(),
+              contextLimit: z.number().int().positive().optional(),
+            }),
+          )
+          .min(1)
+          .max(64),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    // Refuse up front rather than letting every item fail on the foreign key:
+    // the caller needs one clear reason, not N copies of a Postgres message.
+    const endpointExists = await ctx.pool
+      .query('SELECT 1 FROM api_endpoints WHERE endpoint_id = $1', [parsed.data.endpointId])
+      .then((res) => (res.rowCount ?? 0) > 0)
+      .catch(() => false);
+    if (!endpointExists) {
+      return reply.code(404).send({
+        error: 'ENDPOINT_NOT_FOUND',
+        message: `Endpoint ${parsed.data.endpointId} does not exist`,
+      });
+    }
+
+    const results: Array<{ modelName: string; modelId?: string; ok: boolean; error?: string }> = [];
+    for (const item of parsed.data.models) {
+      // The id must be unique per endpoint and stable across imports; deriving it
+      // from the endpoint and upstream name is what the wizard can promise without
+      // asking the owner to invent one id per model.
+      const modelId = `${parsed.data.endpointId}--${item.modelName}`
+        .replace(/[^A-Za-z0-9._:-]/g, '-')
+        .slice(0, 96);
+      try {
+        const model = await ctx.modelRouter.createModel({
+          model_id: modelId,
+          endpoint_id: parsed.data.endpointId,
+          model_name: item.modelName,
+          ...(item.contextLimit ? { physical_context_limit: item.contextLimit } : {}),
+        });
+        await registerModelNode(
+          { pool: ctx.pool, nexus: ctx.nexus },
+          { endpointId: model.endpoint_id, modelId: model.model_id },
+        ).catch(() => undefined);
+        results.push({ modelName: item.modelName, modelId: model.model_id, ok: true });
+      } catch (err) {
+        results.push({
+          modelName: item.modelName,
+          modelId,
+          ok: false,
+          error: isUniqueViolation(err)
+            ? 'MODEL_EXISTS'
+            : ctx.scrubber.scrub(err instanceof Error ? err.message : 'create failed').slice(0, 200),
+        });
+      }
+    }
+
+    const created = results.filter((r) => r.ok).length;
+    return reply
+      .code(created > 0 ? 201 : 409)
+      .send({
+        endpointId: parsed.data.endpointId,
+        created,
+        failed: results.length - created,
+        results,
+      });
   });
 
   /*

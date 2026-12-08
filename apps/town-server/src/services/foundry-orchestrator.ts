@@ -321,12 +321,21 @@ export class FoundryOrchestrator {
       });
     }
 
+    // The scene listens for `payload.zone` (a full TownZone) and ignores a flat
+    // payload, so a newly created zone never appeared until the page reloaded.
+    // Read the row back — the insert normalises several fields — and send it.
+    const zoneRow = await this.deps.pool
+      .query('SELECT * FROM zones WHERE zone_id = $1', [zoneId])
+      .then((r) => r.rows[0] ?? null)
+      .catch(() => null);
+
     this.deps.wsHub.publishVisual('ZONE_REGISTERED', {
       zoneId,
       displayName: title,
       gridX: slot.x,
       gridZ: slot.z,
       reusedSlot: slot.reused,
+      ...(zoneRow ? { zone: zoneRow } : {}),
     });
 
     return { ok: true, zoneId };

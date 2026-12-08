@@ -11,6 +11,8 @@ import {
   ingestExperienceCandidate,
 } from '@ai-town/municipal-zones';
 
+import { queueSidebandDirective } from '../services/sideband-directive.js';
+
 const CreateAgentSchema = z.object({
   agent_id: z.string().min(1).max(64),
   display_name: z.string().min(1).max(64),
@@ -237,6 +239,27 @@ export function registerAgentsChatRoutes(
       const activeTaskId = agent['active_task_id'] ? String(agent['active_task_id']) : null;
       let taskSnapshot: Record<string, unknown> | null = null;
       let checkpointSnapshot: Record<string, unknown> | null = null;
+
+      /*
+       * A correction sent on the read-only channel must still reach the task.
+       * SIDEBAND must not rewrite the running context mid-step, so the detected
+       * correction is queued as a pending directive instead (next step boundary
+       * is where the loop reads that column).
+       */
+      let queuedDirective = false;
+      const sidebandSignal = detectCorrection(scrubbedInput);
+      if (sidebandSignal.isCorrection && activeTaskId) {
+        queuedDirective = await queueSidebandDirective({
+          pool: ctx.pool,
+          eventQueue: ctx.eventQueue,
+          agentId: id,
+          taskId: activeTaskId,
+          messageSeq: Number(userMessage['message_seq']),
+          text: scrubbedInput,
+          signal: sidebandSignal,
+          publishVisual: (type, payload) => ctx.wsHub.publishVisual(type, payload),
+        });
+      }
 
       const [taskAndCheckpoint, historyRes, memoryRes, zoneRes] = await Promise.all([
         activeTaskId
@@ -504,6 +527,7 @@ export function registerAgentsChatRoutes(
         replyMessage,
         snapshot: snapshotSummary,
         contextPreview,
+        queuedDirective,
       };
     }
 
