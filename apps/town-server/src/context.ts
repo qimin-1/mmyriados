@@ -128,6 +128,9 @@ export async function createTownServerContext(
     options.ownerTimezone ?? process.env['TOWN_OWNER_TIMEZONE'] ?? 'Asia/Shanghai';
 
   const wsHubRef: { current: TownWebSocketHub | null } = { current: null };
+  // The burst callback has to flip `emergencyStopped`, which lives on the context
+  // built further down. A ref defers the lookup to call time.
+  const ctxRef: { current: TownServerContext | null } = { current: null };
 
   const quotaLedger = new QuotaLedgerService({
     pool,
@@ -154,6 +157,22 @@ export async function createTownServerContext(
         scopeType: ev.ledger.scope_type,
         scopeId: ev.ledger.scope_id,
         ratio: ev.ratio,
+      });
+    },
+    /*
+     * Spec §5.3: a burst means something is looping, not that the town is busy.
+     * The window has already been over the limit for five minutes of wall clock,
+     * which no honest workload produces, so the response is to stop rather than
+     * to warn. `emergencyStopped` is the flag the executor checks before each
+     * hop, so setting it halts every running task at its next boundary.
+     */
+    onBurstTrip: (info) => {
+      if (ctxRef.current) ctxRef.current.emergencyStopped = true;
+      wsHubRef.current?.publishAlert('QUOTA_BURST_TRIPPED', {
+        level: 'RED_LOCKED',
+        windowTotal: info.windowTotal,
+        limitTokens: info.limitTokens,
+        emergencyStopped: true,
       });
     },
   });
@@ -314,6 +333,7 @@ export async function createTownServerContext(
     emergencyStopped: false,
   };
 
+  ctxRef.current = ctx;
   const wsHub = new TownWebSocketHub(ctx);
 
   // Constructed after wsHub exists; the service only needs it at call time.

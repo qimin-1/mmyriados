@@ -233,6 +233,13 @@ export class ReviewerRunner {
         routingTag: 'tier:workhorse',
         messages: [{ role: 'user', content: prompt }],
         maxTokens: 120,
+        // Review runs on a timer after the worker settled, so it is the town's
+        // own overhead rather than part of anyone's task budget (spec §5.3).
+        quotaContext: {
+          isSystemOverhead: true,
+          zoneId: task.target_zone_id,
+          agentId: reviewerId,
+        },
       });
       const text = (res.message.content ?? '').trim();
       const verdict = /APPROVE/i.test(text) && !/REJECT/i.test(text.slice(0, 12))
