@@ -344,8 +344,18 @@ export async function executeEmbeddings(params: {
       model: params.model.model_name,
       input: params.input,
     };
-    if (params.dimensions ?? params.model.embedding_dim) {
-      body.dimensions = params.dimensions ?? params.model.embedding_dim;
+    /*
+     * Only send `dimensions` when the caller explicitly asks to truncate.
+     *
+     * `model.embedding_dim` records the dimensionality the model *returns*; it
+     * is not a selectable knob. Most providers (bge-m3 among them) have a fixed
+     * output size and reject the field outright with a 400 "parameter is
+     * invalid", so echoing the stored dimension back made every embedding call
+     * fail against an otherwise healthy model. Only the caller's own request to
+     * reshape the vector is forwarded.
+     */
+    if (params.dimensions) {
+      body.dimensions = params.dimensions;
     }
     const raw = await fetchJsonWithTimeout({
       endpointId: params.endpoint.endpoint_id,

@@ -462,10 +462,39 @@ export function registerAgentsChatRoutes(
       );
       const replyMessage = replyMsgRes.rows[0]!;
 
+      /*
+       * What went into the prompt, in a form the owner can check.
+       *
+       * The owner asked why an agent answers the way it does; without this the
+       * only way to know is to read the database. The block carries the sources
+       * (persona present or not, each memory block by label, how many prior
+       * turns were replayed, where the agent stands) and character counts rather
+       * than the raw text — enough to see the basis of an answer without
+       * shipping the whole system prompt to the browser on every turn.
+       */
+      const contextPreview = {
+        persona: {
+          present: persona.length > 0,
+          chars: persona.length,
+          displayName: String(agent['display_name']),
+          role: String(agent['role']),
+        },
+        memoryBlocks: memoryRes.rows.map((row) => ({
+          label: row.block_label,
+          chars: row.block_content.length,
+          hasContent: row.block_content.trim().length > 0,
+        })),
+        historyTurns: historyMessages.length,
+        snapshot: snapshotSummary,
+        promptChars: systemPrompt.length,
+        maxTokens: 1024,
+      };
+
       ctx.wsHub.publishChat('CHAT_DONE', {
         agentId: id,
         mode: 'SIDEBAND',
         message: replyMessage,
+        contextPreview,
       });
 
       return {
@@ -474,6 +503,7 @@ export function registerAgentsChatRoutes(
         userMessage,
         replyMessage,
         snapshot: snapshotSummary,
+        contextPreview,
       };
     }
 

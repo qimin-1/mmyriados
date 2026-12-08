@@ -21,6 +21,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { townApi } from '../api/client';
+import type { ChatContextPreview } from '../store/chat-context-preview.js';
 import { useTownStore } from '../store/townStore';
 import type { AgentChatMessage } from '../types/town';
 
@@ -132,6 +133,8 @@ export function AgentChatModal() {
   const [tab, setTab] = useState<'chat' | 'prompt'>('chat');
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
+  /** Prompt digest from the last SIDEBAND turn on this agent, for the "回答依据" panel. */
+  const [contextPreview, setContextPreview] = useState<ChatContextPreview | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<
     Array<{ name: string; mime: string; dataBase64: string }>
   >([]);
@@ -150,6 +153,9 @@ export function AgentChatModal() {
     autoFollowRef.current = true;
     setShowJumpLatest(false);
     setTab('chat');
+    // The digest describes one agent's last turn; carrying it across would
+    // attribute one agent's prompt to another.
+    setContextPreview(null);
   }, [agentId]);
 
   // Rule 1 & Rule 2: Frame-0 jump to bottom (or top of oversized last message) & scrollHeight compensation
@@ -259,7 +265,12 @@ export function AgentChatModal() {
     setPendingAttachments([]);
     autoFollowRef.current = true;
     setShowJumpLatest(false);
-    void sendChatMessage(agentId, trimmed || '（附带文件）', attach);
+    // Keep the prompt digest for this conversation so the "回答依据" panel can
+    // explain the reply. Held here rather than in the store: townStore is at the
+    // 800-line architecture rail, and this is view state for one panel.
+    void sendChatMessage(agentId, trimmed || '（附带文件）', attach).then((preview) => {
+      if (preview) setContextPreview(preview);
+    });
   };
 
   const handleCopy = (msg: AgentChatMessage) => {
@@ -375,6 +386,57 @@ export function AgentChatModal() {
                 onScroll={handleScroll}
                 className="h-full overflow-y-auto holo-scroll p-4 space-y-3 text-xs"
               >
+                {/*
+                  Context preview: what the last SIDEBAND turn actually fed the
+                  model. Collapsed by default so it never competes with the
+                  conversation, but one click shows whether the persona was
+                  present, which memory blocks had content, and how many turns of
+                  history were replayed — the facts needed to judge why an answer
+                  came out the way it did.
+                */}
+                {contextPreview && (
+                  <details className="rounded-xl bg-slate-950/70 border border-slate-800">
+                    <summary className="px-3 py-2 cursor-pointer text-[11px] text-slate-400 select-none">
+                      回答依据 · 人设{contextPreview.persona.present ? '✓' : '✗'} · 记忆块{' '}
+                      {contextPreview.memoryBlocks.filter((b) => b.hasContent).length}/
+                      {contextPreview.memoryBlocks.length} · 历史 {contextPreview.historyTurns} 轮
+                    </summary>
+                    <div className="px-3 pb-2.5 space-y-1.5 text-[11px] font-mono text-slate-400">
+                      <div className="flex flex-wrap gap-x-3 gap-y-1">
+                        <span>
+                          人设{' '}
+                          <span className={contextPreview.persona.present ? 'text-emerald-300' : 'text-amber-300'}>
+                            {contextPreview.persona.present ? '已注入' : '缺失'}
+                          </span>{' '}
+                          {contextPreview.persona.chars} 字符
+                        </span>
+                        <span>提示词 {contextPreview.promptChars} 字符</span>
+                        <span>上限 {contextPreview.maxTokens} tok</span>
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1">
+                        {contextPreview.memoryBlocks.map((block) => (
+                          <span key={block.label}>
+                            {block.label}{' '}
+                            <span className={block.hasContent ? 'text-emerald-300' : 'text-slate-600'}>
+                              {block.hasContent ? `${block.chars} 字` : '空'}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                      <div className="text-slate-500">
+                        {contextPreview.snapshot.currentZoneId}
+                        {contextPreview.snapshot.currentZoneName
+                          ? `（${contextPreview.snapshot.currentZoneName}）`
+                          : ''}{' '}
+                        · {contextPreview.snapshot.lifecycleState}
+                        {contextPreview.snapshot.activeTaskId
+                          ? ` · 工单 ${contextPreview.snapshot.taskStatus ?? 'UNKNOWN'}`
+                          : ' · 无在跑工单'}
+                      </div>
+                    </div>
+                  </details>
+                )}
+
                 {/* Rule 2: Load older 20 messages button */}
                 {bucket.hasMore && (
                   <div className="flex justify-center">

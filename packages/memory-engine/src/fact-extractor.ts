@@ -53,11 +53,30 @@ function stripMarkdownJsonFence(raw: string): string {
   return fenceMatch ? fenceMatch[1]!.trim() : trimmed;
 }
 
+/**
+ * Produces a vector for one piece of memory text.
+ *
+ * Returns `null` when no embedding model is configured — the caller then stores
+ * the row without a vector, which is the documented `TRGM_ONLY_FALLBACK` state
+ * (§3.2). Implementations must never throw for a mere absence of a model; a
+ * failed embedding must not lose the memory itself.
+ */
+export type EmbedTextPort = (text: string) => Promise<readonly number[] | null>;
+
 export interface ExtractAndApplyInput {
   readonly namespace: string;
   readonly conversationExcerpt: string;
   readonly existingMemories?: ReadonlyArray<{ memoryId: string; category: string; content: string }>;
   readonly metadata?: Record<string, unknown>;
+  /**
+   * Optional vectoriser. When supplied, every ADD and UPDATE stores the vector
+   * alongside the text so the `halfvec(<dim>)` index built for the active
+   * dimension can actually be used by `HYBRID_RRF` retrieval.
+   *
+   * Without it the rows still land, with `embedding` NULL, and retrieval stays
+   * on the trigram path.
+   */
+  readonly embed?: EmbedTextPort;
 }
 
 export interface ExtractAndApplyResult {
@@ -72,10 +91,18 @@ export interface ExtractAndApplyResult {
 export class NativeFactExtractor {
   private readonly llm: LlmCallPort;
   private readonly pool: MemDbPool;
+  /**
+   * Default vectoriser, used when a caller does not pass one per call.
+   *
+   * Set once at construction from the model router, so the two settle paths that
+   * write memories do not each have to know about embeddings.
+   */
+  private readonly embed?: EmbedTextPort;
 
-  constructor(options: { llm: LlmCallPort; pool: MemDbPool }) {
+  constructor(options: { llm: LlmCallPort; pool: MemDbPool; embed?: EmbedTextPort }) {
     this.llm = options.llm;
     this.pool = options.pool;
+    if (options.embed) this.embed = options.embed;
   }
 
   parseResponse(rawText: string): FactExtractionResult {
@@ -107,25 +134,84 @@ export class NativeFactExtractor {
       await client.query('BEGIN');
       const metaJson = JSON.stringify(input.metadata ?? {});
 
-      for (const op of validated.operations) {
+      /*
+       * Vectors are computed before the transaction opens, not inside it.
+       *
+       * `embed` reaches an HTTP endpoint; holding a write transaction open for
+       * the round-trip would block the memory table for every other agent. Keyed
+       * by operation index so an UPDATE and an ADD with identical text share one
+       * call, and a failure degrades that single row to a NULL vector instead of
+       * aborting the batch.
+       */
+      const vectors = new Map<number, readonly number[]>();
+      // Per-call vectoriser wins; otherwise the one configured at construction.
+      const embed = input.embed ?? this.embed;
+      if (embed) {
+        for (let index = 0; index < validated.operations.length; index += 1) {
+          const candidate = validated.operations[index]!;
+          if (candidate.op !== 'ADD' && candidate.op !== 'UPDATE') continue;
+          try {
+            const vector = await embed(candidate.content);
+            if (vector && vector.length > 0) vectors.set(index, vector);
+          } catch {
+            // No vector for this row; the text still lands.
+          }
+        }
+      }
+
+      const toVectorLiteral = (values: readonly number[]): string => '[' + values.join(',') + ']';
+
+      for (let index = 0; index < validated.operations.length; index += 1) {
+        const op = validated.operations[index]!;
         if (op.op === 'NOOP') {
           applied.noop += 1;
           continue;
         }
+        const vector = vectors.get(index);
         if (op.op === 'ADD') {
-          await client.query(
-            `INSERT INTO memories (namespace, category, content, metadata_json)
-             VALUES ($1, $2, $3, $4::jsonb)`,
-            [input.namespace, op.category, op.content, metaJson],
-          );
+          if (vector) {
+            await client.query(
+              `INSERT INTO memories (namespace, category, content, metadata_json, embedding, embedding_dim)
+               VALUES ($1, $2, $3, $4::jsonb, $5::vector, $6)`,
+              [
+                input.namespace,
+                op.category,
+                op.content,
+                metaJson,
+                toVectorLiteral(vector),
+                vector.length,
+              ],
+            );
+          } else {
+            await client.query(
+              `INSERT INTO memories (namespace, category, content, metadata_json)
+               VALUES ($1, $2, $3, $4::jsonb)`,
+              [input.namespace, op.category, op.content, metaJson],
+            );
+          }
           applied.added += 1;
         } else if (op.op === 'UPDATE') {
-          const res = await client.query(
-            `UPDATE memories
-             SET category = $1, content = $2, updated_at = NOW()
-             WHERE memory_id = $3 AND namespace = $4`,
-            [op.category, op.content, op.targetMemoryId!, input.namespace],
-          );
+          const res = vector
+            ? await client.query(
+                `UPDATE memories
+                 SET category = $1, content = $2, embedding = $5::vector,
+                     embedding_dim = $6, updated_at = NOW()
+                 WHERE memory_id = $3 AND namespace = $4`,
+                [
+                  op.category,
+                  op.content,
+                  op.targetMemoryId!,
+                  input.namespace,
+                  toVectorLiteral(vector),
+                  vector.length,
+                ],
+              )
+            : await client.query(
+                `UPDATE memories
+                 SET category = $1, content = $2, updated_at = NOW()
+                 WHERE memory_id = $3 AND namespace = $4`,
+                [op.category, op.content, op.targetMemoryId!, input.namespace],
+              );
           if ((res.rowCount ?? 0) > 0) applied.updated += 1;
         } else if (op.op === 'DELETE') {
           const res = await client.query(

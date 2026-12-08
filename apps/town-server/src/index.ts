@@ -1,4 +1,4 @@
-import { createDbPool, runMigrations } from '@ai-town/kernel-core';
+import { createDbPool, ensureActiveHalfvecIndexes, runMigrations } from '@ai-town/kernel-core';
 import { seedMunicipalTown } from '@ai-town/municipal-zones';
 import dotenv from 'dotenv';
 import fs from 'node:fs';
@@ -33,6 +33,38 @@ async function main(): Promise<void> {
   const pool = createDbPool();
   const migrationsDir = path.resolve('/opt/ai-town-os/packages/kernel-core/migrations');
   await runMigrations(pool, migrationsDir);
+
+  /*
+   * Build the partial halfvec HNSW indexes when an embedding model is active
+   * (spec §3.2).
+   *
+   * `ensureActiveHalfvecIndexes` existed with a full drop-and-rebuild path for a
+   * dimension change, and the module test exercised it, but nothing ever called
+   * it in production. Configuring an embedding model therefore switched the
+   * memory engine from `TRGM_ONLY_FALLBACK` to `HYBRID_RRF` while leaving the
+   * `ORDER BY (embedding::halfvec(n)) <=> ...` clause with no index behind it —
+   * every vector search would have been a sequential scan.
+   *
+   * Best-effort and non-fatal: a missing index degrades performance, not
+   * correctness, and the server must still start if CREATE INDEX CONCURRENTLY is
+   * blocked by a lock.
+   */
+  try {
+    const dimRow = await pool.query<{ config_value_json: unknown }>(
+      "SELECT config_value_json FROM system_configs WHERE config_key = 'embedding.active_dimension'",
+    );
+    const rawDim = dimRow.rows[0]?.config_value_json;
+    const dim = typeof rawDim === 'number' ? rawDim : Number(rawDim);
+    if (Number.isInteger(dim) && dim > 0) {
+      await ensureActiveHalfvecIndexes(pool, dim);
+      console.log('[embedding] halfvec indexes ensured for dim ' + String(dim));
+    } else {
+      console.log('[embedding] active_dimension unset; running on TRGM_ONLY_FALLBACK');
+    }
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.error('[embedding] halfvec index ensure skipped: ' + reason);
+  }
 
   const ctx = await createTownServerContext({
     pool,

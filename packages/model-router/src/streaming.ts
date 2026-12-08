@@ -304,14 +304,70 @@ export async function executeChatCompletionStream(
 
       let frame: Record<string, unknown>;
       try {
-        frame = JSON.parse(payload) as Record<string, unknown>;
-      } catch {
-        // A malformed frame must not kill an otherwise healthy stream.
+        const parsed: unknown = JSON.parse(payload);
+        /*
+         * A relay can also deliver the failure as a JSON *string* rather than an
+         * object — `data: "solo error code=4011 msg=…rate limit…"`. Parsing
+         * succeeds, so the catch below never runs, and treating the result as a
+         * frame yields empty choices. Detect it here.
+         */
+        if (typeof parsed === 'string') {
+          if (/error|denied|exceeded|invalid|rate limit|unauthor|forbidden/i.test(parsed)) {
+            const compact = parsed.replace(/\s+/g, ' ').slice(0, 300);
+            throw new Error(
+              `stream reported an error from ${params.endpoint.endpoint_id}: ${compact}`,
+            );
+          }
+          continue;
+        }
+        if (parsed === null || typeof parsed !== 'object') {
+          continue;
+        }
+        frame = parsed as Record<string, unknown>;
+      } catch (err) {
+        // A thrown error above must propagate; a parse failure must not.
+        if (err instanceof Error && err.message.startsWith('stream reported an error')) {
+          throw err;
+        }
+        /*
+         * Not JSON. Two very different things land here and they must not be
+         * treated alike:
+         *
+         *  - a malformed fragment of a healthy stream, which must be skipped;
+         *  - an upstream error delivered inside a 200 SSE body, which some
+         *    relays emit with completion_tokens still populated. Skipping that
+         *    silently is what made a rate-limited turn look like an empty
+         *    answer: the caller saw 469 billed tokens, zero text, and fell back
+         *    to whatever placeholder it held.
+         */
+        const looksLikeError = /error|denied|exceeded|invalid|rate limit|unauthor|forbidden/i.test(
+          payload,
+        );
+        if (looksLikeError) {
+          const compact = payload.replace(/\s+/g, ' ').slice(0, 300);
+          throw new Error(
+            `stream reported an error from ${params.endpoint.endpoint_id}: ${compact}`,
+          );
+        }
         continue;
       }
 
       const usage = readUsage(frame['usage']);
       if (usage) state.usage = usage;
+
+      /*
+       * Some relays deliver the failure as a well-formed JSON frame with an
+       * `error` member and no choices. Surface it the same way rather than
+       * treating it as an empty chunk.
+       */
+      const frameError = frame['error'];
+      if (frameError !== undefined && frameError !== null) {
+        const detail =
+          typeof frameError === 'string' ? frameError : JSON.stringify(frameError).slice(0, 300);
+        throw new Error(
+          `stream reported an error from ${params.endpoint.endpoint_id}: ${detail}`,
+        );
+      }
 
       const delta = extractDelta(params.endpoint.protocol_type, frame);
       if (delta.text) state.text += delta.text;

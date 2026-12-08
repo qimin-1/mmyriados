@@ -247,6 +247,27 @@ export async function createTownServerContext(
         };
       },
     },
+    /*
+     * Vectorise each fact on write so `HYBRID_RRF` retrieval has something to
+     * match on (spec §3.2).
+     *
+     * The embedding call is charged to SYSTEM_OVERHEAD like the extraction call
+     * above: the owner did not ask for this specific request, the memory engine
+     * did. `createEmbedding` returns null when no EMBEDDING model is configured,
+     * which the extractor treats as "store without a vector" — that is the
+     * documented TRGM_ONLY_FALLBACK state, not an error.
+     */
+    embed: async (text: string) => {
+      const res = await modelRouter.createEmbedding({
+        input: [text],
+        quotaContext: { isSystemOverhead: true, zoneId: 'zone.library' },
+      });
+      if (!res || !Array.isArray(res.embeddings) || res.embeddings.length === 0) {
+        return null;
+      }
+      const vector = res.embeddings[0];
+      return Array.isArray(vector) && vector.length > 0 ? vector : null;
+    },
   });
 
   const proxyTokenRegistry = new InternalProxyTokenRegistry();
