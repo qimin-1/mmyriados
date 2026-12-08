@@ -126,7 +126,7 @@ class EdgeUploaderService : Service() {
     private fun sendTelemetry() {
         val ws = socket ?: return
         if (!connected.get()) return
-        val sample = sampleDeviceTelemetry()
+        val sample = sampleDeviceTelemetry(this)
         ws.send(
             JSONObject()
                 .put("type", "EDGE_TELEMETRY")

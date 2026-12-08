@@ -3,6 +3,7 @@ package com.aitown.pixel.protocol
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /**
  * Wire frames for `WS /ws/town?client=mobile_pixel`.
@@ -43,11 +44,19 @@ data class WorldSnapshot(
     val agents: List<AgentDto> = emptyList(),
 )
 
+/**
+ * One server frame.
+ *
+ * `payload` is kept as a raw [JsonObject] on purpose: typing it as
+ * `WorldSnapshot?` meant every non-snapshot frame (an approval request, an agent
+ * state change) failed to decode and was silently dropped. The client dispatches
+ * on `type` and decodes the payload into the matching DTO.
+ */
 @Serializable
 data class Envelope(
     val channel: String = "",
     val type: String = "",
-    val payload: WorldSnapshot? = null,
+    val payload: JsonObject? = null,
 )
 
 val TownJson = Json {

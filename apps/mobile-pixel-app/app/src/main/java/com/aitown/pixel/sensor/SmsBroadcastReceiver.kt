@@ -6,7 +6,7 @@ import android.content.Intent
 import android.provider.Telephony
 import com.aitown.pixel.queue.PendingEvent
 import com.aitown.pixel.queue.TownDatabaseProvider
-import com.aitown.pixel.sensor.SensorPolicy.Companion.toIdempotencyId
+import com.aitown.pixel.sensor.SensorPolicy.toIdempotencyId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -29,7 +29,8 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
         if (messages.isEmpty()) return
 
-        val pending = context.goAsync()
+        // `goAsync` belongs to BroadcastReceiver, not to Context.
+        val pending = goAsync()
         val scope = CoroutineScope(Dispatchers.IO)
         scope.launch {
             try {

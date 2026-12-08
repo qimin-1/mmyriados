@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.aitown.pixel.sensor.NotificationRelay
 
 /**
  * Reads the real permission state and opens the real system page for each item.

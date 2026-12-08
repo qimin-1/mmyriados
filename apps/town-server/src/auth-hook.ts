@@ -20,6 +20,8 @@ export interface AuthenticatedTownUser {
   readonly username: string;
   readonly role: string;
   readonly sessionId: string;
+  /** True when this caller authenticated with a paired device credential. */
+  readonly isPairedDevice?: boolean;
 }
 
 declare module 'fastify' {
@@ -81,6 +83,55 @@ export async function verifySessionToken(
   };
 }
 
+/**
+ * Paths a paired device may reach.
+ *
+ * A phone holds `deviceId:clientSecret`, which is an edge credential, not a town
+ * session — before this the approval tab called `/api/approvals` with it and got
+ * 401 every time. The device is allowed exactly what a phone needs: see and
+ * decide approvals, and mint a socket ticket. Everything else stays closed, so a
+ * lost phone cannot rewrite configuration.
+ */
+const DEVICE_ALLOWED_PREFIXES = ['/api/approvals', '/api/ws-ticket'];
+
+function deviceMayReach(pathname: string): boolean {
+  return DEVICE_ALLOWED_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(prefix + '/'),
+  );
+}
+
+/**
+ * Verifies a paired device's `deviceId:clientSecret` and returns a pseudo user.
+ *
+ * The role is `DEVICE`; the preHandler refuses any path outside the whitelist.
+ */
+export async function verifyDeviceCredential(
+  ctx: TownServerContext,
+  rawToken: string,
+): Promise<AuthenticatedTownUser | null> {
+  const separator = rawToken.indexOf(':');
+  if (separator <= 0) return null;
+  const deviceId = rawToken.slice(0, separator);
+  const secret = rawToken.slice(separator + 1);
+  if (!deviceId || !secret) return null;
+
+  const res = await ctx.pool.query<{ token_id: string }>(
+    `SELECT token_id FROM edge_pairing_tokens
+      WHERE device_id = $1 AND client_secret_hash = $2 AND status = 'PAIRED'
+      LIMIT 1`,
+    [deviceId, hashToken(secret)],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    sessionId: String(row.token_id),
+    userId: `device:${deviceId}`,
+    username: deviceId,
+    role: 'DEVICE',
+    isPairedDevice: true,
+  };
+}
+
 export function registerAuthHook(app: FastifyInstance, ctx: TownServerContext): void {
   app.addHook('preHandler', async (request: FastifyRequest, reply: FastifyReply) => {
     const rawUrl = request.url ?? '';
@@ -102,11 +153,18 @@ export function registerAuthHook(app: FastifyInstance, ctx: TownServerContext): 
       });
     }
 
-    const user = await verifySessionToken(ctx, token);
+    const user = (await verifySessionToken(ctx, token)) ?? (await verifyDeviceCredential(ctx, token));
     if (!user) {
       return reply.code(401).send({
         error: 'UNAUTHORIZED',
         message: 'Session invalid or expired',
+      });
+    }
+
+    if (user.isPairedDevice && !deviceMayReach(pathname)) {
+      return reply.code(403).send({
+        error: 'DEVICE_SCOPE',
+        message: 'A paired device may only reach approvals and its own socket ticket',
       });
     }
 

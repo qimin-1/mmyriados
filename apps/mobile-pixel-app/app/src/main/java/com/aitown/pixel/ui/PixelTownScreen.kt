@@ -39,6 +39,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.aitown.pixel.net.ApprovalDto
+import com.aitown.pixel.net.ApprovalsApi
 import com.aitown.pixel.net.TownClient
 import com.aitown.pixel.pairing.CredentialStore
 import com.aitown.pixel.pairing.PairingApi
@@ -69,6 +71,9 @@ fun PixelTownScreen() {
     var paired by remember { mutableStateOf(store.isPaired) }
 
     var permissionItems by remember { mutableStateOf(PermissionInspector.items(context)) }
+    // Bumped when the socket says an approval is waiting, so the panel reloads
+    // without the owner having to switch tabs.
+    var approvalRefresh by remember { mutableIntStateOf(0) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _source, event ->
@@ -96,6 +101,17 @@ fun PixelTownScreen() {
                 }
                 is TownClient.State.Connecting -> connLabel = "连接中"
                 is TownClient.State.Reconnecting -> connLabel = "重连 " + state.attempt
+                is TownClient.State.ApprovalRequested -> {
+                    // A worker is blocked on a person: bring the approval tab up
+                    // rather than waiting for the owner to go looking.
+                    tab = 3
+                    approvalRefresh += 1
+                }
+                is TownClient.State.AgentChanged -> {
+                    val updated = state.agent
+                    agents = agents.map { if (it.agentId == updated.agentId) updated else it }
+                        .ifEmpty { listOf(updated) }
+                }
             }
         }
     }
@@ -134,7 +150,7 @@ fun PixelTownScreen() {
                 2 -> PermissionPanel(items = permissionItems, onRefresh = {
                     permissionItems = PermissionInspector.items(context)
                 })
-                else -> ApprovalPanel(zones = zones)
+                else -> ApprovalPanel(store = store, refreshKey = approvalRefresh)
             }
         }
     }
@@ -385,14 +401,33 @@ private fun PermissionPanel(items: List<PermissionItem>, onRefresh: () -> Unit) 
 }
 
 /**
- * The approval/pulse tab.
+ * The approval tab: the real pending queue, with a decision per row.
  *
- * Pending approvals are read from the same endpoint the web console uses; the
- * list is empty when nothing is waiting, which is an honest empty state rather
- * than a placeholder card.
+ * It used to list zones and call itself "approvals" — a placeholder that could
+ * never approve anything. Rows come from `GET /api/approvals?status=PENDING` and
+ * the two buttons reach `POST /api/approvals/:id/decide`, so a worker blocked on
+ * a captcha can be released from the phone the owner is actually holding.
  */
 @Composable
-private fun ApprovalPanel(zones: List<ZoneDto>) {
+private fun ApprovalPanel(store: CredentialStore, refreshKey: Int) {
+    val scope = rememberCoroutineScope()
+    var approvals by remember { mutableStateOf(emptyList<ApprovalDto>()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busyId by remember { mutableStateOf<String?>(null) }
+    var reloads by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(refreshKey, reloads) {
+        if (!store.isPaired) {
+            error = "未配对：先在配对页填写地址与配对码"
+            approvals = emptyList()
+            return@LaunchedEffect
+        }
+        error = null
+        runCatching { withContext(Dispatchers.IO) { ApprovalsApi(store).pending() } }
+            .onSuccess { approvals = it }
+            .onFailure { error = it.message ?: "读取失败" }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -400,16 +435,67 @@ private fun ApprovalPanel(zones: List<ZoneDto>) {
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("审批与脉冲", color = Color.White, style = MaterialTheme.typography.titleMedium)
-        Text("当前可见区域 " + zones.size + " 个", color = Color(0xFF94A3B8))
-        zones.take(10).forEach { zone ->
-            Row(
+        Text("待办审批", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        error?.let { Text(it, color = Color(0xFFF87171)) }
+        if (approvals.isEmpty() && error == null) {
+            Text("没有等待中的审批", color = Color(0xFF94A3B8))
+        }
+
+        approvals.forEach { approval ->
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(zone.displayName, color = Color(0xFFE2E8F0))
-                Text(zone.adapterType, color = Color(0xFF64748B))
+                Text(approval.riskCategory, color = Color(0xFF38BDF8))
+                Text(approval.actionSummary, color = Color(0xFFE2E8F0))
+                Text(
+                    listOfNotNull(approval.zoneId, approval.taskId?.take(8)).joinToString(" · "),
+                    color = Color(0xFF64748B),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = busyId == null,
+                        onClick = {
+                            busyId = approval.approvalId
+                            scope.launch {
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        ApprovalsApi(store).decide(approval.approvalId, true)
+                                    }
+                                }.onSuccess {
+                                    approvals = approvals.filterNot {
+                                        it.approvalId == approval.approvalId
+                                    }
+                                }.onFailure { error = it.message ?: "提交失败" }
+                                busyId = null
+                            }
+                        },
+                    ) { Text("批准") }
+                    OutlinedButton(
+                        enabled = busyId == null,
+                        onClick = {
+                            busyId = approval.approvalId
+                            scope.launch {
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        ApprovalsApi(store).decide(approval.approvalId, false)
+                                    }
+                                }.onSuccess {
+                                    approvals = approvals.filterNot {
+                                        it.approvalId == approval.approvalId
+                                    }
+                                }.onFailure { error = it.message ?: "提交失败" }
+                                busyId = null
+                            }
+                        },
+                    ) { Text("驳回") }
+                }
             }
         }
+
+        OutlinedButton(
+            onClick = { reloads += 1 },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("刷新") }
     }
 }
