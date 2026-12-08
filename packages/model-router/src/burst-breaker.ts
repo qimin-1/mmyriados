@@ -8,6 +8,14 @@ export class QuotaBlockedError extends Error {
   readonly reason: 'BURST_CIRCUIT_BREAKER' | 'ORANGE_SOFT_STOP' | 'RED_LOCKED';
   readonly scopeType?: QuotaScopeType;
   readonly scopeId?: string;
+  /**
+   * Tokens this run spent before it was stopped, when the caller knows them.
+   *
+   * The soft budget is checked between hops, so the run that trips it has already
+   * paid for its earlier hops. Without this the parking path wrote no usage and
+   * the resumed task started from a full budget — the same overshoot every time.
+   */
+  tokensSpent?: number;
 
   constructor(
     reason: 'BURST_CIRCUIT_BREAKER' | 'ORANGE_SOFT_STOP' | 'RED_LOCKED',

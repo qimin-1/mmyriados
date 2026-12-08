@@ -67,6 +67,20 @@ export async function recordInjectedPlaybooks(
     "INSERT INTO task_checkpoints (task_id, step_seq, last_step_idempotency, key_facts_json) VALUES ($1, 0, $2::uuid, jsonb_build_object('injected_playbook_ids', $3::jsonb)) ON CONFLICT (task_id) DO UPDATE SET key_facts_json = COALESCE(task_checkpoints.key_facts_json, '{}'::jsonb) || EXCLUDED.key_facts_json, updated_at = NOW()",
     [taskId, idempotencyKey, JSON.stringify([...playbookIds])],
   );
+  // The spec names `tasks.injected_playbooks` as the task's record of what it was
+  // taught. The checkpoint copy is what the ops routes read (it is the only place
+  // that exists per step), so both are written from the same array rather than
+  // letting the column stay permanently empty.
+  await pool
+    .query(
+      `UPDATE tasks
+          SET injected_playbooks = ARRAY(
+            SELECT DISTINCT u FROM unnest(injected_playbooks || $2::uuid[]) AS u
+          )
+        WHERE task_id = $1`,
+      [taskId, [...playbookIds]],
+    )
+    .catch(() => undefined);
 }
 
 /** Reads the playbook ids recorded for a task; empty when none were injected. */

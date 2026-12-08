@@ -20,6 +20,9 @@ export interface TaskIdentityRow {
   /** Spent so far; read at each hop so the soft budget can be enforced mid-task. */
   tokens_consumed: string | number;
   rework_count: number;
+  /** Set when the task serves a campaign; that campaign has its own daily budget. */
+  campaign_id?: string | null;
+  campaign_daily_token_budget?: string | number | null;
 }
 
 export interface AgentIdentityRow {
@@ -33,7 +36,12 @@ export interface AgentIdentityRow {
 
 export async function loadTask(pool: Pool, taskId: string): Promise<TaskIdentityRow | null> {
   const res = await pool.query(
-    'SELECT task_id, title, target_zone_id, assigned_agent_id, reviewer_agent_id, status, objective_spec, virtual_token_limit, tokens_consumed, rework_count FROM tasks WHERE task_id = $1',
+    `SELECT t.task_id, t.title, t.target_zone_id, t.assigned_agent_id, t.reviewer_agent_id,
+            t.status, t.objective_spec, t.virtual_token_limit, t.tokens_consumed, t.rework_count,
+            t.campaign_id, c.daily_token_budget AS campaign_daily_token_budget
+       FROM tasks t
+       LEFT JOIN campaigns c ON c.campaign_id = t.campaign_id
+      WHERE t.task_id = $1`,
     [taskId],
   );
   return (res.rows[0] as TaskIdentityRow | undefined) ?? null;
@@ -124,6 +132,25 @@ export async function settleTask(
   await pool.query(
     'UPDATE tasks SET status = $2, tokens_consumed = tokens_consumed + $3 WHERE task_id = $1',
     [taskId, 'VERIFY_PENDING', tokensUsed],
+  );
+}
+
+/**
+ * Adds a run's usage without touching status.
+ *
+ * Suspension and quota-stop paths need this: `settleTask` is only for the happy
+ * path, so a task that parked kept `tokens_consumed = 0` for the run that just
+ * spent real money and resumed with its budget intact.
+ */
+export async function recordTaskTokens(
+  pool: Pool,
+  taskId: string,
+  tokensUsed: number,
+): Promise<void> {
+  if (!Number.isFinite(tokensUsed) || tokensUsed <= 0) return;
+  await pool.query(
+    'UPDATE tasks SET tokens_consumed = tokens_consumed + $2 WHERE task_id = $1',
+    [taskId, Math.round(tokensUsed)],
   );
 }
 
@@ -339,14 +366,22 @@ export async function verifiedSkills(
 export async function latestCheckpoint(
   pool: Pool,
   taskId: string,
-): Promise<{ compacted_summary: string | null; pending_user_directives: unknown } | null> {
+): Promise<{
+  compacted_summary: string | null;
+  pending_user_directives: unknown;
+  recent_raw_turns_json?: unknown;
+} | null> {
   const res = await pool.query(
-    'SELECT compacted_summary, pending_user_directives FROM task_checkpoints WHERE task_id = $1 ORDER BY step_seq DESC LIMIT 1',
+    'SELECT compacted_summary, pending_user_directives, recent_raw_turns_json FROM task_checkpoints WHERE task_id = $1 ORDER BY step_seq DESC LIMIT 1',
     [taskId],
   );
   return (
     (res.rows[0] as
-      | { compacted_summary: string | null; pending_user_directives: unknown }
+      | {
+          compacted_summary: string | null;
+          pending_user_directives: unknown;
+          recent_raw_turns_json?: unknown;
+        }
       | undefined) ?? null
   );
 }

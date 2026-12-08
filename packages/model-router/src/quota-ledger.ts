@@ -273,6 +273,24 @@ export class QuotaLedgerService {
       if (zoneLedger?.threshold_state === 'YELLOW') yellowActive = true;
     }
 
+    // A campaign's budget is checked after the zone's: whichever is tighter wins,
+    // and the campaign ledger is what bounds a decree that spans many zones.
+    if (context?.campaignId) {
+      const campaignLedger = await this.getLedger('CAMPAIGN', context.campaignId, tz);
+      if (
+        campaignLedger?.threshold_state === 'ORANGE_SOFT_STOP' ||
+        campaignLedger?.threshold_state === 'RED_LOCKED'
+      ) {
+        throw new QuotaBlockedError(
+          'ORANGE_SOFT_STOP',
+          `Campaign ${context.campaignId} reached 100% of its daily budget`,
+          'CAMPAIGN',
+          context.campaignId,
+        );
+      }
+      if (campaignLedger?.threshold_state === 'YELLOW') yellowActive = true;
+    }
+
     return { yellowActive };
   }
 
@@ -323,6 +341,22 @@ export class QuotaLedgerService {
         scopeType: 'ZONE',
         scopeId: params.context.zoneId,
         virtualLimitTokens: params.context.zoneDailyLimit ?? this.defaultZoneDailyLimit,
+        usage: params.usage,
+        ownerTimezone: tz,
+        now,
+        taskId: params.context.taskId,
+        zoneId: params.context.zoneId,
+      });
+    }
+
+    // Campaign spend is billed in addition to the zone: the zone ledger answers
+    // "is this zone over its day", the campaign ledger answers "is this decree
+    // over its day", and a campaign crosses zones.
+    if (params.context?.campaignId && params.context.campaignDailyLimit !== undefined) {
+      await this.recordAtomicDelta({
+        scopeType: 'CAMPAIGN',
+        scopeId: params.context.campaignId,
+        virtualLimitTokens: params.context.campaignDailyLimit,
         usage: params.usage,
         ownerTimezone: tz,
         now,

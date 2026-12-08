@@ -7,6 +7,54 @@
 import type { Pool } from 'pg';
 
 /**
+ * Draws tokens out of the mayor's reserve pool for one owner-timezone day.
+ *
+ * `grantReserveQuota` used to raise the zone's ceiling and never debit anything,
+ * so the pool had a size on paper and no floor: a manager could grant every
+ * zone an unlimited top-up as long as its two grants lasted. The conditional
+ * update is the floor — it only matches while the draw fits inside the pool.
+ */
+export async function debitReservePool(
+  pool: Pool,
+  tokens: number,
+  ledgerDate: string,
+): Promise<{ ok: true; remaining: number } | { ok: false; reason: string; remaining: number }> {
+  const debited = await pool.query<{ remaining: string | number }>(
+    `UPDATE quota_ledgers
+        SET consumed_tokens = consumed_tokens + $2,
+            updated_at = NOW()
+      WHERE ledger_date = $1::date
+        AND scope_type = 'MAYOR_RESERVE_POOL'
+        AND scope_id = 'MAYOR_RESERVE_POOL'
+        AND consumed_tokens + $2 <= virtual_limit_tokens + manual_topup_tokens
+      RETURNING (virtual_limit_tokens + manual_topup_tokens) - consumed_tokens AS remaining`,
+    [ledgerDate, tokens],
+  );
+  if ((debited.rowCount ?? 0) > 0) {
+    return { ok: true, remaining: Number(debited.rows[0]?.remaining ?? 0) };
+  }
+
+  // Nothing was drawn: either the pool is not seeded for today or the draw does
+  // not fit. The caller needs to know which, so read the row back.
+  const current = await pool.query<{ remaining: string | number | null }>(
+    `SELECT (virtual_limit_tokens + manual_topup_tokens) - consumed_tokens AS remaining
+       FROM quota_ledgers
+      WHERE ledger_date = $1::date
+        AND scope_type = 'MAYOR_RESERVE_POOL'
+        AND scope_id = 'MAYOR_RESERVE_POOL'`,
+    [ledgerDate],
+  );
+  if (!current.rows[0]) {
+    return { ok: false, reason: 'reserve pool is not funded for today', remaining: 0 };
+  }
+  return {
+    ok: false,
+    reason: 'draw exceeds the reserve pool',
+    remaining: Number(current.rows[0].remaining ?? 0),
+  };
+}
+
+/**
  * Adds tokens to a zone's ledger for one owner-timezone day.
  *
  * `ledgerDate` is passed in rather than taken from `CURRENT_DATE`: the spec

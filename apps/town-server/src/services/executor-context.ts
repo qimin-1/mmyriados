@@ -13,6 +13,7 @@ import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
 import { toBorrowedSkill, toCoreMemoryBlock, toPlaybookCard } from './executor-mappers.js';
+import type { PersistedTurn } from './task-checkpoint-turns.js';
 import { recordInjectedPlaybooks } from './tool-repo-memory.js';
 import {
   coreMemoryBlocksFor,
@@ -34,6 +35,13 @@ export interface StepContext {
   readonly systemPromptMessages: readonly string[];
   /** Playbook ids that made it into slot 3, so settlement can score them. */
   readonly injectedPlaybookIds: readonly string[];
+  /**
+   * The checkpoint's persisted turns, so a resumed task continues with its own
+   * history instead of starting from the system prompt alone.
+   */
+  readonly recentTurns: readonly PersistedTurn[];
+  /** True when the prompt reached the compaction threshold (default 85%). */
+  readonly compactionDue: boolean;
 }
 
 /** Physical context window assumed when the endpoint does not declare one. */
@@ -99,6 +107,10 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
   const roleText = await resolveRolePrompt(input.pool, input.role);
   const compacted = checkpoint?.compacted_summary;
 
+  const persistedTurns: PersistedTurn[] = Array.isArray(checkpoint?.recent_raw_turns_json)
+    ? (checkpoint!.recent_raw_turns_json as PersistedTurn[])
+    : [];
+
   const assembled = assembleAgentContext({
     role: input.role as AgentRole,
     physicalContextLimit: input.physicalContextLimit ?? DEFAULT_PHYSICAL_CONTEXT_LIMIT,
@@ -107,6 +119,7 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
     coreMemoryBlocks: memoryBlocks,
     borrowedSkills: borrowed,
     playbooks: playbookCards,
+    recentRawTurns: persistedTurns,
     taskObjective: input.objective,
     ...(compacted ? { compactedSummary: compacted } : {}),
     ...(directiveText.length > 0 ? { userDirectives: directiveText } : {}),
@@ -132,6 +145,8 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
   return {
     systemPromptMessages: messages,
     injectedPlaybookIds: assembled.injectedPlaybookIds,
+    recentTurns: assembled.slots.slot5RecentRawTurns as readonly PersistedTurn[],
+    compactionDue: assembled.shouldTriggerCompaction,
   };
 }
 

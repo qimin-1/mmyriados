@@ -18,6 +18,7 @@ import { MAX_TOOL_OUTPUT, readHopResponse, type ToolCallLike } from './executor-
 import { describeTrace, makeTraceEntry, type StepTraceEntry } from './step-trace.js';
 import { assistantTurn, systemTurn, toolResultTurn, userTurn } from './executor-messages.js';
 import { KERNEL_TOOL_DEFINITIONS } from './kernel-tools.js';
+import type { PersistedTurn } from './task-checkpoint-turns.js';
 import { canCallTool } from './tool-rbac.js';
 import { stepCeilingSummary, stepStageLabel } from './task-executor-support.js';
 
@@ -41,7 +42,22 @@ export interface LoopDeps {
   /** Reads a zone's declared business tools; supplied by the caller. */
   loadZoneTools: (zoneId: string) => Promise<ToolDefinition[]>;
   /** Builds the six context slots for one step. */
-  loadContext: (input: ContextInput) => Promise<{ systemPromptMessages: readonly string[] }>;
+  loadContext: (input: ContextInput) => Promise<{
+    systemPromptMessages: readonly string[];
+    /** Turns restored from the checkpoint, oldest first. */
+    recentTurns?: readonly PersistedTurn[];
+    /** True when the prompt reached the compaction threshold (default 85%). */
+    compactionDue?: boolean;
+  }>;
+  /**
+   * Writes this step's turns to the checkpoint.
+   *
+   * In-memory `messages` dies with the process: without this, a restart or a
+   * quota parking resumes the task with no memory of what it already did.
+   */
+  persistTurns?: (turns: readonly PersistedTurn[]) => Promise<void>;
+  /** Folds old turns into the checkpoint's compacted summary. */
+  compactTurns?: () => Promise<void>;
   modelRouter: {
     chatCompletion(input: {
       routingTag?: string;
@@ -113,7 +129,30 @@ export async function runToolLoop(
   for (const slot of context.systemPromptMessages) {
     messages.push(systemTurn(slot));
   }
-  messages.push(userTurn(objective));
+  // Resume path: replay the turns this task already took, so a task that parked
+  // overnight continues from its own history rather than from the prompt alone.
+  const restored = context.recentTurns ?? [];
+  for (const turn of restored) {
+    if (turn.role === 'assistant') {
+      messages.push({ role: 'assistant', content: turn.content });
+    } else if (turn.role === 'tool') {
+      messages.push(toolResultTurn(turn.toolCallId ?? '', turn.toolName ?? 'tool', turn.content));
+    } else {
+      messages.push({ role: 'user', content: turn.content });
+    }
+  }
+  // The objective is the current instruction, not a replay: skip it when the
+  // last restored turn already carried the same text.
+  const lastRestored = restored[restored.length - 1];
+  if (!lastRestored || lastRestored.role !== 'user' || lastRestored.content !== objective) {
+    messages.push(userTurn(objective));
+  }
+
+  // Threshold crossed: fold the oldest turns before the next hop, so the prompt
+  // stops growing instead of being clamped turn by turn at request time.
+  if (context.compactionDue) {
+    await deps.compactTurns?.().catch(() => undefined);
+  }
 
   let tokensUsed = 0;
   let replyText = '';
@@ -129,13 +168,17 @@ export async function runToolLoop(
     if (deps.isEmergencyStopped()) break;
 
     if (budgetExhausted(spentBefore + tokensUsed, taskBudget)) {
-      throw new QuotaBlockedError(
+      const blocked = new QuotaBlockedError(
         'ORANGE_SOFT_STOP',
         'task ' + task.task_id + ' reached its token budget (' +
           (spentBefore + tokensUsed) + ' / ' + taskBudget + ')',
         'ZONE',
         task.target_zone_id,
       );
+      // What this run already spent has to reach the row before the task parks,
+      // or resume re-grants the full budget and the task overshoots again forever.
+      blocked.tokensSpent = tokensUsed;
+      throw blocked;
     }
 
     deps.publishPulse({
@@ -157,6 +200,14 @@ export async function runToolLoop(
       // YELLOW throttles the field workforce, not management: a worker's thinking
       // drops one gear, a manager's does not (spec §5.3).
       isWorkerNpc: agent.role === 'WORKER_NPC',
+      // A campaign task is billed against the decree's own daily ceiling as well
+      // as the zone's, so one campaign cannot drain every zone it touches.
+      ...(task.campaign_id
+        ? {
+            campaignId: task.campaign_id,
+            campaignDailyLimit: Number(task.campaign_daily_token_budget ?? 0),
+          }
+        : {}),
     };
 
     let raw = await deps.modelRouter.chatCompletion({
@@ -208,6 +259,18 @@ export async function runToolLoop(
 
     if (hop.toolCalls.length === 0) {
       replyText = deps.scrubber.scrub(hop.content);
+      // The final answer is a turn too: a task that crashes at settlement should
+      // not have to answer again from scratch.
+      await deps
+        .persistTurns?.([
+          {
+            turnIndex: step,
+            role: 'assistant',
+            content: replyText,
+            ...(hop.reasoning ? { reasoning_content: hop.reasoning } : {}),
+          },
+        ])
+        .catch(() => undefined);
       break;
     }
 
@@ -218,6 +281,7 @@ export async function runToolLoop(
     let suspended = false;
     let parkedAsync = false;
     const resultPreviews: string[] = [];
+    const hopTurns: PersistedTurn[] = [];
     for (const call of hop.toolCalls) {
       const outcome = await executeToolCall({ dispatcher: deps.dispatcher, scrubber: deps.scrubber }, call, {
         zoneId: task.target_zone_id,
@@ -244,6 +308,13 @@ export async function runToolLoop(
 
       const visible = outcome.content.slice(0, MAX_TOOL_OUTPUT);
       messages.push(toolResultTurn(call.id, call.function.name, visible));
+      hopTurns.push({
+        turnIndex: step,
+        role: 'tool',
+        toolCallId: call.id,
+        toolName: call.function.name,
+        content: visible,
+      });
 
       if (outcome.suspendTask) {
         suspended = true;
@@ -251,6 +322,20 @@ export async function runToolLoop(
         break;
       }
     }
+    // The hop is persisted only once every tool result is in hand: a crash
+    // mid-hop must not leave an assistant turn whose calls have no answers.
+    await deps
+      .persistTurns?.([
+        {
+          turnIndex: step,
+          role: 'assistant',
+          content: deps.scrubber.scrub(hop.content),
+          ...(hop.reasoning ? { reasoning_content: hop.reasoning } : {}),
+        },
+        ...hopTurns,
+      ])
+      .catch(() => undefined);
+
     // Push one complete entry: which tools, with what arguments, what came back.
     trace.push(
       makeTraceEntry({

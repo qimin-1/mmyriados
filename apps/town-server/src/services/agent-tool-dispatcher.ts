@@ -17,7 +17,6 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { assertScheduleGuardrails, nextCronRunAfter } from '@ai-town/kernel-core';
-import { getOwnerDateString } from '@ai-town/model-router';
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
@@ -32,6 +31,7 @@ import {
   touchSkillBorrow,
 } from './tool-repo-memory.js';
 import {
+  appendTaskArtifact,
   archiveChildren,
   archiveRoots,
   countActiveZoneTimers,
@@ -41,14 +41,8 @@ import {
   listMySchedules,
   taskSnapshot,
 } from './tool-repo-tasks.js';
-import {
-  claimReserveGrant,
-  parkTaskOnAsyncJob,
-  resumeAgent,
-  suspendedAgentIds,
-  suspendTaskForHuman,
-  topupZoneQuota,
-} from './tool-repo-quota.js';
+import { suspendTaskForHuman } from './tool-repo-quota.js';
+import { grantReserveQuotaTool, registerAsyncJobTool } from './dispatcher-quota-tools.js';
 
 export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCEPTION';
 
@@ -161,6 +155,13 @@ export interface DispatcherDeps {
    * blocks external deletions in *every* mode, including FULL_OPEN_SANDBOX.
    */
   getAutonomyMode?: () => Promise<string>;
+  /**
+   * Seeds the mayor's reserve pool for the owner's day, returning its size.
+   *
+   * Optional because the pool is normally funded when the quota board is read;
+   * when absent a grant simply requires the row to already exist.
+   */
+  reservePool?: (ownerTimezone: string) => Promise<{ reserveLimitTokens: number }>;
   /**
    * Announces a newly created task on the event queue.
    *
@@ -278,7 +279,7 @@ export class AgentToolDispatcher {
       case 'save_depot_artifact':
         return this.saveDepotArtifact(args, agent);
       case 'dispatch_task':
-        return this.dispatchTask(args);
+        return this.dispatchTask(args, agent);
       case 'create_agent_schedule':
         return this.createSchedule(args, agent);
       case 'cancel_agent_schedule':
@@ -434,6 +435,12 @@ export class AgentToolDispatcher {
       isPinned: args['isPinned'] === true,
     });
 
+    // The task's own record of what it produced; the depot row alone cannot
+    // answer "what did this task make".
+    await appendTaskArtifact(this.deps.pool, agent.taskId, artifact.artifactUri).catch(
+      () => undefined,
+    );
+
     return {
       content: `artifact stored: ${artifact.artifactUri} (${buffer.byteLength} bytes, 0444)`,
       orbType: 'DEPOT',
@@ -441,7 +448,10 @@ export class AgentToolDispatcher {
     };
   }
 
-  private async dispatchTask(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+  private async dispatchTask(
+    args: Record<string, unknown>,
+    agent: { agentId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
     const title = String(args['title'] ?? '');
     const targetZoneId = String(args['targetZoneId'] ?? '');
     if (!title || !targetZoneId) {
@@ -454,6 +464,8 @@ export class AgentToolDispatcher {
       assignedAgentId: args['assignedAgentId'] ? String(args['assignedAgentId']) : null,
       priority: Number(args['priority'] ?? 50),
       objectiveSpec: (args['objectiveSpec'] as Record<string, unknown>) ?? {},
+      // The asking task is the parent, and the child inherits its campaign.
+      parentTaskId: agent.taskId,
     });
 
     const assignee = args['assignedAgentId'] ? String(args['assignedAgentId']) : null;
@@ -549,83 +561,18 @@ export class AgentToolDispatcher {
     return { content: JSON.stringify(rows), productive: false };
   }
 
-  /**
-   * Tops up a zone from the mayor's reserve pool.
-   *
-   * The declared schema is `{scopeType, scopeId, topupTokens}` while the handler
-   * only read `{zoneId, extraTokens}`, so a model calling it as documented was
-   * always rejected. The two reserve grants a task may spend (spec §5.3) were
-   * never counted either, which made the ceiling advisory.
-   */
   private async grantReserveQuota(
     args: Record<string, unknown>,
     agent: { taskId: string },
   ): Promise<ToolExecutionResult> {
-    const scopeType = String(args['scopeType'] ?? 'ZONE').toUpperCase();
-    const zoneId = String(args['scopeId'] ?? args['zoneId'] ?? '');
-    const extraTokens = Number(args['topupTokens'] ?? args['extraTokens'] ?? 0);
-    if (scopeType !== 'ZONE') {
-      return {
-        content: `ERROR: unsupported scopeType ${scopeType}; only ZONE can be topped up`,
-        productive: false,
-      };
-    }
-    if (!zoneId || extraTokens <= 0) {
-      return { content: 'ERROR: scopeId and positive topupTokens are required', productive: false };
-    }
-
-    const granted = await claimReserveGrant(this.deps.pool, agent.taskId);
-    if (!granted) {
-      return {
-        content: 'ERROR: reserve grants exhausted for this task (max 2)',
-        productive: false,
-      };
-    }
-
-    // The owner's day, not the server's: at 02:00 in Shanghai the UTC date is
-    // still yesterday, and the ledger row for "today" would not exist yet.
-    const timezone = (await this.deps.getOwnerTimezone?.()) ?? 'Asia/Shanghai';
-    await topupZoneQuota(this.deps.pool, zoneId, extraTokens, getOwnerDateString(timezone));
-
-    // Wake anything the extra budget can now resume (chain #2).
-    const suspended = await suspendedAgentIds(this.deps.pool);
-    for (const agentId of suspended) {
-      await resumeAgent(this.deps.pool, agentId);
-    }
-
-    return {
-      content: `granted ${extraTokens} tokens to ${zoneId}; ${suspended.length} suspended agent(s) resumed`,
-      orbType: 'TOOL_CALL',
-      productive: true,
-    };
+    return grantReserveQuotaTool(this.deps, args, agent);
   }
 
-  /**
-   * Parks the task behind a long-running background job (spec §2.3 / §10.4).
-   *
-   * `WAITING_ASYNC` releases the interaction slot without waiting for a person:
-   * the job handle is recorded, the agent sleeps at zero token cost, and
-   * `ZONE_JOB_FINISHED` wakes it. The tool was declared and routed but had no
-   * handler, so the only way into that state was not reachable.
-   */
   private async registerAsyncJob(
     args: Record<string, unknown>,
     agent: { agentId: string; taskId: string },
   ): Promise<ToolExecutionResult> {
-    const jobRef = String(args['jobRef'] ?? '').trim();
-    if (!jobRef) {
-      return { content: 'ERROR: jobRef is required', productive: false };
-    }
-
-    await parkTaskOnAsyncJob(this.deps.pool, agent.taskId, agent.agentId, jobRef);
-
-    return {
-      content: `task parked on background job ${jobRef}; ZONE_JOB_FINISHED will wake it`,
-      orbType: 'TOOL_CALL',
-      suspendTask: true,
-      parkedAsync: true,
-      productive: true,
-    };
+    return registerAsyncJobTool(this.deps, args, agent);
   }
 
   private async requestHumanAssist(

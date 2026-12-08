@@ -151,6 +151,9 @@ async function main(): Promise<void> {
     /** Only shapes the refusal text; the delete gate blocks in every mode. */
     getAutonomyMode: () =>
       ctx.configStore.getValue('global.autonomy_mode').catch(() => 'FULL_OPEN_SANDBOX'),
+    /** A grant draws from the pool, so the pool must exist before it can be drawn. */
+    reservePool: (ownerTimezone: string) =>
+      ctx.quotaLedger.ensureReservePool({ ownerTimezone }),
     /** A task created through `dispatch_task` is inert until its event lands. */
     announceTask: async ({ taskId, agentId, zoneId }) => {
       await ctx.eventQueue.enqueueEvent(pool, {

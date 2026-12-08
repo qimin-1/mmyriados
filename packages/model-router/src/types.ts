@@ -164,7 +164,14 @@ export type QuotaScopeType =
   | 'ENDPOINT'
   | 'ZONE'
   | 'MAYOR_RESERVE_POOL'
-  | 'SYSTEM_OVERHEAD';
+  | 'SYSTEM_OVERHEAD'
+  /**
+   * A long-running campaign's own daily ceiling (`campaigns.daily_token_budget`).
+   *
+   * Campaign work spans zones, so the zone ledger cannot bound it: one decree
+   * could otherwise drain every zone it touches and still look healthy per zone.
+   */
+  | 'CAMPAIGN';
 
 export interface QuotaChargeContext {
   zoneId?: string;
@@ -176,6 +183,9 @@ export interface QuotaChargeContext {
   zoneDailyLimit?: number;
   systemOverheadDailyLimit?: number;
   reserveDailyLimit?: number;
+  /** Set when the task belongs to a campaign; billed against its own ledger. */
+  campaignId?: string;
+  campaignDailyLimit?: number;
 }
 
 export interface ChatCompletionRequest {

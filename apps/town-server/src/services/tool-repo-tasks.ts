@@ -12,6 +12,8 @@ export interface TaskInsertInput {
   readonly assignedAgentId: string | null;
   readonly priority: number;
   readonly objectiveSpec: Record<string, unknown>;
+  /** The task that asked for this one; NULL for owner-originated work. */
+  readonly parentTaskId?: string | null;
 }
 
 export interface ScheduleInsertInput {
@@ -28,15 +30,20 @@ export interface ScheduleInsertInput {
 }
 
 export async function insertTask(pool: Pool, input: TaskInsertInput): Promise<string> {
+  // `campaign_id` is inherited from the parent rather than passed in: a child
+  // task is part of its parent's campaign by definition, and the campaign's
+  // daily budget only binds if the child actually carries the id.
   const res = await pool.query(
-    'INSERT INTO tasks (title, target_zone_id, assigned_agent_id, status, priority, objective_spec) VALUES ($1, $2, $3, $4, $5, $6::jsonb) RETURNING task_id',
+    `INSERT INTO tasks (title, target_zone_id, assigned_agent_id, status, priority, objective_spec, parent_task_id, campaign_id)
+     VALUES ($1, $2, $3, 'QUEUED', $4, $5::jsonb, $6, (SELECT campaign_id FROM tasks WHERE task_id = $6))
+     RETURNING task_id`,
     [
       input.title,
       input.targetZoneId,
       input.assignedAgentId,
-      'QUEUED',
       input.priority,
       JSON.stringify(input.objectiveSpec),
+      input.parentTaskId ?? null,
     ],
   );
   return String(res.rows[0]!['task_id']);
@@ -94,6 +101,28 @@ export async function listMySchedules(
     [agentId],
   );
   return res.rows;
+}
+
+/**
+ * Records a stored artifact against the task that produced it.
+ *
+ * `tasks.output_artifacts` was in the schema and never written, so a completed
+ * task gave no way back to what it made. Deduplicated because a retry of the
+ * same hop may save the same URI twice.
+ */
+export async function appendTaskArtifact(
+  pool: Pool,
+  taskId: string,
+  artifactUri: string,
+): Promise<void> {
+  await pool.query(
+    `UPDATE tasks
+        SET output_artifacts = ARRAY(
+          SELECT DISTINCT u FROM unnest(output_artifacts || ARRAY[$2]::text[]) AS u
+        )
+      WHERE task_id = $1`,
+    [taskId, artifactUri],
+  );
 }
 
 export async function archiveChildren(

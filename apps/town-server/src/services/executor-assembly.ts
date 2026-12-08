@@ -13,6 +13,7 @@ import type { AgentToolDispatcher } from './agent-tool-dispatcher.js';
 import { buildStepContext, type ContextInput } from './executor-context.js';
 import { runToolLoop, type LoopDeps } from './executor-loop.js';
 import { settleFromLoop } from './executor-settle-from-loop.js';
+import { appendRawTurns, compactCheckpointTurns } from './task-checkpoint-turns.js';
 import { extractZoneTools } from './task-executor-support.js';
 import { zoneUiSchema, type AgentIdentityRow, type TaskIdentityRow } from './task-executor-repo.js';
 
@@ -74,6 +75,12 @@ export function assembleLoopDeps(
     isEmergencyStopped: deps.isEmergencyStopped,
     publishPulse: deps.publishPulse,
     publishVisual: deps.publishVisual,
+    persistTurns: async (turns) => {
+      await appendRawTurns(deps.pool, task.task_id, turns);
+    },
+    compactTurns: async () => {
+      await compactCheckpointTurns(deps.pool, task.task_id);
+    },
     settle: async ({ replyText, tokensUsed, agentRole }) => {
       await settleFromLoop({
         pool: deps.pool,

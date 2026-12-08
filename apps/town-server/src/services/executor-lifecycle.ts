@@ -51,6 +51,7 @@ import {
   markAgentWaiting,
   nextQueuedTaskFor,
   parkTaskAtDoor,
+  recordTaskTokens,
   zoneStatus,
   type AgentIdentityRow,
   type TaskIdentityRow,
@@ -271,6 +272,9 @@ export class TaskExecutor {
       );
 
       if (outcome.suspended) {
+        // The run's spend belongs to the task even though it did not settle: a
+        // parked task that reports zero usage resumes with its whole budget back.
+        await recordTaskTokens(this.deps.pool, task.task_id, outcome.tokensUsed);
         // Two different parks: a person (short lease, captcha) or a background
         // job (slot released, woken by ZONE_JOB_FINISHED).
         nextState = outcome.parkedAsync ? 'WAITING_ASYNC' : 'SUSPENDED_HUMAN_ASSIST';
@@ -286,6 +290,12 @@ export class TaskExecutor {
        * `/api/quota/topup` resumes it once the budget is restored.
        */
       if (err instanceof QuotaBlockedError) {
+        // `tokensSpent` is set by the loop when the soft budget trips between
+        // hops; without this write the parked task looked like it had spent
+        // nothing and resumed with a full budget.
+        if (typeof err.tokensSpent === 'number') {
+          await recordTaskTokens(this.deps.pool, task.task_id, err.tokensSpent);
+        }
         await suspendTaskForQuota(this.deps.pool, task.task_id, agent.agent_id);
         // `disconnectZone` writes whatever `nextState` says, unconditionally. It
         // used to stay 'IDLE' here, so the release overwrote SUSPENDED_QUOTA a
