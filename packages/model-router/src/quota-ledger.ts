@@ -344,6 +344,48 @@ export class QuotaLedgerService {
   }
 
   /**
+   * Seeds the mayor's reserve pool for the current owner-timezone day.
+   *
+   * The pool's daily ceiling is `quota.mayor_daily_reserve_ratio` of the town's
+   * total endpoint budget. Run before a manager is told to draw on the reserve;
+   * idempotent, and never lowers a limit that a manual top-up already raised.
+   */
+  async ensureReservePool(params: {
+    readonly ratio?: number;
+    readonly ownerTimezone?: string;
+    readonly now?: Date;
+  } = {}): Promise<{ ledgerDate: string; reserveLimitTokens: number }> {
+    const tz = params.ownerTimezone ?? this.ownerTimezone;
+    const ledgerDate = getOwnerDateString(tz, params.now);
+    const ratio = params.ratio ?? SYSTEM_CONFIG_DEFAULTS['quota.mayor_daily_reserve_ratio'];
+
+    const totals = await this.pool.query<{ town_total: string | number | null }>(
+      'SELECT COALESCE(SUM(daily_virtual_quota), 0) AS town_total FROM api_endpoints WHERE enabled = TRUE',
+    );
+    const townTotal = Number(totals.rows[0]?.town_total ?? 0);
+    const reserveLimit = Math.max(0, Math.floor(townTotal * ratio));
+
+    // GREATEST keeps an earlier manual top-up from being reduced; a zero town
+    // total leaves whatever the table already holds untouched.
+    if (reserveLimit > 0) {
+      await this.pool.query(
+        `INSERT INTO quota_ledgers (
+           ledger_date, scope_type, scope_id, virtual_limit_tokens,
+           consumed_tokens, prompt_tokens_sum, thinking_tokens_sum, output_tokens_sum,
+           threshold_state, manual_topup_tokens, updated_at
+         ) VALUES ($1::date, 'MAYOR_RESERVE_POOL', 'MAYOR_RESERVE_POOL', $2, 0, 0, 0, 0, 'GREEN', 0, NOW())
+         ON CONFLICT (ledger_date, scope_type, scope_id)
+         DO UPDATE SET
+           virtual_limit_tokens = GREATEST(quota_ledgers.virtual_limit_tokens, EXCLUDED.virtual_limit_tokens),
+           updated_at = NOW()`,
+        [ledgerDate, reserveLimit],
+      );
+    }
+
+    return { ledgerDate, reserveLimitTokens: reserveLimit };
+  }
+
+  /**
    * Top-up (or reset) a quota ledger and trigger resume callback for SUSPENDED_QUOTA tasks.
    */
   async topupAndTriggerResume(params: {

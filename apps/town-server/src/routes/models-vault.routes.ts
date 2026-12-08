@@ -409,6 +409,14 @@ export function registerModelsVaultRoutes(
   app.get('/api/quota/ledgers', async (request) => {
     const q = request.query as { date?: string };
     const ownerTz = await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai');
+
+    // Fund the reserve before reading: the board is where an owner decides
+    // whether to release a zone from ORANGE_SOFT_STOP, and an unfunded pool
+    // would show as a line that can never be drawn on (spec §5.3).
+    await ctx.quotaLedger
+      .ensureReservePool({ ownerTimezone: ownerTz })
+      .catch(() => undefined);
+
     const ledgerDate = q.date ?? getOwnerDateString(ownerTz);
     const res = await ctx.pool.query(
       `SELECT * FROM quota_ledgers WHERE ledger_date = $1 ORDER BY scope_type, scope_id`,
