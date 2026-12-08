@@ -18,3 +18,6 @@ Thumbs.db
 .drill-tmp/
 apps/town-server/*.probe.mjs
 *.probe.mjs
+
+# Editor/agent snapshots: never commit a stale copy of a source file
+*.bak-*

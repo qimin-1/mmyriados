@@ -84,3 +84,12 @@ ai-town-os/
 ├── docs/                    # V6.1 开发规范与 DeepSeek 续接指南
 └── tests/                   # 跨仓库架构防漂移自动化护栏测试
 ```
+
+## 许可证
+
+本项目以 **GNU Affero General Public License v3.0**（AGPL-3.0）发布，全文见
+[`LICENSE`](LICENSE)。
+
+AGPL 的关键约束：如果你修改了本项目并通过网络向他人提供服务，你必须同样以
+AGPL-3.0 公开你修改后的完整源码。这挡住了「拿去做闭源 SaaS」的用法；个人自用、
+内部部署或开源衍生都不受影响。

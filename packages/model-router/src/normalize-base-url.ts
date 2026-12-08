@@ -2,7 +2,7 @@
  * Base-URL normalisation for model endpoints.
  *
  * Owners paste whatever the provider's docs show, which is usually the full
- * endpoint (`https://tokeniq.cn/v1/chat/completions`). Storing that verbatim
+ * endpoint (`https://api.example.com/v1/chat/completions`). Storing that verbatim
  * makes every derived URL wrong: the codec appends `/chat/completions` again and
  * the provider answers 404.
  *
@@ -28,7 +28,7 @@ const STRIPPABLE_SUFFIXES: readonly RegExp[] = [
  * - preserves any path prefix and query-free form otherwise
  *
  * Examples:
- *   `https://tokeniq.cn/v1/chat/completions` -> `https://tokeniq.cn/v1`
+ *   `https://api.example.com/v1/chat/completions` -> `https://api.example.com/v1`
  *   `https://api.openai.com/v1/`             -> `https://api.openai.com/v1`
  *   `https://x.cn/v1/embeddings/`            -> `https://x.cn/v1`
  */

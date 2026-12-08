@@ -8,8 +8,8 @@ import { normalizeEndpointBaseUrl } from './normalize-base-url.js';
  */
 describe('normalizeEndpointBaseUrl', () => {
   it('strips /chat/completions, the most commonly pasted suffix', () => {
-    expect(normalizeEndpointBaseUrl('https://tokeniq.cn/v1/chat/completions')).toBe(
-      'https://tokeniq.cn/v1',
+    expect(normalizeEndpointBaseUrl('https://api.example.com/v1/chat/completions')).toBe(
+      'https://api.example.com/v1',
     );
   });
 
