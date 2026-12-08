@@ -1,7 +1,12 @@
 import { create } from 'zustand';
+import { alertMessage, isBlockingAlert, isToastAlert } from './toast-alerts.js';
 import type { AutonomyMode, ChatMode, LeasePlane } from '@ai-town/shared-types';
 import { townApi } from '../api/client';
 import { DEFAULT_AGENTS, DEFAULT_ZONES } from '../scene3d/townLayout';
+import type { ChatContextPreview } from './chat-context-preview.js';
+import { hourOfDay, seasonOfMonth } from '../world/sunPath';
+import { coerceWeather } from '../world/worldResolve';
+import type { SeasonKey, WeatherKey, WeatherReport } from '../world/worldTypes';
 import type {
   ActiveBridge,
   AgentChatMessage,
@@ -100,6 +105,26 @@ export interface TownStoreState {
   agentPulses: Record<string, CyberpulseItem>;
   circuitTraffic: Record<string, number>;
   pulseMode: 'full' | 'minimal';
+  /* ---- the world: hour, weather, season, wind ---- */
+  /**
+   * Fractional hour of the day the town is lit with.
+   *
+   * When `followClock` is on this is overwritten by the real local time every few seconds; when
+   * it is off the hour is whatever the user set. It is stored as a number rather than as one of
+   * four presets because the sun moves continuously now, and "sunset" is a moment rather than a
+   * mode.
+   */
+  hour: number;
+  /** Whether the hour follows the real local clock. */
+  followClock: boolean;
+  weather: WeatherKey;
+  season: SeasonKey;
+  /** 0..1. Null means "whatever the weather implies". */
+  windOverride: number | null;
+  /** The last reading from a live weather provider, if one is configured. */
+  weatherReport: WeatherReport | null;
+  /** Whether the weather follows the live provider. Off until one is configured. */
+  followWeather: boolean;
   matrixOpen: boolean;
   activeInspectorTarget: InspectorTarget;
   activeHudPanel: HudPanelKind;
@@ -116,6 +141,14 @@ export interface TownStoreState {
   setBootstrapStatus: (status: BootstrapStatus | null) => void;
   setHostDoctor: (report: HostDoctorReport | null) => void;
   setPulseMode: (mode: 'full' | 'minimal') => void;
+  setHour: (hour: number) => void;
+  setFollowClock: (on: boolean) => void;
+  setWeather: (weather: WeatherKey) => void;
+  setSeason: (season: SeasonKey) => void;
+  setWindOverride: (wind: number | null) => void;
+  setFollowWeather: (on: boolean) => void;
+  /** Pull the live weather once. Resolves to the report, or null when no provider is configured. */
+  refreshWeather: () => Promise<WeatherReport | null>;
   setMatrixOpen: (open: boolean) => void;
   setInspectorTarget: (target: InspectorTarget) => void;
   setHudPanel: (panel: HudPanelKind) => void;
@@ -137,7 +170,7 @@ export interface TownStoreState {
     agentId: string,
     content: string,
     attachments?: Array<{ name: string; mime?: string; dataBase64?: string; uri?: string }>,
-  ) => Promise<void>;
+  ) => Promise<ChatContextPreview | null>;
   abortAgentExecution: (agentId: string) => Promise<void>;
 
   applyWsFrame: (frame: WsFrameEnvelope) => void;
@@ -163,6 +196,15 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
   agentPulses: {},
   circuitTraffic: {},
   pulseMode: 'full',
+  // Start at the real local hour and the real season, so the town is lit by the actual time of
+  // day the first time it is opened rather than by a hard-coded afternoon.
+  hour: typeof Date === 'undefined' ? 13 : hourOfDay(new Date()),
+  followClock: true,
+  weather: 'clear',
+  season: typeof Date === 'undefined' ? 'summer' : seasonOfMonth(new Date().getMonth()),
+  windOverride: null,
+  weatherReport: null,
+  followWeather: false,
   matrixOpen: false,
   activeInspectorTarget: null,
   activeHudPanel: 'none',
@@ -179,6 +221,42 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
   setBootstrapStatus: (status) => set({ bootstrapStatus: status }),
   setHostDoctor: (report) => set({ hostDoctor: report }),
   setPulseMode: (mode) => set({ pulseMode: mode }),
+
+  setHour: (hour) => set({ hour: ((hour % 24) + 24) % 24 }),
+
+  setFollowClock: (on) =>
+    // Turning the clock back on snaps the hour to now, so there is no dead time where the town
+    // sits at a stale hour while the clock is supposedly live.
+    set(on ? { followClock: true, hour: hourOfDay(new Date()) } : { followClock: false }),
+
+  setWeather: (weather) =>
+    set((s) => ({ weather: coerceWeather(weather, s.season) })),
+
+  setSeason: (season) =>
+    // Snow in high summer is not something the world can do, so the weather is corrected too.
+    set((s) => ({ season, weather: coerceWeather(s.weather, season) })),
+
+  setWindOverride: (wind) => set({ windOverride: wind }),
+
+  setFollowWeather: (on) => set({ followWeather: on }),
+
+  refreshWeather: async () => {
+    try {
+      const report = await townApi.getWorldWeather();
+      set((s) => ({
+        weatherReport: report,
+        // Only take the reading when it is live: a stale provider answer must not silently
+        // override what the user picked.
+        ...(s.followWeather && report
+          ? { weather: coerceWeather(report.weather, s.season) }
+          : {}),
+      }));
+      return report;
+    } catch {
+      // A provider outage is not worth a toast. The town keeps the weather it has.
+      return null;
+    }
+  },
   setMatrixOpen: (open) => set({ matrixOpen: open }),
   setInspectorTarget: (target) => set({ activeInspectorTarget: target }),
   setHudPanel: (panel) => set({ activeHudPanel: panel }),
@@ -473,8 +551,8 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
               messages: nextMsgs,
             },
           },
-        };
-      });
+        };      });
+      return res.contextPreview ?? null;
     } catch (err) {
       set((s) => {
         const cur = s.chatByAgent[agentId] ?? DEFAULT_CHAT_BUCKET;
@@ -491,6 +569,7 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
         level: 'error',
         healActionId: `chat.send.${agentId}`,
       });
+      return null;
     }
   },
 
@@ -683,11 +762,11 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
     }
 
     if (frame.channel === 'town.alert.stream') {
-      if (frame.type === 'TOAST_ERROR' || frame.type === 'QUOTA_THRESHOLD_HIT' || frame.type === 'APPROVAL_REQUIRED') {
+      if (isToastAlert(frame.type)) {
         get().addToast({
           title: String(p.title ?? frame.type),
-          message: String(p.message ?? '系统事件告警'),
-          level: frame.type === 'TOAST_ERROR' ? 'error' : 'warning',
+          message: alertMessage(p),
+          level: isBlockingAlert(frame.type) ? 'error' : 'warning',
           healActionId: typeof p.healActionId === 'string' ? p.healActionId : undefined,
         });
       }

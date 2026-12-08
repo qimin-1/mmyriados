@@ -103,6 +103,26 @@ async function main(): Promise<void> {
     depot: ctx.depot,
     supervisor: ctx.supervisor,
     workspaceRoot: path.join(ctx.dataDir, 'zones-workspaces'),
+    /** Spec §8.3 #8: a worker that needs a human must say so on every channel. */
+    notifyHumanAssist: async ({ taskId, agentId, zoneId, reason }) => {
+      await pool.query(
+        "INSERT INTO approval_requests (task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args, status) VALUES ($1, $2, $3, 'HUMAN_SCREEN_ASSIST', $4, $5::jsonb, 'PENDING')",
+        [
+          taskId,
+          agentId,
+          zoneId,
+          reason,
+          JSON.stringify({ action: 'HUMAN_SCREEN_ASSIST', taskId, zoneId }),
+        ],
+      );
+      // Also reach the phones: a captcha usually appears when nobody is at a desk.
+      ctx.wsHub.pushApprovalToEdgeDevices({
+        taskId,
+        zoneId,
+        reason,
+        otpWindowMinutes: 5,
+      });
+    },
     municipal: {
       pool,
       sanitizer: ctx.sanitizer,

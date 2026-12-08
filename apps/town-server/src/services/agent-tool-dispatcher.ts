@@ -104,6 +104,18 @@ export interface DispatcherDeps {
   };
   workspaceRoot: string;
   /**
+   * Announces a human-assist request: alert, edge push and approval row.
+   *
+   * Optional because the dispatcher is also built in tests with no hub; when it
+   * is absent the task still suspends, it just is not broadcast.
+   */
+  notifyHumanAssist?: (input: {
+    taskId: string;
+    agentId: string;
+    zoneId: string;
+    reason: string;
+  }) => Promise<void> | void;
+  /**
    * Handlers for the ten municipal zones.
    *
    * Optional so the dispatcher can still be built in tests and in processes that
@@ -476,6 +488,15 @@ export class AgentToolDispatcher {
     const reason = this.deps.scrubber.scrub(String(args['reason'] ?? '需要人工操作'));
 
     await suspendTaskForHuman(this.deps.pool, agent.taskId, agent.agentId, agent.zoneId, reason);
+
+    // Suspending without telling anyone parks the task where nobody is looking:
+    // the worker hit a captcha and the owner never learns a screen is waiting.
+    await this.deps.notifyHumanAssist?.({
+      taskId: agent.taskId,
+      agentId: agent.agentId,
+      zoneId: agent.zoneId,
+      reason,
+    });
 
     return {
       content: `task suspended for human assistance: ${reason}`,
