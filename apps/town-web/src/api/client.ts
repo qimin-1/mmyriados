@@ -19,6 +19,7 @@ import type {
   TownZone,
   WsFrameEnvelope,
 } from '../types/town';
+import type { WeatherReport } from '../world/worldTypes';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -85,6 +86,24 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const townApi = {
   health: () => requestJson<{ ok: boolean }>('/api/health'),
+
+  /**
+   * The live weather reading, or null when no provider is configured on the server.
+   *
+   * The server does the calling, so nothing about the provider — including any key it needs —
+   * is ever in the bundle. A provider that needs credentials reads them from its own environment.
+   */
+  getWorldWeather: async (): Promise<WeatherReport | null> => {
+    const raw = await requestJson<Record<string, unknown> | null>('/api/world/weather');
+    if (!raw || typeof raw.weather !== 'string') return null;
+    return {
+      weather: raw.weather as WeatherReport['weather'],
+      temperatureC: typeof raw.temperatureC === 'number' ? raw.temperatureC : null,
+      wind: typeof raw.wind === 'number' ? raw.wind : null,
+      source: typeof raw.source === 'string' ? raw.source : 'unknown',
+      observedAt: typeof raw.observedAt === 'string' ? raw.observedAt : new Date().toISOString(),
+    };
+  },
 
   getBootstrapStatus: async (): Promise<BootstrapStatus> => {
     const raw = await requestJson<Record<string, unknown>>('/api/bootstrap/status');
@@ -211,6 +230,27 @@ export const townApi = {
       userMessage?: AgentChatMessage;
       replyMessage?: AgentChatMessage;
       queued?: boolean;
+      /**
+       * Present on SIDEBAND replies: a digest of what the prompt contained.
+       * The shape mirrors the server's `contextPreview`; kept loose here so a
+       * newer server can add fields without breaking an older client.
+       */
+      contextPreview?: {
+        persona: { present: boolean; chars: number; displayName: string; role: string };
+        memoryBlocks: Array<{ label: string; chars: number; hasContent: boolean }>;
+        historyTurns: number;
+        snapshot: {
+          agentId: string;
+          lifecycleState: string;
+          currentZoneId: string;
+          currentZoneName: string | null;
+          activeTaskId: string | null;
+          taskStatus: string | null;
+          stepSeq: number | null;
+        };
+        promptChars: number;
+        maxTokens: number;
+      };
     }>(`/api/agents/${encodeURIComponent(agentId)}/messages`, {
       method: 'POST',
       body: JSON.stringify({
