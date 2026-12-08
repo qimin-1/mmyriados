@@ -8,7 +8,10 @@ export default tseslint.config(
   {
     rules: {
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
-      '@typescript-eslint/no-explicit-any': 'warn'
+      // Zero `any` in the source tree, so this is an error rather than advice:
+      // the casts that used to hide real bugs (`options: never`, wrong
+      // envOptions shapes) all started life as an escape hatch.
+      '@typescript-eslint/no-explicit-any': 'error'
     }
   }
 );

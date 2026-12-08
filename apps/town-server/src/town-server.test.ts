@@ -1,6 +1,8 @@
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createDbPool, runMigrations } from '@ai-town/kernel-core';
 import { MockUpstreamLLMServer } from '../../../packages/model-router/dist/__fixtures__/mock-llm-server.js';
 import { seedMunicipalTown } from '@ai-town/municipal-zones';
@@ -13,10 +15,18 @@ import { buildTownApp } from './app.js';
 import { createTownServerContext, type TownServerContext } from './context.js';
 import { restoreTownBackup } from './services/backup-service.js';
 
-dotenv.config({ path: '/opt/ai-town-os/.env' });
+/*
+ * Test environment, in order: `.env.test.local` (gitignored, machine-specific),
+ * then `.env`. The integration test refuses to run without `TEST_DATABASE_URL`,
+ * so a machine that only has production credentials fails loudly instead of
+ * writing the town's real data.
+ */
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const LOCAL_TEST_ENV = path.join(REPO_ROOT, '.env.test.local');
+dotenv.config({ path: existsSync(LOCAL_TEST_ENV) ? LOCAL_TEST_ENV : path.join(REPO_ROOT, '.env') });
 
 const TEST_SCHEMA = 'subagent5_server_test';
-const MIGRATIONS_DIR = path.resolve('/opt/ai-town-os/packages/kernel-core/migrations');
+const MIGRATIONS_DIR = path.join(REPO_ROOT, 'packages', 'kernel-core', 'migrations');
 
 let adminPool: Pool;
 let testPool: Pool;

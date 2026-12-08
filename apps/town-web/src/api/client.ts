@@ -17,7 +17,6 @@ import type {
   TownAgent,
   TownUser,
   TownZone,
-  WsFrameEnvelope,
 } from '../types/town';
 import type { WeatherReport } from '../world/worldTypes';
 
