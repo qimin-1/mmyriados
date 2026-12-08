@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, Cpu, Download, KeyRound, Loader2, ShieldAlert, Sparkles, X } from 'lucide-react';
 import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
@@ -33,6 +33,27 @@ export function BootstrapWizardModal() {
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [selectedModel, setSelectedModel] = useState('');
 
+  /*
+   * Failed attempts are surfaced as a count plus, when the server said so, a
+   * live countdown. The server's 429 carries Retry-After from both the nginx
+   * layer and the application layer, so the screen can say how long the lockout
+   * lasts instead of inviting the owner to keep retrying into a wall.
+   *
+   * Every hook in this component has to stay above the `needsWizard` early
+   * return: React requires the same hook sequence on every render, and a
+   * conditional hook makes the login gate crash with "rendered more hooks than
+   * during the previous render" the moment `needsWizard` flips.
+   */
+  const [failedAttempts, setFailedAttempts] = useState(0);
+  const [lockedUntil, setLockedUntil] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (lockedUntil === null) return;
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [lockedUntil]);
+
   const needsWizard =
     !dismissed &&
     // Nothing is rendered until the session state is known: showing the setup
@@ -42,6 +63,19 @@ export function BootstrapWizardModal() {
     (authRequired ||
       bootstrapStatus?.needsUserSetup === true ||
       bootstrapStatus?.needsModelSetup === true);
+
+  const remainingSec =
+    lockedUntil === null ? 0 : Math.max(0, Math.ceil((lockedUntil - nowTick) / 1000));
+  const locked = remainingSec > 0;
+
+  useEffect(() => {
+    // Clear the lock as soon as the countdown reaches zero, so the button
+    // re-enables without waiting for another render trigger.
+    if (lockedUntil !== null && remainingSec === 0) {
+      setLockedUntil(null);
+      setErrorMsg(null);
+    }
+  }, [lockedUntil, remainingSec]);
 
   if (!needsWizard) return null;
 
@@ -61,14 +95,28 @@ export function BootstrapWizardModal() {
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (locked) return;
     setBusy(true);
     setErrorMsg(null);
     try {
       const res = await townApi.login({ username, password });
       setAuthUser(res.user);
+      setFailedAttempts(0);
+      setLockedUntil(null);
       await hydrateInitialState();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '登录失败');
+      const apiErr = err as { status?: number; retryAfterSec?: number; message?: string };
+      setFailedAttempts((count) => count + 1);
+      if (apiErr.status === 429) {
+        const waitSec = apiErr.retryAfterSec ?? 60;
+        setLockedUntil(Date.now() + waitSec * 1000);
+        setNowTick(Date.now());
+        setErrorMsg(`尝试过于频繁，请等待 ${waitSec} 秒后重试`);
+      } else if (apiErr.status === 401) {
+        setErrorMsg('用户名或密码不正确');
+      } else {
+        setErrorMsg(apiErr.message ?? '登录失败');
+      }
     } finally {
       setBusy(false);
     }
@@ -157,7 +205,21 @@ export function BootstrapWizardModal() {
             <KeyRound className="w-5 h-5" />
             <span>AI Town OS · 镇长登录验证</span>
           </div>
-          {errorMsg && <div className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-xl p-2.5">{errorMsg}</div>}
+          {errorMsg && (
+            <div className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-xl p-2.5">
+              <div>{errorMsg}</div>
+              {locked && (
+                <div className="mt-1 font-mono text-rose-200/80">
+                  剩余 {remainingSec}s
+                </div>
+              )}
+            </div>
+          )}
+          {!errorMsg && failedAttempts > 0 && !locked && (
+            <div className="text-xs text-amber-300 bg-amber-950/50 border border-amber-500/40 rounded-xl p-2.5">
+              已失败 {failedAttempts} 次，继续失败会被临时锁定
+            </div>
+          )}
           <div className="space-y-3 text-xs">
             <label className="block">
               <span className="text-slate-300">用户名</span>
@@ -181,10 +243,10 @@ export function BootstrapWizardModal() {
           </div>
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || locked}
             className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer disabled:opacity-60"
           >
-            {busy ? '验证中…' : '进入 3D 全息城镇'}
+            {locked ? `锁定中 ${remainingSec}s` : busy ? '验证中…' : '进入 3D 全息城镇'}
           </button>
         </form>
       </div>

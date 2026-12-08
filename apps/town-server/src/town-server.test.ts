@@ -459,3 +459,98 @@ describe('Zone delete approval gate, cyberpulse 4KB cap & Backup export/restore'
     }
   });
 });
+
+describe('Session administration', () => {
+  it('lists sessions without leaking token hashes and revokes only what it is told to', async () => {
+    const listRes = await app.inject({
+      method: 'GET',
+      url: '/api/sessions',
+      headers: { cookie: sessionCookieHeader },
+    });
+    expect(listRes.statusCode).toBe(200);
+    const listBody = listRes.json() as {
+      sessions: Array<Record<string, unknown>>;
+      counts: { active: number; ended: number; total: number };
+    };
+    expect(Array.isArray(listBody.sessions)).toBe(true);
+    expect(listBody.sessions.length).toBeGreaterThanOrEqual(1);
+    expect(listBody.counts.active).toBeGreaterThanOrEqual(1);
+
+    // The credential itself must never travel to the console.
+    for (const entry of listBody.sessions) {
+      expect(entry).not.toHaveProperty('token_hash');
+      expect(entry).not.toHaveProperty('tokenHash');
+      expect(JSON.stringify(entry)).not.toContain('token_hash');
+    }
+    // Exactly one row is the caller's own session.
+    expect(listBody.sessions.filter((entry) => entry['current'] === true).length).toBe(1);
+
+    // A second login gives something to revoke that is not the caller's session.
+    const secondLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: 'town-owner', password: 'strong-pass-123' },
+    });
+    expect(secondLogin.statusCode).toBe(200);
+    const secondToken = secondLogin.json().token as string;
+
+    const afterSecond = await app.inject({
+      method: 'GET',
+      url: '/api/sessions',
+      headers: { cookie: sessionCookieHeader },
+    });
+    const activeBefore = (afterSecond.json() as { counts: { active: number } }).counts.active;
+    expect(activeBefore).toBeGreaterThanOrEqual(2);
+
+    const revokeOthers = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/revoke-others',
+      headers: { cookie: sessionCookieHeader },
+    });
+    expect(revokeOthers.statusCode).toBe(200);
+    expect((revokeOthers.json() as { revokedCount: number }).revokedCount).toBeGreaterThanOrEqual(1);
+
+    // The revoked bearer stops authenticating; the caller keeps working.
+    const staleRes = await app.inject({
+      method: 'GET',
+      url: '/api/zones',
+      headers: { authorization: `Bearer ${secondToken}` },
+    });
+    expect(staleRes.statusCode).toBe(401);
+
+    const stillRes = await app.inject({
+      method: 'GET',
+      url: '/api/zones',
+      headers: { cookie: sessionCookieHeader },
+    });
+    expect(stillRes.statusCode).toBe(200);
+  });
+
+  it('prunes only ended sessions and never a live one', async () => {
+    const before = await app.inject({
+      method: 'GET',
+      url: '/api/sessions',
+      headers: { cookie: sessionCookieHeader },
+    });
+    const beforeCounts = (before.json() as { counts: { active: number; ended: number } }).counts;
+
+    const prune = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/prune',
+      headers: { cookie: sessionCookieHeader },
+    });
+    expect(prune.statusCode).toBe(200);
+    const deleted = (prune.json() as { deletedCount: number }).deletedCount;
+    expect(deleted).toBeGreaterThanOrEqual(beforeCounts.ended);
+
+    const after = await app.inject({
+      method: 'GET',
+      url: '/api/sessions',
+      headers: { cookie: sessionCookieHeader },
+    });
+    const afterCounts = (after.json() as { counts: { active: number; ended: number } }).counts;
+    expect(afterCounts.ended).toBe(0);
+    // Pruning must not log the owner out.
+    expect(afterCounts.active).toBe(beforeCounts.active);
+  });
+});

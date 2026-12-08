@@ -13,6 +13,7 @@ import { registerKnowledgeBackupRoutes } from './routes/knowledge-backup.routes.
 import { registerModelsVaultRoutes } from './routes/models-vault.routes.js';
 import { registerImRoutes } from './routes/im.routes.js';
 import { registerAuditRoutes } from './routes/audit.routes.js';
+import { registerSessionAdminRoutes } from './routes/session-admin.routes.js';
 import { registerEdgePairingRoutes } from './routes/edge-pairing.routes.js';
 import { registerStrategyRoutes } from './routes/strategy.routes.js';
 import { registerOperationsRoutes } from './routes/operations.routes.js';
@@ -132,6 +133,7 @@ export async function buildTownApp(
   registerModelsVaultRoutes(app, ctx);
   registerImRoutes(app, ctx);
   registerAuditRoutes(app, ctx);
+  registerSessionAdminRoutes(app, ctx);
   registerZonesFoundryRoutes(app, ctx);
   registerAgentsChatRoutes(app, ctx);
   registerOperationsRoutes(app, ctx);

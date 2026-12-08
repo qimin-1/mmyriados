@@ -6,7 +6,7 @@
  * "remove an unknown number of rows".
  */
 import { useCallback, useEffect, useState } from 'react';
-import { Brush, HeartPulse, ShieldAlert } from 'lucide-react';
+import { Brush, HeartPulse, LogOut, ShieldAlert, Users } from 'lucide-react';
 import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
 
@@ -39,6 +39,17 @@ interface LadderView {
   }>;
 }
 
+interface SessionView {
+  sessionId: string;
+  username: string;
+  role: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  expired: boolean;
+  current: boolean;
+}
+
 export function AuditOpsView() {
   const addToast = useTownStore((s) => s.addToast);
 
@@ -47,6 +58,22 @@ export function AuditOpsView() {
   const [taskId, setTaskId] = useState('');
   const [ladder, setLadder] = useState<LadderView | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sessions, setSessions] = useState<SessionView[]>([]);
+  const [sessionCounts, setSessionCounts] = useState({ active: 0, ended: 0, total: 0 });
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const res = await townApi.getSessions('all', 100);
+      setSessions(res.sessions);
+      setSessionCounts(res.counts);
+    } catch (err) {
+      addToast({
+        title: '会话清单读取失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  }, [addToast]);
 
   const loadExceptions = useCallback(async () => {
     try {
@@ -72,7 +99,68 @@ export function AuditOpsView() {
   useEffect(() => {
     void loadExceptions();
     void loadPreview();
-  }, [loadExceptions, loadPreview]);
+    void loadSessions();
+  }, [loadExceptions, loadPreview, loadSessions]);
+
+  const revokeSession = async (sessionId: string) => {
+    try {
+      const res = await townApi.revokeSession(sessionId);
+      addToast({
+        title: res.self ? '已吊销当前会话' : '会话已吊销',
+        message: res.self ? '下次请求将要求重新登录' : '该会话立即失效',
+        level: 'info',
+      });
+      await loadSessions();
+    } catch (err) {
+      addToast({
+        title: '吊销失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  };
+
+  const revokeOthers = async () => {
+    setBusy(true);
+    try {
+      const res = await townApi.revokeOtherSessions();
+      addToast({
+        title: '已吊销其他会话',
+        message: `共 ${res.revokedCount} 条，当前会话保留`,
+        level: 'info',
+      });
+      await loadSessions();
+    } catch (err) {
+      addToast({
+        title: '批量吊销失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pruneSessions = async () => {
+    setBusy(true);
+    try {
+      const res = await townApi.pruneSessions();
+      addToast({
+        title: '已清空失效会话',
+        message: `删除 ${res.deletedCount} 条，活跃会话未受影响`,
+        level: 'info',
+      });
+      await loadSessions();
+    } catch (err) {
+      addToast({
+        title: '清理失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const loadLadder = async () => {
     if (!taskId.trim()) return;
@@ -203,6 +291,96 @@ export function AuditOpsView() {
             <span className="text-slate-500">
               下次巡检 {new Date(preview.nextAuditAt).toLocaleString()}
             </span>
+          )}
+        </div>
+      </div>
+
+      <div className="p-3 rounded-2xl bg-slate-900/75 border border-sky-500/30 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-sky-200 flex items-center gap-1.5">
+            <Users className="w-3.5 h-3.5 text-sky-400" />
+            <span>登录会话</span>
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void revokeOthers()}
+              disabled={busy || sessionCounts.active <= 1}
+              className="px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-100 cursor-pointer disabled:opacity-40"
+            >
+              吊销其他会话
+            </button>
+            <button
+              type="button"
+              onClick={() => void pruneSessions()}
+              disabled={busy || sessionCounts.ended === 0}
+              className="px-2.5 py-1 rounded-lg bg-slate-700/40 border border-slate-600 text-slate-200 cursor-pointer disabled:opacity-40"
+            >
+              清空失效
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2 font-mono text-[10px] text-slate-300">
+          <span className="px-2 py-0.5 rounded bg-slate-950 border border-emerald-700/60 text-emerald-200">
+            活跃 {sessionCounts.active}
+          </span>
+          <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700">
+            已结束 {sessionCounts.ended}
+          </span>
+          <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700">
+            合计 {sessionCounts.total}
+          </span>
+        </div>
+        <div className="space-y-1.5 max-h-56 overflow-y-auto holo-scroll">
+          {sessions.length === 0 ? (
+            <div className="py-5 text-center text-slate-500 border border-dashed border-slate-800 rounded-xl">
+              无会话记录
+            </div>
+          ) : (
+            sessions.map((entry) => {
+              const ended = entry.revokedAt !== null || entry.expired;
+              return (
+                <div
+                  key={entry.sessionId}
+                  className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-950/75 border border-slate-800"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-slate-200 truncate">{entry.username}</span>
+                      <span className="text-[10px] font-mono text-slate-500">{entry.role}</span>
+                      {entry.current && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-sky-200">
+                          当前
+                        </span>
+                      )}
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                          ended
+                            ? 'bg-slate-800/60 border-slate-700 text-slate-400'
+                            : 'bg-emerald-500/15 border-emerald-600/50 text-emerald-200'
+                        }`}
+                      >
+                        {ended ? (entry.revokedAt ? '已吊销' : '已过期') : '有效'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 truncate">
+                      建于 {new Date(entry.createdAt).toLocaleString()} · 至{' '}
+                      {new Date(entry.expiresAt).toLocaleString()}
+                    </div>
+                  </div>
+                  {!ended && (
+                    <button
+                      type="button"
+                      onClick={() => void revokeSession(entry.sessionId)}
+                      className="shrink-0 p-1.5 rounded-lg bg-rose-500/15 border border-rose-400/40 text-rose-200 cursor-pointer"
+                      aria-label="吊销该会话"
+                    >
+                      <LogOut className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
       </div>

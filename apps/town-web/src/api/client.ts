@@ -23,12 +23,21 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly healActionId?: string;
+  /**
+   * Seconds the caller must wait, taken from the `Retry-After` header.
+   *
+   * Both rate-limiting layers send it (nginx's 429 and the application's), and
+   * without it the login screen can only say "too many attempts" with no
+   * indication of when trying again will work.
+   */
+  readonly retryAfterSec?: number;
 
-  constructor(status: number, message: string, healActionId?: string) {
+  constructor(status: number, message: string, healActionId?: string, retryAfterSec?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.healActionId = healActionId;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -59,7 +68,16 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
       (typeof parsed.error === 'string' && parsed.error) ||
       `请求失败 (${response.status})`;
     const healId = typeof parsed.healActionId === 'string' ? parsed.healActionId : undefined;
-    throw new ApiError(response.status, msg, healId);
+    // `Retry-After` is either delta-seconds or an HTTP date; only the numeric
+    // form is produced by either limiter here, and anything else is ignored
+    // rather than guessed at.
+    const retryHeader = response.headers.get('retry-after');
+    const retrySeconds = retryHeader === null ? undefined : Number(retryHeader);
+    const retryAfterSec =
+      retrySeconds !== undefined && Number.isFinite(retrySeconds) && retrySeconds > 0
+        ? Math.ceil(retrySeconds)
+        : undefined;
+    throw new ApiError(response.status, msg, healId, retryAfterSec);
   }
 
   return parsed as unknown as T;
@@ -499,6 +517,37 @@ export const townApi = {
     requestJson<{ ok: boolean; summary: unknown; nextAuditAt: string }>('/api/audit/sweep', {
       method: 'POST',
     }),
+
+  getSessions: (status: 'all' | 'active' | 'ended' = 'all', limit = 100) =>
+    requestJson<{
+      sessions: Array<{
+        sessionId: string;
+        userId: string;
+        username: string;
+        role: string;
+        createdAt: string;
+        expiresAt: string;
+        revokedAt: string | null;
+        expired: boolean;
+        current: boolean;
+      }>;
+      counts: { active: number; ended: number; total: number };
+    }>(`/api/sessions?status=${status}&limit=${limit}`),
+
+  revokeSession: (sessionId: string) =>
+    requestJson<{ ok: boolean; sessionId: string; revokedAt: string; self: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/revoke`,
+      { method: 'POST' },
+    ),
+
+  revokeOtherSessions: () =>
+    requestJson<{ ok: boolean; revokedCount: number; keptSessionId: string }>(
+      '/api/sessions/revoke-others',
+      { method: 'POST' },
+    ),
+
+  pruneSessions: () =>
+    requestJson<{ ok: boolean; deletedCount: number }>('/api/sessions/prune', { method: 'POST' }),
 
   previewNexusBlast: (nodeId: string) =>
     requestJson<{
