@@ -21,11 +21,12 @@ import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
 import { readTownContext } from './tool-repo-context.js';
+import { isMunicipalTool, executeMunicipalTool } from './municipal-tool-executor.js';
+import type { MunicipalDeps } from './municipal-tool-types.js';
 import {
-  appendCoreMemory,
   findSkill,
   insertAgentMessage,
-  replaceCoreMemory,
+  stageCoreMemoryOp,
   touchSkillBorrow,
 } from './tool-repo-memory.js';
 import {
@@ -38,7 +39,6 @@ import {
   taskSnapshot,
 } from './tool-repo-tasks.js';
 import {
-  parkTaskOnAsyncJob,
   resumeAgent,
   suspendedAgentIds,
   suspendTaskForHuman,
@@ -103,6 +103,14 @@ export interface DispatcherDeps {
     }>;
   };
   workspaceRoot: string;
+  /**
+   * Handlers for the ten municipal zones.
+   *
+   * Optional so the dispatcher can still be built in tests and in processes that
+   * do not mount the municipal services; when absent, those tool names fall
+   * through to the manifest lookup exactly as before.
+   */
+  municipal?: MunicipalDeps;
 }
 
 /** Largest stdout the model sees inline; the rest goes to the depot. */
@@ -213,13 +221,21 @@ export class AgentToolDispatcher {
         return this.grantReserveQuota(args);
       case 'request_human_screen_assist':
         return this.requestHumanAssist(args, agent);
-      case 'register_async_job':
-        return this.registerAsyncJob(args, agent);
       case 'inspect_state_probe':
       case 'inspect_terminal_tail':
       case 'inspect_workspace_diff':
         return this.inspectProbe(toolName, args, agent);
       default:
+        // Municipal zone tools are internal adapters: they have no CLI to spawn,
+        // so they must be answered here rather than by the manifest fallback.
+        if (isMunicipalTool(toolName) && this.deps.municipal) {
+          return executeMunicipalTool(
+            this.deps.municipal,
+            toolName,
+            args,
+            { agentId: agent.agentId, role: agent.role, zoneId: agent.zoneId, taskId: agent.taskId },
+          );
+        }
         return this.runZoneTool(toolName, args, agent);
     }
   }
@@ -255,7 +271,7 @@ export class AgentToolDispatcher {
 
   private async coreMemoryAppend(
     args: Record<string, unknown>,
-    agent: { agentId: string },
+    agent: { agentId: string; taskId: string },
   ): Promise<ToolExecutionResult> {
     const blockLabel = String(args['blockLabel'] ?? '');
     const text = String(args['text'] ?? '');
@@ -263,14 +279,16 @@ export class AgentToolDispatcher {
       return { content: 'ERROR: blockLabel and text are required', productive: false };
     }
 
-    await appendCoreMemory(
-      this.deps.pool,
-      agent.agentId,
+    // Staged, not written: applying it here would rewrite slot 1 mid-step and
+    // discard the prefix cache for the rest of the task (spec §3.3 rule 2).
+    await stageCoreMemoryOp(this.deps.pool, agent.taskId, agent.taskId, {
+      op: 'APPEND',
       blockLabel,
-      this.deps.scrubber.scrub(text),
-    );
+      textToAppend: this.deps.scrubber.scrub(text),
+      stagedAt: new Date().toISOString(),
+    });
     return {
-      content: `appended to core memory block "${blockLabel}"`,
+      content: `queued an append to core memory block "${blockLabel}"; it lands when this task settles`,
       orbType: 'TOOL_CALL',
       productive: true,
     };
@@ -278,7 +296,7 @@ export class AgentToolDispatcher {
 
   private async coreMemoryReplace(
     args: Record<string, unknown>,
-    agent: { agentId: string },
+    agent: { agentId: string; taskId: string },
   ): Promise<ToolExecutionResult> {
     const blockLabel = String(args['blockLabel'] ?? '');
     const content = String(args['content'] ?? '');
@@ -286,14 +304,15 @@ export class AgentToolDispatcher {
       return { content: 'ERROR: blockLabel and content are required', productive: false };
     }
 
-    await replaceCoreMemory(
-      this.deps.pool,
-      agent.agentId,
+    // Same reason as the append above: deferred to the step-end flush.
+    await stageCoreMemoryOp(this.deps.pool, agent.taskId, agent.taskId, {
+      op: 'REPLACE',
       blockLabel,
-      this.deps.scrubber.scrub(content),
-    );
+      newText: this.deps.scrubber.scrub(content),
+      stagedAt: new Date().toISOString(),
+    });
     return {
-      content: `replaced core memory block "${blockLabel}"`,
+      content: `queued a replace of core memory block "${blockLabel}"; it lands when this task settles`,
       orbType: 'TOOL_CALL',
       productive: true,
     };
@@ -461,40 +480,6 @@ export class AgentToolDispatcher {
     return {
       content: `task suspended for human assistance: ${reason}`,
       orbType: 'INSPECTION',
-      suspendTask: true,
-      productive: true,
-    };
-  }
-
-  /**
-   * Park the turn behind a background job (§10.4 `register_async_job`).
-   *
-   * Returns `suspendTask: true` so the executor loop stops stepping: the point
-   * of the call is that the agent releases its interaction slot and burns no
-   * tokens until the job reports back through `ZONE_JOB_FINISHED`. The job
-   * reference is stored so that callback can confirm it is resuming the task
-   * that actually asked for the work.
-   */
-  private async registerAsyncJob(
-    args: Record<string, unknown>,
-    agent: { agentId: string; zoneId: string; taskId: string },
-  ): Promise<ToolExecutionResult> {
-    const jobRef = this.deps.scrubber.scrub(String(args['jobRef'] ?? '')).trim();
-    if (jobRef.length === 0) {
-      return {
-        content: 'register_async_job requires a non-empty jobRef',
-        productive: false,
-      };
-    }
-
-    await parkTaskOnAsyncJob(this.deps.pool, agent.taskId, agent.agentId, jobRef);
-
-    const note = typeof args['note'] === 'string' ? this.deps.scrubber.scrub(args['note']) : '';
-    return {
-      content:
-        `task parked on async job "${jobRef}"; the zone slot is released and this agent ` +
-        `will be woken by ZONE_JOB_FINISHED${note.length > 0 ? ` (${note})` : ''}`,
-      orbType: 'TOOL_CALL',
       suspendTask: true,
       productive: true,
     };

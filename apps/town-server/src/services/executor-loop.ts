@@ -75,7 +75,22 @@ export async function runToolLoop(
     if (canCallTool(agent.role as AgentRole, def.function.name)) kernel.push(def);
   }
   const zoneTools = await deps.loadZoneTools(task.target_zone_id);
-  const tools: ToolDefinition[] = [...kernel, ...zoneTools];
+  /*
+   * Deterministic order, spec §3.3 / red line 8.
+   *
+   * Model APIs put `tools` ahead of the system prompt, so the serialized tool
+   * block is the front of the prefix cache. Building this list as
+   * `[...kernel, ...zoneTools]` made the order depend on declaration order and
+   * on whatever the zone manifest happened to return — two runs of the same
+   * task could serialize a different prefix and evict the cache for every
+   * subsequent step of a long turn.
+   *
+   * Sorting by tool name (byte order, locale-independent) makes the prefix a
+   * pure function of which tools are mounted, not of how they were gathered.
+   */
+  const tools: ToolDefinition[] = [...kernel, ...zoneTools].sort((a, b) =>
+    a.function.name < b.function.name ? -1 : a.function.name > b.function.name ? 1 : 0,
+  );
 
   const context = await deps.loadContext({
     pool: undefined as never,

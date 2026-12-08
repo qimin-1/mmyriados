@@ -1,8 +1,10 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { withTransaction } from '@ai-town/kernel-core';
+import { recordPlaybookOutcome } from '@ai-town/municipal-zones';
 import { approveOrRejectTaskTx, recordInspectionProbeTx } from '@ai-town/zone-gateway';
 import type { TownServerContext } from '../context.js';
+import { readInjectedPlaybooks } from '../services/tool-repo-memory.js';
 
 const DecideApprovalSchema = z.object({
   decision: z.enum(['APPROVED', 'REJECTED']),
@@ -52,6 +54,13 @@ async function decideTask(
       evidenceRef: parsed.data.evidenceRef,
       feedback: parsed.data.feedback,
     });
+
+    // The reviewer's verdict is the field feedback on the cards this task was
+    // given (spec §3.4): the task passing review means the advice held up, a
+    // rework request means it was applied and did not. Best-effort — a scoring
+    // write must never fail the decision that already committed.
+    void applyPlaybookOutcome(ctx.pool, params.id, verdict === 'APPROVE').catch(() => undefined);
+
     ctx.wsHub.publishVisual('AGENT_STATE_CHANGED', {
       taskId: params.id,
       lifecycleState: verdict === 'APPROVE' ? 'IDLE' : 'DISPATCHED',
@@ -61,6 +70,22 @@ async function decideTask(
   } catch (err) {
     const message = err instanceof Error ? err.message : 'decision failed';
     return reply.code(403).send({ error: 'DECISION_DENIED', message: ctx.scrubber.scrub(message) });
+  }
+}
+
+/**
+ * Scores every playbook card the task was given, then retires the ones that fell
+ * below the review floor. Cards the task never saw are untouched: an unrelated
+ * rework is not evidence about them.
+ */
+async function applyPlaybookOutcome(
+  pool: TownServerContext['pool'],
+  taskId: string,
+  success: boolean,
+): Promise<void> {
+  const playbookIds = await readInjectedPlaybooks(pool, taskId);
+  for (const playbookId of playbookIds) {
+    await recordPlaybookOutcome(pool, playbookId, success);
   }
 }
 
@@ -360,15 +385,6 @@ export function registerOperationsRoutes(
     });
 
     ctx.wsHub.publishAlert('HUMAN_SCREEN_ASSIST', {
-      taskId: id,
-      zoneId,
-      reason: parsed.data.reason,
-      otpWindowMinutes: 5,
-    });
-    // Also push to paired phones: the edge protocol exists so the owner can
-    // approve from the companion app without the web console being open.
-    ctx.wsHub.pushApprovalToEdgeDevices({
-      approvalKind: 'HUMAN_SCREEN_ASSIST',
       taskId: id,
       zoneId,
       reason: parsed.data.reason,

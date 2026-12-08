@@ -145,8 +145,80 @@ export class CoreMemoryService {
 
   /**
    * Flushes all staged task_checkpoints.pending_core_mem_ops into agent_core_memory_blocks after step ends.
+   *
+   * Each op is applied in its own transaction, and one that fails is dropped
+   * rather than rolled back with the rest. The stage used to apply the whole
+   * batch in one transaction, so a single op that overflowed the block cap threw
+   * away every memory the task had staged — including the ones that were fine.
+   * An overflow is a property of that one op (`oldText` no longer present, or the
+   * text grew past 1500 tokens), so it should cost that op, not the batch.
+   *
+   * Individual failures come back as `failed` so the caller can report them.
    */
-  async flushPendingOps(taskId: string, agentId: string): Promise<{ flushedCount: number; blocks: CoreMemoryBlock[] }> {
+  async flushPendingOps(
+    taskId: string,
+    agentId: string,
+  ): Promise<{ flushedCount: number; blocks: CoreMemoryBlock[]; failed: string[] }> {
+    const claimed = await this.claimPendingOps(taskId);
+    if (claimed.length === 0) return { flushedCount: 0, blocks: [], failed: [] };
+
+    const updatedMap = new Map<string, CoreMemoryBlock>();
+    const failed: string[] = [];
+
+    for (const op of claimed) {
+      try {
+        const block =
+          op.op === 'REPLACE'
+            ? await this.coreMemoryReplace({
+                agentId,
+                blockLabel: op.blockLabel,
+                oldText: op.oldText ?? '',
+                newText: op.newText ?? '',
+              })
+            : await this.coreMemoryAppend({
+                agentId,
+                blockLabel: op.blockLabel,
+                textToAppend: op.textToAppend ?? '',
+              });
+        updatedMap.set(block.blockLabel, block);
+      } catch (err) {
+        failed.push(op.blockLabel + ': ' + (err instanceof Error ? err.message : 'failed'));
+      }
+    }
+
+    return { flushedCount: updatedMap.size, blocks: Array.from(updatedMap.values()), failed };
+  }
+
+  /**
+   * Reads and clears the staged ops in one statement so a concurrent flush cannot
+   * replay them.
+   *
+   * The read has to happen in a CTE. `UPDATE ... SET x = '[]' RETURNING x`
+   * returns the *new* value, so a single-statement claim written that way reads
+   * back the empty array it just wrote. Both CTE branches see the same snapshot,
+   * so `before` holds the ops that the `cleared` branch is removing.
+   */
+  private async claimPendingOps(taskId: string): Promise<PendingCoreMemOp[]> {
+    const res = await this.pool.query(
+      `WITH before AS (
+         SELECT pending_core_mem_ops FROM task_checkpoints WHERE task_id = $1 FOR UPDATE
+       ), cleared AS (
+         UPDATE task_checkpoints
+         SET pending_core_mem_ops = '[]'::jsonb, updated_at = NOW()
+         WHERE task_id = $1
+       )
+       SELECT pending_core_mem_ops FROM before`,
+      [taskId],
+    );
+    const raw = res.rows[0]?.['pending_core_mem_ops'];
+    return Array.isArray(raw) ? (raw as PendingCoreMemOp[]) : [];
+  }
+
+  /** Applies a whole staged batch in one transaction. Kept for callers that need batch atomicity. */
+  async flushPendingOpsAtomic(
+    taskId: string,
+    agentId: string,
+  ): Promise<{ flushedCount: number; blocks: CoreMemoryBlock[] }> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');

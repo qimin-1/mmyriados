@@ -50,6 +50,69 @@ export async function replaceCoreMemory(
   );
 }
 
+/**
+ * Records which playbook cards the task was given (spec §3.4).
+ *
+ * Scoring has to happen against the cards the model actually read, so the ids
+ * are written when the context is built rather than reconstructed at review
+ * time — by then the card set may have changed.
+ */
+export async function recordInjectedPlaybooks(
+  pool: Pool,
+  taskId: string,
+  idempotencyKey: string,
+  playbookIds: readonly string[],
+): Promise<void> {
+  await pool.query(
+    "INSERT INTO task_checkpoints (task_id, step_seq, last_step_idempotency, key_facts_json) VALUES ($1, 0, $2::uuid, jsonb_build_object('injected_playbook_ids', $3::jsonb)) ON CONFLICT (task_id) DO UPDATE SET key_facts_json = COALESCE(task_checkpoints.key_facts_json, '{}'::jsonb) || EXCLUDED.key_facts_json, updated_at = NOW()",
+    [taskId, idempotencyKey, JSON.stringify([...playbookIds])],
+  );
+}
+
+/** Reads the playbook ids recorded for a task; empty when none were injected. */
+export async function readInjectedPlaybooks(pool: Pool, taskId: string): Promise<string[]> {
+  const res = await pool.query(
+    "SELECT key_facts_json -> 'injected_playbook_ids' AS ids FROM task_checkpoints WHERE task_id = $1",
+    [taskId],
+  );
+  const raw = res.rows[0]?.['ids'];
+  return Array.isArray(raw) ? (raw as unknown[]).map(String) : [];
+}
+
+export interface StagedCoreMemOp {
+  readonly op: 'REPLACE' | 'APPEND';
+  readonly blockLabel: string;
+  readonly oldText?: string;
+  readonly newText?: string;
+  readonly textToAppend?: string;
+  readonly stagedAt: string;
+}
+
+/**
+ * Stages a core memory edit instead of applying it (spec §3.3, rule 2).
+ *
+ * Slot 1 of the prompt carries the core memory blocks, and it sits at the front
+ * of the prefix cache. Writing a block mid-step would change slot 1 and throw
+ * away the cache for every remaining hop — on a long task that is hundreds of
+ * thousands of tokens of re-billed prefix. So the edit is parked in
+ * `task_checkpoints.pending_core_mem_ops` and flushed once the step loop ends.
+ *
+ * The checkpoint row may not exist yet (it is first written at settle), so this
+ * upserts a skeleton row; the later settle upsert overwrites the other columns
+ * and leaves these staged ops alone.
+ */
+export async function stageCoreMemoryOp(
+  pool: Pool,
+  taskId: string,
+  idempotencyKey: string,
+  op: StagedCoreMemOp,
+): Promise<void> {
+  await pool.query(
+    "INSERT INTO task_checkpoints (task_id, step_seq, last_step_idempotency, pending_core_mem_ops) VALUES ($1, 0, $2::uuid, $3::jsonb) ON CONFLICT (task_id) DO UPDATE SET pending_core_mem_ops = COALESCE(task_checkpoints.pending_core_mem_ops, '[]'::jsonb) || EXCLUDED.pending_core_mem_ops, updated_at = NOW()",
+    [taskId, idempotencyKey, JSON.stringify([op])],
+  );
+}
+
 export async function findSkill(pool: Pool, skillId: string): Promise<SkillRecord | null> {
   const res = await pool.query(
     'SELECT display_name, full_skill_markdown, security_scan_state FROM skills_arsenal WHERE skill_id = $1',

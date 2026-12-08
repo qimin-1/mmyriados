@@ -13,6 +13,7 @@ import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
 import { toBorrowedSkill, toCoreMemoryBlock, toPlaybookCard } from './executor-mappers.js';
+import { recordInjectedPlaybooks } from './tool-repo-memory.js';
 import {
   coreMemoryBlocksFor,
   latestCheckpoint,
@@ -20,7 +21,19 @@ import {
   rolePrompt,
   verifiedSkills,
 } from './task-executor-repo.js';
-import { defaultRolePrompt, normalizeDirectives, rolePromptKey } from './task-executor-support.js';
+import {
+  defaultRolePrompt,
+  normalizeDirectives,
+  rolePromptKey,
+  stepIdempotencyKey,
+} from './task-executor-support.js';
+
+export interface StepContext {
+  /** Six assembled prompt slots. */
+  readonly systemPromptMessages: readonly string[];
+  /** Playbook ids that made it into slot 3, so settlement can score them. */
+  readonly injectedPlaybookIds: readonly string[];
+}
 
 /** Physical context window assumed when the endpoint does not declare one. */
 const DEFAULT_PHYSICAL_CONTEXT_LIMIT = 128_000;
@@ -37,7 +50,7 @@ export interface ContextInput {
   readonly ownerTimezone?: string;
 }
 
-export async function buildStepContext(input: ContextInput) {
+export async function buildStepContext(input: ContextInput): Promise<StepContext> {
   const blocks = await coreMemoryBlocksFor(input.pool, input.agentId).catch(() => []);
   const playbooks = await playbooksForZone(input.pool, input.zoneId).catch(() => []);
   const skills = await verifiedSkills(input.pool).catch(() => []);
@@ -62,7 +75,7 @@ export async function buildStepContext(input: ContextInput) {
   const roleText = await resolveRolePrompt(input.pool, input.role);
   const compacted = checkpoint?.compacted_summary;
 
-  return assembleAgentContext({
+  const assembled = assembleAgentContext({
     role: input.role as AgentRole,
     physicalContextLimit: DEFAULT_PHYSICAL_CONTEXT_LIMIT,
     tools: modelToolsToZoneTools(input.tools),
@@ -75,6 +88,21 @@ export async function buildStepContext(input: ContextInput) {
     ...(directiveText.length > 0 ? { userDirectives: directiveText } : {}),
     ownerTimezone: input.ownerTimezone,
   });
+
+  // Remember which cards went in, so the reviewer's verdict can score them.
+  if (assembled.injectedPlaybookIds.length > 0) {
+    await recordInjectedPlaybooks(
+      input.pool,
+      input.taskId,
+      stepIdempotencyKey(input.taskId, 0),
+      assembled.injectedPlaybookIds,
+    ).catch(() => undefined);
+  }
+
+  return {
+    systemPromptMessages: assembled.systemPromptMessages,
+    injectedPlaybookIds: assembled.injectedPlaybookIds,
+  };
 }
 
 /** Reads the role master prompt from the templates table, with a fallback. */

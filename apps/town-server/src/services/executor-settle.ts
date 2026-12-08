@@ -7,6 +7,8 @@
  */
 import type { Pool } from 'pg';
 
+import { CoreMemoryService } from '@ai-town/memory-engine';
+
 import {
   completeTask,
   logActivation,
@@ -75,12 +77,25 @@ export async function settleTaskStep(input: SettleInput): Promise<void> {
   );
 
   // Long-term memory growth: this is what makes the memories table non-empty.
-  const namespace = memoryNamespaceFor(input.agentId);
+  const namespace = memoryNamespaceFor(input.agentId, input.agentRole, input.zoneId);
   const excerpt = conversationExcerpt(input.taskTitle, input.replyText).slice(0, 3000);
   await input.factExtractor
     .extractAndApply({ namespace, conversationExcerpt: input.scrubber.scrub(excerpt) })
     .catch((err: unknown) => {
       input.reportDegraded(err instanceof Error ? err.message.slice(0, 160) : 'error');
+      return undefined;
+    });
+
+  // Core memory edits made during the loop were staged, never applied, so slot 1
+  // stayed byte-identical and the prefix cache survived the whole task. Flush
+  // them now that no further hop will reuse the prefix (spec §3.3 rule 2).
+  await new CoreMemoryService(input.pool)
+    .flushPendingOps(input.taskId, input.agentId)
+    .catch((err: unknown) => {
+      input.reportDegraded(
+        'core memory flush failed: ' +
+          (err instanceof Error ? err.message.slice(0, 120) : 'error'),
+      );
       return undefined;
     });
 

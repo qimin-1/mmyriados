@@ -117,6 +117,40 @@ export async function ingestExperienceCandidate(
   };
 }
 
+/** Spec §3.4 scoring constants, gathered so the update statement reads plainly. */
+const SCORE_GAIN = 0.05;
+const SCORE_LOSS = 0.2;
+const SCORE_RETIRE_BELOW = 0.45;
+const RETIRED_STATUS = 'NEEDS_REVIEW';
+
+/**
+ * Apply one piece of field feedback to a playbook's score (spec §3.4).
+ *
+ * The spec fixes the arithmetic and the retire threshold: a card that helped
+ * gains `+0.05`, one that was applied and then failed loses `0.20`, and a card
+ * below `0.45` moves to `NEEDS_REVIEW` so a curator re-examines it rather than
+ * letting it keep steering tasks. Pinned iron laws are exempt — the owner marked
+ * those as not-for-decay.
+ *
+ * `success` separates "the tip worked" from "we applied it and it did not",
+ * which are different signals: only the second is evidence the card is wrong.
+ * Both bump `applied_count`, so "applied but never reported" stays visible.
+ */
+export async function recordPlaybookOutcome(
+  pool: Pool,
+  playbookId: string,
+  success: boolean,
+): Promise<{ confidence: number; status: string } | null> {
+  const delta = success ? SCORE_GAIN : -SCORE_LOSS;
+  const res = await pool.query(
+    'UPDATE experience_playbooks SET applied_count = applied_count + 1, success_count = success_count + $2::int, confidence_score = LEAST(1.000, GREATEST(0.000, confidence_score + $3::numeric)), status = CASE WHEN is_pinned_iron_law THEN status WHEN LEAST(1.000, GREATEST(0.000, confidence_score + $3::numeric)) < $4::numeric THEN $5 ELSE status END, updated_at = NOW() WHERE playbook_id = $1 RETURNING confidence_score, status',
+    [playbookId, success ? 1 : 0, delta, SCORE_RETIRE_BELOW, RETIRED_STATUS],
+  );
+  const row = res.rows[0] as { confidence_score?: unknown; status?: unknown } | undefined;
+  if (!row) return null;
+  return { confidence: Number(row.confidence_score), status: String(row.status) };
+}
+
 /**
  * Select top-K (default 6) ACTIVE experience playbooks for pre-task injection,
  * prioritizing pinned iron laws, exact zone scope, trigram relevance, and confidence score.

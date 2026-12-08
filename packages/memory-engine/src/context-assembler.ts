@@ -73,6 +73,35 @@ export interface AssembledContextResult {
     readonly slot6DynamicTail: string;
   };
   readonly systemPromptMessages: readonly string[];
+  /**
+   * Ids of the playbook cards that actually reached slot 3, in injection order.
+   *
+   * Settlement scores the cards a task was given once the reviewer rules on it,
+   * so the caller has to know which ones they were. Reporting the selection
+   * rather than re-deriving it keeps the score attached to what the model really
+   * read, not to what a second query would have picked later.
+   */
+  readonly injectedPlaybookIds: readonly string[];
+}
+
+/**
+ * Picks the cards for slot 3: pinned iron laws first, then confidence, capped at
+ * `playbook.pre_task_inject_top_k`.
+ *
+ * Exported because the dispatcher needs the same selection when it records which
+ * cards a task was given, and a second copy of this ordering would drift.
+ */
+export function selectPreTaskPlaybooks(
+  playbooks: readonly PlaybookCardInput[],
+): PlaybookCardInput[] {
+  const topK = SYSTEM_CONFIG_DEFAULTS['playbook.pre_task_inject_top_k'];
+  return [...playbooks]
+    .sort((a, b) => {
+      const pinDiff = Number(Boolean(b.isPinnedIronLaw)) - Number(Boolean(a.isPinnedIronLaw));
+      if (pinDiff !== 0) return pinDiff;
+      return b.confidenceScore - a.confidenceScore;
+    })
+    .slice(0, topK);
 }
 
 const MANAGER_ROLES = new Set<AgentRole>([
@@ -255,14 +284,7 @@ export function assembleAgentContext(
     .join('\n\n');
 
   // Slot 3: Top-6 sanitized playbooks + archive summaries
-  const topK = SYSTEM_CONFIG_DEFAULTS['playbook.pre_task_inject_top_k'];
-  const selectedPlaybooks = [...(input.playbooks ?? [])]
-    .sort((a, b) => {
-      const pinDiff = Number(Boolean(b.isPinnedIronLaw)) - Number(Boolean(a.isPinnedIronLaw));
-      if (pinDiff !== 0) return pinDiff;
-      return b.confidenceScore - a.confidenceScore;
-    })
-    .slice(0, topK);
+  const selectedPlaybooks = selectPreTaskPlaybooks(input.playbooks ?? []);
 
   const playbookCardsText = selectedPlaybooks
     .map((p) => {
@@ -389,5 +411,6 @@ export function assembleAgentContext(
       slot6DynamicTail,
     },
     systemPromptMessages,
+    injectedPlaybookIds: selectedPlaybooks.map((p) => p.playbookId),
   };
 }

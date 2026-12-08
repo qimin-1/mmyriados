@@ -17,8 +17,24 @@ export function stepIdempotencyKey(taskId: string, step: number): string {
   return hasher.digest('hex').slice(0, 32);
 }
 
-/** Memory namespace for an agent; built here so no caller assembles it inline. */
-export function memoryNamespaceFor(agentId: string): string {
+/**
+ * Memory namespace for an agent (spec §3.1).
+ *
+ * Management roles get a role-scoped namespace rather than a per-agent one: the
+ * mayor's private brain is `mem:mayor:global`, and every zone manager shares
+ * `mem:mgr:<zone_id>` with the ministry directors of that zone. That is the
+ * point — a zone's management memory should survive a manager being replaced,
+ * and should stay isolated from every other zone.
+ *
+ * Field workers keep a per-agent namespace. They hold a static persona card and
+ * a task checkpoint, not a persistent private brain, so the namespace only has to
+ * keep one worker's extracted facts from leaking into another's.
+ */
+export function memoryNamespaceFor(agentId: string, role: string, zoneId: string): string {
+  if (role === 'MAYOR') return 'mem:mayor:global';
+  if (role === 'MINISTRY_DIRECTOR' || role === 'ZONE_MANAGER') {
+    return zoneId.length > 0 ? ['mem:mgr:', zoneId].join('') : ['agent:', agentId].join('');
+  }
   return ['agent:', agentId].join('');
 }
 

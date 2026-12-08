@@ -1,4 +1,4 @@
-import { createDbPool, ensureActiveHalfvecIndexes, runMigrations } from '@ai-town/kernel-core';
+import { createDbPool, runMigrations } from '@ai-town/kernel-core';
 import { seedMunicipalTown } from '@ai-town/municipal-zones';
 import dotenv from 'dotenv';
 import fs from 'node:fs';
@@ -33,38 +33,6 @@ async function main(): Promise<void> {
   const pool = createDbPool();
   const migrationsDir = path.resolve('/opt/ai-town-os/packages/kernel-core/migrations');
   await runMigrations(pool, migrationsDir);
-
-  /*
-   * Build the partial halfvec HNSW indexes when an embedding model is active
-   * (spec §3.2).
-   *
-   * `ensureActiveHalfvecIndexes` existed with a full drop-and-rebuild path for a
-   * dimension change, and the module test exercised it, but nothing ever called
-   * it in production. Configuring an embedding model therefore switched the
-   * memory engine from `TRGM_ONLY_FALLBACK` to `HYBRID_RRF` while leaving the
-   * `ORDER BY (embedding::halfvec(n)) <=> ...` clause with no index behind it —
-   * every vector search would have been a sequential scan.
-   *
-   * Best-effort and non-fatal: a missing index degrades performance, not
-   * correctness, and the server must still start if CREATE INDEX CONCURRENTLY is
-   * blocked by a lock.
-   */
-  try {
-    const dimRow = await pool.query<{ config_value_json: unknown }>(
-      "SELECT config_value_json FROM system_configs WHERE config_key = 'embedding.active_dimension'",
-    );
-    const rawDim = dimRow.rows[0]?.config_value_json;
-    const dim = typeof rawDim === 'number' ? rawDim : Number(rawDim);
-    if (Number.isInteger(dim) && dim > 0) {
-      await ensureActiveHalfvecIndexes(pool, dim);
-      console.log('[embedding] halfvec indexes ensured for dim ' + String(dim));
-    } else {
-      console.log('[embedding] active_dimension unset; running on TRGM_ONLY_FALLBACK');
-    }
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    console.error('[embedding] halfvec index ensure skipped: ' + reason);
-  }
 
   const ctx = await createTownServerContext({
     pool,
@@ -135,6 +103,39 @@ async function main(): Promise<void> {
     depot: ctx.depot,
     supervisor: ctx.supervisor,
     workspaceRoot: path.join(ctx.dataDir, 'zones-workspaces'),
+    municipal: {
+      pool,
+      sanitizer: ctx.sanitizer,
+      skillScanner: ctx.skillScanner,
+      nexus: ctx.nexus,
+      modelRouter: ctx.modelRouter,
+      gateway: ctx.gateway,
+      hmacSecret: ctx.hmacSecret,
+      ownerTimezone: String(
+        await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+      ),
+      scrubber: ctx.scrubber,
+      patchConfig: (key: string, value: unknown, updatedBy: string) =>
+        ctx.configStore.patchConfig(key, value, updatedBy),
+      // A foundry wish is a task for the architect, filed exactly as the REST
+      // route files it: same zone, same reviewer, same priority and budget, and
+      // the dispatch event the queue expects. Reusing `insertTask` here would
+      // drop the reviewer and the token ceiling.
+      enqueueFoundryTask: async ({ kind, title, objectiveSpec }) => {
+        const inserted = await pool.query<{ task_id: string }>(
+          "INSERT INTO tasks (target_zone_id, assigned_agent_id, reviewer_agent_id, title, objective_spec, priority, status, virtual_token_limit) VALUES ('zone.foundry', 'foundry-architect', 'mayor', $1, $2::jsonb, 60, 'QUEUED', 500000) RETURNING task_id",
+          [title, JSON.stringify(objectiveSpec)],
+        );
+        const taskId = inserted.rows[0]!.task_id;
+        await ctx.eventQueue.enqueueEvent(pool, {
+          eventType: 'TASK_DISPATCH',
+          targetAgentId: 'foundry-architect',
+          priority: 60,
+          payload: { taskId, targetZoneId: 'zone.foundry', kind },
+        });
+        return taskId;
+      },
+    },
   });
 
   const taskExecutor = new TaskExecutor({
