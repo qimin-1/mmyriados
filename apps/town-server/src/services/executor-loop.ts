@@ -92,6 +92,20 @@ export async function runToolLoop(
 ): Promise<LoopOutcome> {
   const objective = deps.scrubber.scrub(JSON.stringify(task.objective_spec).slice(0, 1200));
 
+  /*
+   * A delivered OTP reaches the task as `objective_spec.otpDelivery` — the dump
+   * above already contains it, but buried in JSON. Stated plainly, the worker
+   * uses the code instead of calling `request_human_screen_assist` again and
+   * parking a task the owner already unblocked.
+   */
+  const otp = (task.objective_spec as { otpDelivery?: Record<string, unknown> }).otpDelivery;
+  const otpLine =
+    otp && typeof otp['code'] === 'string' && otp['code'].length > 0
+      ? `\n[OTP] 主人已通过设备 ${String(otp['deviceId'] ?? '?')} 投递验证码（${String(
+          otp['deliveredAt'] ?? '',
+        )}）：${otp['code']}。需要时直接填入并继续，不要再请求人工协助。`
+      : '';
+
   const kernel: ToolDefinition[] = [];
   for (const def of KERNEL_TOOL_DEFINITIONS) {
     if (canCallTool(agent.role as AgentRole, def.function.name)) kernel.push(def);
@@ -144,8 +158,13 @@ export async function runToolLoop(
   // The objective is the current instruction, not a replay: skip it when the
   // last restored turn already carried the same text.
   const lastRestored = restored[restored.length - 1];
-  if (!lastRestored || lastRestored.role !== 'user' || lastRestored.content !== objective) {
-    messages.push(userTurn(objective));
+  if (
+    otpLine.length > 0 ||
+    !lastRestored ||
+    lastRestored.role !== 'user' ||
+    lastRestored.content !== objective
+  ) {
+    messages.push(userTurn(objective + otpLine));
   }
 
   // Threshold crossed: fold the oldest turns before the next hop, so the prompt

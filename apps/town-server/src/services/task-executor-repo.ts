@@ -118,8 +118,11 @@ export async function enterZone(
 }
 
 export async function heartbeatLease(pool: Pool, leaseId: string): Promise<void> {
+  // Extend to the zone's own TTL, not a fixed 45s. Zones default to 180s, so a
+  // 45s reset shortened the owner-granted lease on every beat: one slow beat
+  // (GC pause, a busy database) and the reaper handed a live agent's slot away.
   await pool.query(
-    "UPDATE zone_leases SET last_heartbeat_at = NOW(), expires_at = NOW() + INTERVAL '45 seconds' WHERE lease_id = $1 AND released_at IS NULL",
+    "UPDATE zone_leases l SET last_heartbeat_at = NOW(), expires_at = NOW() + make_interval(secs => COALESCE((SELECT lease_ttl_sec FROM zones WHERE zone_id = l.zone_id), 180)) WHERE l.lease_id = $1 AND l.released_at IS NULL",
     [leaseId],
   );
 }

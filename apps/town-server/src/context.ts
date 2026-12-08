@@ -253,6 +253,31 @@ export async function createTownServerContext(
     onZoneSlept: (zoneId, reason) => {
       wsHubRef.current?.publishVisual('ZONE_PROGRESS_UPDATED', { zoneId, status: 'SLEEPING', reason });
     },
+    /*
+     * A background job that finishes has to say so.
+     *
+     * `register_async_job` parks the task in WAITING_ASYNC and the agent sleeps
+     * at zero token cost, waiting for `ZONE_JOB_FINISHED`. The supervisor has
+     * always accepted this callback and nothing supplied it, so a detached job
+     * could run to completion and the task would stay parked forever.
+     */
+    onAsyncJobExit: (zoneId, jobId, exitCode, stdoutTail) => {
+      void eventQueue
+        .enqueueEvent(pool, {
+          eventType: 'ZONE_JOB_FINISHED',
+          priority: 70,
+          payload: {
+            zoneId,
+            jobId,
+            exitCode,
+            resultPreview: scrubber.scrub(stdoutTail).slice(0, 800),
+          },
+        })
+        .then(() => {
+          wsHubRef.current?.publishVisual('ZONE_JOB_FINISHED', { zoneId, jobId, exitCode });
+        })
+        .catch(() => undefined);
+    },
   });
   const depot = new DepotService({
     depotRoot: path.join(dataDir, 'depot'),

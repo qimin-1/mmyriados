@@ -18,6 +18,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { assertScheduleGuardrails, nextCronRunAfter } from '@ai-town/kernel-core';
 import type { AgentRole } from '@ai-town/shared-types';
+import type { ProcessSupervisor } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
 
 import { readTownContext } from './tool-repo-context.js';
@@ -42,6 +43,8 @@ import {
   taskSnapshot,
 } from './tool-repo-tasks.js';
 import { suspendTaskForHuman } from './tool-repo-quota.js';
+import { inspectProbeTool } from './dispatcher-inspect-tools.js';
+import { runZoneHttpTool } from './dispatcher-zone-http.js';
 import { grantReserveQuotaTool, registerAsyncJobTool } from './dispatcher-quota-tools.js';
 
 export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCEPTION';
@@ -118,15 +121,28 @@ export interface DispatcherDeps {
       isPinned?: boolean;
     }): Promise<{ artifactUri: string }>;
   };
-  /** Concrete supervisor; its own option types are authoritative. */
+  /**
+   * Concrete supervisor, typed by its own signature.
+   *
+   * The previous `options: never` forced an `as never` cast at every call site,
+   * which is how a wrong `envOptions` shape survived: the cast silenced the
+   * compiler instead of reporting it.
+   */
   supervisor: {
-    runCliTask(options: never): Promise<{
-      ok: boolean;
-      exitCode: number | null;
-      stdout: string;
-      stderr: string;
-    }>;
+    runCliTask(options: Parameters<ProcessSupervisor['runCliTask']>[0]): ReturnType<
+      ProcessSupervisor['runCliTask']
+    >;
   };
+  /**
+   * Sandbox switch for zone CLI tools.
+   *
+   * Writes are confined to the task workspace when on; the host must actually
+   * have bwrap (`HostDoctor` checks it), which is why this is a decision made at
+   * wiring time rather than hard-coded here.
+   */
+  bwrapEnabled?: boolean;
+  /** Copies a task's requested depot artifacts into its `/depot_in` directory. */
+  stageDepotInputs?: (taskId: string, targetDir: string) => Promise<string[]>;
   workspaceRoot: string;
   /**
    * Announces a human-assist request: alert, edge push and approval row.
@@ -162,6 +178,25 @@ export interface DispatcherDeps {
    * when absent a grant simply requires the row to already exist.
    */
   reservePool?: (ownerTimezone: string) => Promise<{ reserveLimitTokens: number }>;
+  /**
+   * Wakes `LOCAL_HTTP_SERVICE` zones and invokes their tools.
+   *
+   * Optional so dispatchers built in tests keep working. When absent, a tool
+   * that declares this adapter reports that the runtime is missing instead of
+   * silently spawning its bin as if it were a CLI.
+   */
+  zoneRuntime?: {
+    ensureHttpAwake(input: {
+      zoneId: string;
+      taskId: string;
+    }): Promise<{ ok: true; baseUrl?: string } | { ok: false; reason: string }>;
+    invokeHttp(
+      zoneId: string,
+      method: string,
+      httpPath: string,
+      payload: unknown,
+    ): Promise<{ status: number; bodyText: string }>;
+  };
   /**
    * Announces a newly created task on the event queue.
    *
@@ -327,19 +362,13 @@ export class AgentToolDispatcher {
     if (!targetAgentId || !content) {
       return { content: 'ERROR: targetAgentId and content are required', productive: false };
     }
-
     await insertAgentMessage(this.deps.pool, {
       fromAgentId: agent.agentId,
       toAgentId: targetAgentId,
       content: this.deps.scrubber.scrub(content),
       isUrgent: args['urgent'] === true,
     });
-
-    return {
-      content: `message delivered to ${targetAgentId}`,
-      orbType: 'TOOL_CALL',
-      productive: true,
-    };
+    return { content: `message delivered to ${targetAgentId}`, orbType: 'TOOL_CALL', productive: true };
   }
 
   private async coreMemoryAppend(
@@ -605,33 +634,26 @@ export class AgentToolDispatcher {
     args: Record<string, unknown>,
     agent: { zoneId: string; taskId: string },
   ): Promise<ToolExecutionResult> {
-    const targetTaskId = String(args['taskId'] ?? agent.taskId);
-    const workspace = path.join(this.deps.workspaceRoot, agent.zoneId, 'tasks', targetTaskId);
+    return inspectProbeTool(this.deps, toolName, args, agent);
+  }
 
-    let evidence = '';
-    if (toolName === 'inspect_workspace_diff') {
-      try {
-        const entries = await fs.readdir(workspace, { withFileTypes: true });
-        evidence = entries.map((e) => `${e.isDirectory() ? 'd' : 'f'} ${e.name}`).join('\n');
-      } catch {
-        evidence = '(workspace empty or absent)';
-      }
-    } else if (toolName === 'inspect_terminal_tail') {
-      try {
-        const raw = await fs.readFile(path.join(workspace, 'stdout.log'), 'utf8');
-        evidence = raw.slice(-4000);
-      } catch {
-        evidence = '(no stdout.log in workspace)';
-      }
-    } else {
-      evidence = JSON.stringify(await taskSnapshot(this.deps.pool, targetTaskId));
-    }
-
-    return {
-      content: this.deps.scrubber.scrub(evidence).slice(0, 4000),
-      orbType: 'INSPECTION',
-      productive: true,
-    };
+  private async runZoneHttpTool(
+    toolName: string,
+    tool: Record<string, unknown>,
+    args: Record<string, unknown>,
+    agent: { zoneId: string; taskId: string },
+  ): Promise<ToolExecutionResult> {
+    return runZoneHttpTool(
+      {
+        ...(this.deps.zoneRuntime ? { runtime: this.deps.zoneRuntime } : {}),
+        scrubber: this.deps.scrubber,
+        maxInlineOutput: MAX_INLINE_OUTPUT,
+      },
+      toolName,
+      tool,
+      args,
+      agent,
+    );
   }
 
   private async runZoneTool(
@@ -653,6 +675,13 @@ export class AgentToolDispatcher {
 
     const tool = tools.find((entry) => entry['name'] === toolName);
     if (!tool) return { content: `ERROR: unknown tool "${toolName}"`, productive: false };
+
+    // An HTTP-service zone's "bin" is its server, not the tool: the tool is a
+    // path on that server. Spawning it as a CLI is what used to happen, and it
+    // either failed or ran the server as a one-shot with no request.
+    if (String(tool['adapter'] ?? '') === 'LOCAL_HTTP_SERVICE') {
+      return this.runZoneHttpTool(toolName, tool, args, agent);
+    }
 
     const bin = String(tool['bin'] ?? '');
     if (!bin) {
@@ -688,6 +717,11 @@ export class AgentToolDispatcher {
       .digest('hex')
       .slice(0, 16);
 
+    // Artifacts the task referenced are materialised read-only under /depot_in
+    // before the spawn, so a tool can open the exact file it was told about.
+    const depotInDir = path.join(workspace, 'depot_in');
+    await this.deps.stageDepotInputs?.(agent.taskId, depotInDir).catch(() => []);
+
     // Arguments travel as one JSON blob on argv; the supervisor spawns with
     // `shell: false`, so no shell metacharacter can ever be interpreted.
     const run = await this.deps.supervisor.runCliTask({
@@ -697,12 +731,24 @@ export class AgentToolDispatcher {
       args: [JSON.stringify(args)],
       cwd: workspace,
       envOptions: {
-        zoneId: agent.zoneId,
-        allowedSecretAliases: [],
         taskHomeDir: workspace,
+        // `zoneId` / `allowedSecretAliases` are not fields of the real options
+        // object; the cast this replaced hid that, so a zone's own `.venv/bin`
+        // and `node_modules/.bin` were never on PATH and any zone that installed
+        // its own dependencies failed with "command not found".
+        zoneRuntimeDir: path.join(zoneDir, 'runtime'),
       },
+      ...(this.deps.bwrapEnabled
+        ? {
+            bwrap: {
+              enabled: true,
+              taskWorkspaceDir: workspace,
+              depotInDir,
+            },
+          }
+        : {}),
       timeoutMs: 120_000,
-    } as never);
+    });
 
     const guarded = await this.deps.gateway.guardToolOutput({
       callId,

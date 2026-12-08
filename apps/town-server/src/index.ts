@@ -22,6 +22,7 @@ import { DepotNotifier } from './services/depot-notifier.js';
 import { MaintenanceTicker } from './services/maintenance-ticker.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
 import { contextLimitFor } from './services/task-executor-repo.js';
+import { ensureZoneHttpAwake, stageDepotInputsForTask } from './services/zone-runtime-bridge.js';
 
 export * from './app.js';
 export * from './auth-hook.js';
@@ -154,6 +155,33 @@ async function main(): Promise<void> {
     /** A grant draws from the pool, so the pool must exist before it can be drawn. */
     reservePool: (ownerTimezone: string) =>
       ctx.quotaLedger.ensureReservePool({ ownerTimezone }),
+    /*
+     * Zone CLI tools run under bwrap: writes are confined to the task workspace
+     * and `/depot_in` is the only read-only input mount. The host is checked for
+     * bwrap by the host doctor; when it is missing the flag stays false rather
+     * than every tool call failing on a missing binary.
+     */
+    bwrapEnabled: process.platform !== 'win32' && fs.existsSync('/usr/bin/bwrap'),
+    stageDepotInputs: (taskId, targetDir) =>
+      stageDepotInputsForTask({ pool, depot: ctx.depot, taskId, targetDir }),
+    /** Wakes a LOCAL_HTTP_SERVICE zone and talks to its loopback port. */
+    zoneRuntime: {
+      ensureHttpAwake: (input) =>
+        ensureZoneHttpAwake({
+          supervisor: ctx.supervisor,
+          dataDir: ctx.dataDir,
+          workspaceRoot: path.join(ctx.dataDir, 'zones-workspaces'),
+          zoneId: input.zoneId,
+          taskId: input.taskId,
+        }),
+      invokeHttp: (zoneId, method, httpPath, payload) =>
+        ctx.supervisor.invokeLocalHttpTool(
+          zoneId,
+          method as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+          httpPath,
+          payload,
+        ),
+    },
     /** A task created through `dispatch_task` is inert until its event lands. */
     announceTask: async ({ taskId, agentId, zoneId }) => {
       await ctx.eventQueue.enqueueEvent(pool, {
