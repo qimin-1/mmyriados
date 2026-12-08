@@ -22,11 +22,86 @@ export interface BackupExportResult {
   readonly bundleBase64: string;
 }
 
+/**
+ * What happened to the database half of a restore.
+ *
+ * Reported rather than thrown: the vault and the data tree are already in place
+ * by the time Postgres is touched, so a failed `psql` must not report the whole
+ * restore as failed — but it must be visible, because a town with a fresh vault
+ * and an old database is a confusing half-state.
+ */
+export type PgRestoreStatus =
+  | 'RESTORED'
+  | 'SKIPPED_NO_DUMP'
+  | 'SKIPPED_NO_CONNECTION'
+  | 'FAILED';
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await fs.stat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where the source-side config lives.
+ *
+ * Defaults to `./config` beside the process root, which is where the repository
+ * keeps it. Overridable so a test or a packaged deployment can point elsewhere
+ * without a code change.
+ */
+function resolveConfigRoot(): string {
+  return process.env['TOWN_CONFIG_DIR'] ?? path.resolve('config');
+}
+
+/**
+ * Replays the `pg_dump` text script captured at export time (spec 8.3 #12).
+ *
+ * `--single-transaction` because a restore that dies halfway leaves a schema
+ * that is neither the old one nor the new one, and every later migration would
+ * have to guess. One failing statement rolls the whole replay back.
+ */
+async function restorePostgres(
+  dumpPath: string,
+  connectionString: string | undefined,
+): Promise<{ status: PgRestoreStatus; detail?: string }> {
+  if (!(await pathExists(dumpPath))) {
+    return { status: 'SKIPPED_NO_DUMP' };
+  }
+  if (!connectionString) {
+    return { status: 'SKIPPED_NO_CONNECTION' };
+  }
+  try {
+    await execFileAsync(
+      'psql',
+      [
+        '--no-psqlrc',
+        '--single-transaction',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-f',
+        dumpPath,
+        connectionString,
+      ],
+      { timeout: 180_000 },
+    );
+    return { status: 'RESTORED' };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { status: 'FAILED', detail: detail.slice(0, 500) };
+  }
+}
+
 async function copyDirFiltered(
   srcDir: string,
   destDir: string,
   excludedDirNames: ReadonlySet<string>,
 ): Promise<void> {
+  // Copying a directory onto itself is a no-op at best and EINVAL at worst; a
+  // restore replayed into the same tree it was exported from hits this.
+  if (path.resolve(srcDir) === path.resolve(destDir)) return;
   try {
     const stat = await fs.stat(srcDir);
     if (!stat.isDirectory()) return;
@@ -84,9 +159,17 @@ export async function exportTownBackup(
           { timeout: 30_000 },
         );
         pgDumpIncluded = true;
-      } catch {
-        pgDumpIncluded = false;
+      } catch (err) {
+        // A move-out bundle without the database is not a backup: restoring it
+        // onto a new host gives a fresh vault on top of an empty schema. Report
+        // this instead of quietly handing out a half bundle.
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`pg_dump failed, refusing to export a partial bundle: ${detail.slice(0, 300)}`);
       }
+    } else {
+      ctx.wsHub.publishAlert('TOAST_WARNING', {
+        reason: 'backup exported without pg_dump: DATABASE_URL is not set on this host',
+      });
     }
 
     // 3) Copy data/zones, data/depot, data/skills-arsenal excluding runtime/ and zones-workspaces/
@@ -100,7 +183,14 @@ export async function exportTownBackup(
       excluded,
     );
 
-    // 4) Pack tar.gz
+    // 4) The source-side config directory (spec 8.3 #12). It is small, it is not
+    //    derivable from the database, and a restore that silently dropped it
+    //    would leave the new machine looking like the old one until the first
+    //    restart reads a default instead.
+    const configRoot = resolveConfigRoot();
+    await copyDirFiltered(configRoot, path.join(stageDir, 'config'), excluded);
+
+    // 5) Pack tar.gz
     await execFileAsync(
       'tar',
       [
@@ -148,12 +238,17 @@ export async function restoreTownBackup(
     transferPassphrase: string;
     bundleBase64?: string;
     transferBundle?: TransferBundle;
+    /** Overrides the database the dump is replayed into; defaults to DATABASE_URL. */
+    dbConnectionString?: string;
   },
 ): Promise<{
   ok: true;
   restoredAliases: number;
   restoredDataDirs: string[];
   zoneEnvRebuild?: 'STARTED';
+  pgRestore: PgRestoreStatus;
+  pgRestoreDetail?: string;
+  configRestored: boolean;
 }> {
   if (params.transferBundle && !params.bundleBase64) {
     ctx.vaultCipher.importTransferBundle(
@@ -163,7 +258,13 @@ export async function restoreTownBackup(
     );
     const aliases = ctx.vaultCipher.listAliases();
     ctx.scrubber.registerSecrets(Object.values(ctx.vaultCipher.readAll()));
-    return { ok: true, restoredAliases: aliases.length, restoredDataDirs: [] };
+    return {
+      ok: true,
+      restoredAliases: aliases.length,
+      restoredDataDirs: [],
+      pgRestore: 'SKIPPED_NO_DUMP',
+      configRestored: false,
+    };
   }
 
   if (!params.bundleBase64) {
@@ -183,6 +284,20 @@ export async function restoreTownBackup(
     const rawTransfer = await fs.readFile(vaultTransferPath, 'utf8');
     ctx.vaultCipher.importTransferBundle(rawTransfer, params.transferPassphrase, ctx.masterKey);
 
+    // Spec 8.3 #12: the dump was captured at export time but never replayed, so
+    // a restore brought back files and secrets on top of whatever tables the
+    // new machine already had. Replay it before touching data directories.
+    const connStr =
+      params.dbConnectionString ??
+      process.env['DATABASE_URL'] ??
+      process.env['TEST_DATABASE_URL'];
+    const pg = await restorePostgres(path.join(extractDir, 'db.sql'), connStr);
+    if (pg.status === 'FAILED') {
+      ctx.wsHub.publishAlert('TOAST_ERROR', {
+        reason: `database restore failed: ${pg.detail ?? 'unknown error'}`.slice(0, 240),
+      });
+    }
+
     const restoredDataDirs: string[] = [];
     const excluded = new Set<string>(['runtime', 'zones-workspaces', 'node_modules', '.venv']);
     for (const sub of ['zones', 'depot', 'skills-arsenal']) {
@@ -200,6 +315,15 @@ export async function restoreTownBackup(
 
     const aliases = ctx.vaultCipher.listAliases();
     ctx.scrubber.registerSecrets(Object.values(ctx.vaultCipher.readAll()));
+
+    // The source-side config directory, restored over the live one. A restore is
+    // a takeover, so overwriting is the intent; bundles from older builds carry
+    // no `config/`, which is reported as "not restored" instead of failing.
+    let configRestored = false;
+    if (await pathExists(path.join(extractDir, 'config'))) {
+      await copyDirFiltered(path.join(extractDir, 'config'), resolveConfigRoot(), excluded);
+      configRestored = true;
+    }
 
     // Spec 8.3 #12: the archive deliberately omits node_modules/.venv, so the
     // restored zones have manifests but no dependencies. Rebuild in the
@@ -219,6 +343,9 @@ export async function restoreTownBackup(
       restoredAliases: aliases.length,
       restoredDataDirs,
       zoneEnvRebuild: 'STARTED',
+      pgRestore: pg.status,
+      pgRestoreDetail: pg.detail,
+      configRestored,
     };
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });

@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { SYSTEM_CONFIG_DEFAULTS, type AgentLifecycleState } from '@ai-town/shared-types';
+import {
+  type AgentLifecycleState,
+  cfg,
+  onRuntimeConfigChange,
+} from '@ai-town/shared-types';
 import type { PgQueryable } from '../fsm/state-machine.js';
 
-export const MAX_TIDAL_CLONES = SYSTEM_CONFIG_DEFAULTS['workforce.max_tidal_clones'];
+export let MAX_TIDAL_CLONES = cfg('workforce.max_tidal_clones');
 
 export class TidalCloneLimitError extends Error {
   constructor(
@@ -239,3 +243,14 @@ export class TidalCloneService {
     return res.rows.map(mapCloneRow);
   }
 }
+
+/**
+ * Keeps the exported values in step with `system_configs`.
+ *
+ * They are captured at import time because callers use them as values,
+ * so a snapshot published later has to write them again.
+ */
+function refreshFromRuntimeConfig(): void {
+  MAX_TIDAL_CLONES = cfg('workforce.max_tidal_clones');
+}
+onRuntimeConfigChange(refreshFromRuntimeConfig);

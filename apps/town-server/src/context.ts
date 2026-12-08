@@ -85,6 +85,26 @@ export interface CreateTownServerContextOptions {
   readonly internalProxyPort?: number;
 }
 
+/**
+ * Reads a secret or refuses to start.
+ *
+ * These three values used to fall back to constants committed in this file, so a
+ * deployment that forgot `.env` would encrypt the vault, sign inspection
+ * evidence and mint sessions with a key anybody could read from the repository.
+ * Failing loudly is the only safe behaviour: an unset key must never mean "use
+ * the public one".
+ */
+function requireSecret(name: string, explicit?: string): string {
+  const value = explicit ?? process.env[name];
+  if (!value || value.trim().length < 32) {
+    throw new Error(
+      `${name} is required (>=32 chars). Set it in the environment file or pass it explicitly; ` +
+        'the vault, HMAC evidence and session tokens must not share a fallback constant.',
+    );
+  }
+  return value;
+}
+
 export async function createTownServerContext(
   options: CreateTownServerContextOptions,
 ): Promise<TownServerContext> {
@@ -96,18 +116,9 @@ export async function createTownServerContext(
   fs.mkdirSync(path.join(dataDir, 'zones-workspaces'), { recursive: true });
   fs.mkdirSync(path.join(dataDir, 'skills-arsenal'), { recursive: true });
 
-  const masterKey =
-    options.masterKey ??
-    process.env['TOWN_MASTER_KEY'] ??
-    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-  const hmacSecret =
-    options.hmacSecret ??
-    process.env['TOWN_HMAC_SECRET'] ??
-    'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
-  const sessionSecret =
-    options.sessionSecret ??
-    process.env['TOWN_SESSION_SECRET'] ??
-    'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+  const masterKey = requireSecret('TOWN_MASTER_KEY', options.masterKey);
+  const hmacSecret = requireSecret('TOWN_HMAC_SECRET', options.hmacSecret);
+  const sessionSecret = requireSecret('TOWN_SESSION_SECRET', options.sessionSecret);
 
   const configStore = new SystemConfigStore(pool);
   const vaultFilePath = options.vaultFilePath ?? path.join(dataDir, 'vault.enc');

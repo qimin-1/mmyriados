@@ -1,7 +1,10 @@
-import { SYSTEM_CONFIG_DEFAULTS } from '@ai-town/shared-types';
+import {
+  cfg,
+  onRuntimeConfigChange,
+} from '@ai-town/shared-types';
 import type { PgQueryable } from '../fsm/state-machine.js';
 
-export const WAR_ROOM_MAX_ROUNDS = SYSTEM_CONFIG_DEFAULTS['council.war_room_max_rounds'];
+export let WAR_ROOM_MAX_ROUNDS = cfg('council.war_room_max_rounds');
 
 export type WarRoomStatus = 'OPEN' | 'RESOLVED' | 'ABORTED';
 
@@ -207,3 +210,14 @@ export class WarRoomService {
     return res.rows[0] ? mapWarRoomRow(res.rows[0]) : null;
   }
 }
+
+/**
+ * Keeps the exported values in step with `system_configs`.
+ *
+ * They are captured at import time because callers use them as values,
+ * so a snapshot published later has to write them again.
+ */
+function refreshFromRuntimeConfig(): void {
+  WAR_ROOM_MAX_ROUNDS = cfg('council.war_room_max_rounds');
+}
+onRuntimeConfigChange(refreshFromRuntimeConfig);

@@ -1,16 +1,19 @@
-import { SYSTEM_CONFIG_DEFAULTS } from '@ai-town/shared-types';
+import {
+  cfg,
+  onRuntimeConfigChange,
+} from '@ai-town/shared-types';
 import {
   estimateMinCronIntervalMinutes,
   getZonedDateParts,
   wallClockToUtcCandidates,
 } from './cron.js';
 
-export const DEFAULT_OWNER_TIMEZONE = SYSTEM_CONFIG_DEFAULTS['global.owner_timezone'];
-export const DEFAULT_DAILY_BASELINE_TIMES = SYSTEM_CONFIG_DEFAULTS['pulse.daily_baseline_times'];
-export const AI_MIN_CRON_MINUTES = SYSTEM_CONFIG_DEFAULTS['schedule.ai_min_cron_minutes'];
-export const AI_MIN_DELAY_MINUTES = SYSTEM_CONFIG_DEFAULTS['schedule.ai_min_delay_minutes'];
-export const MAX_TIMERS_PER_ZONE = SYSTEM_CONFIG_DEFAULTS['schedule.max_timers_per_zone'];
-export const NOOP_BACKOFF_STREAK = SYSTEM_CONFIG_DEFAULTS['schedule.noop_backoff_streak'];
+export let DEFAULT_OWNER_TIMEZONE = cfg('global.owner_timezone');
+export let DEFAULT_DAILY_BASELINE_TIMES = cfg('pulse.daily_baseline_times');
+export let AI_MIN_CRON_MINUTES = cfg('schedule.ai_min_cron_minutes');
+export let AI_MIN_DELAY_MINUTES = cfg('schedule.ai_min_delay_minutes');
+export let MAX_TIMERS_PER_ZONE = cfg('schedule.max_timers_per_zone');
+export let NOOP_BACKOFF_STREAK = cfg('schedule.noop_backoff_streak');
 export const DEFAULT_PULSE_JITTER_MINUTES = 10;
 
 export type ScheduleKind = 'SYSTEM_LIFE_PULSE' | 'AI_SELF_TIMER' | 'USER_CUSTOM';
@@ -254,3 +257,19 @@ export function nextDailyBaselinePulseAfter(
   }
   return tomorrowSlots[0]!;
 }
+
+/**
+ * Keeps the exported values in step with `system_configs`.
+ *
+ * They are captured at import time because callers use them as values,
+ * so a snapshot published later has to write them again.
+ */
+function refreshFromRuntimeConfig(): void {
+  DEFAULT_OWNER_TIMEZONE = cfg('global.owner_timezone');
+  DEFAULT_DAILY_BASELINE_TIMES = cfg('pulse.daily_baseline_times');
+  AI_MIN_CRON_MINUTES = cfg('schedule.ai_min_cron_minutes');
+  AI_MIN_DELAY_MINUTES = cfg('schedule.ai_min_delay_minutes');
+  MAX_TIMERS_PER_ZONE = cfg('schedule.max_timers_per_zone');
+  NOOP_BACKOFF_STREAK = cfg('schedule.noop_backoff_streak');
+}
+onRuntimeConfigChange(refreshFromRuntimeConfig);

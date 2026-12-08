@@ -1,4 +1,7 @@
-import { SYSTEM_CONFIG_DEFAULTS, type QuotaThresholdState } from '@ai-town/shared-types';
+import {
+  type QuotaThresholdState,
+  cfg,
+} from '@ai-town/shared-types';
 import type { QuotaScopeType } from './types.js';
 
 export class QuotaBlockedError extends Error {
@@ -21,7 +24,7 @@ export class QuotaBlockedError extends Error {
 }
 
 export function getOwnerDateString(
-  timeZone: string = SYSTEM_CONFIG_DEFAULTS['global.owner_timezone'],
+  timeZone: string = cfg('global.owner_timezone'),
   now: Date = new Date(),
 ): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -39,12 +42,12 @@ export function evaluateThresholdState(
 ): QuotaThresholdState {
   const limit = Math.max(1, effectiveLimitTokens);
   const ratio = consumedTokens / limit;
-  if (ratio >= SYSTEM_CONFIG_DEFAULTS['quota.orange_soft_stop_ratio']) {
+  if (ratio >= cfg('quota.orange_soft_stop_ratio')) {
     return scopeType === 'ENDPOINT' || scopeType === 'MAYOR_RESERVE_POOL'
       ? 'RED_LOCKED'
       : 'ORANGE_SOFT_STOP';
   }
-  if (ratio >= SYSTEM_CONFIG_DEFAULTS['quota.yellow_warning_ratio']) {
+  if (ratio >= cfg('quota.yellow_warning_ratio')) {
     return 'YELLOW';
   }
   return 'GREEN';
@@ -67,7 +70,7 @@ export class BurstCircuitBreaker {
   constructor(options?: { windowMs?: number; limitTokens?: number }) {
     this.windowMs = options?.windowMs ?? 5 * 60 * 1000;
     this.limitTokens =
-      options?.limitTokens ?? SYSTEM_CONFIG_DEFAULTS['quota.burst_5min_limit_tokens'];
+      options?.limitTokens ?? cfg('quota.burst_5min_limit_tokens');
   }
 
   private prune(nowMs: number): void {

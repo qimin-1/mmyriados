@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { SYSTEM_CONFIG_DEFAULTS } from '@ai-town/shared-types';
+import {
+  cfg,
+} from '@ai-town/shared-types';
 import type { Notification, Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db/pool.js';
 import { AgentLifecycleService, type PgQueryable } from '../fsm/state-machine.js';
@@ -383,7 +385,7 @@ export class EventQueueScheduler {
         await this.enqueueEvent(client, {
           eventType: 'TASK_DISPATCH',
           targetAgentId: row.agent_id,
-          priority: SYSTEM_CONFIG_DEFAULTS['wakeup.resume_priority_score'],
+          priority: cfg('wakeup.resume_priority_score'),
           urgent: true,
           payload: {
             orphanRecovery: true,

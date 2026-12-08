@@ -1,4 +1,8 @@
-import { SYSTEM_CONFIG_DEFAULTS, type SystemConfigKey } from '@ai-town/shared-types';
+import {
+  SYSTEM_CONFIG_DEFAULTS,
+  configureRuntimeConfig,
+  type SystemConfigKey,
+} from '@ai-town/shared-types';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from './pool.js';
 
@@ -140,6 +144,10 @@ export class SystemConfigStore {
         maxVersion = rowVer;
       }
     }
+
+    // Every service reads through `cfg()`, so the snapshot has to be published
+    // here — this is the only place a snapshot is produced.
+    configureRuntimeConfig(values);
 
     return Object.freeze({
       version: maxVersion,

@@ -7,11 +7,12 @@ import type { TownWebSocketHub } from '../ws/town-hub.js';
 /**
  * Interval housekeeping that the spec requires but that no request triggers.
  *
- * Two duties, deliberately in one place:
+ * Three duties, deliberately in one place:
  *   * close expired OTP grants so a suspended task cannot keep accepting codes
  *   * send the morning/evening digest when its window opens
+ *   * reap leases whose holder died, so the queue behind that slot moves
  *
- * Both are wall-clock driven, so a timer is the honest implementation; neither
+ * All are wall-clock driven, so a timer is the honest implementation; none
  * belongs on the event queue because nothing produces an event to fire them.
  */
 export interface MaintenanceTickerDeps {
@@ -23,6 +24,13 @@ export interface MaintenanceTickerDeps {
   ownerTimezone?: string;
   tickIntervalMs?: number;
   now?: () => Date;
+  /**
+   * Releases leases past their expiry and wakes the top waiter per zone.
+   *
+   * Without a periodic caller the reaper was dead code: a process that died
+   * holding a slot left the next agent waiting behind it forever.
+   */
+  reapLeases?: () => Promise<number>;
 }
 
 interface DigestWindow {
@@ -98,9 +106,24 @@ export class MaintenanceTicker {
     this.ticking = true;
     try {
       await this.sweepOtpGrants();
+      await this.reapExpiredLeases();
       await this.maybeSendDigest();
     } finally {
       this.ticking = false;
+    }
+  }
+
+  private async reapExpiredLeases(): Promise<void> {
+    if (!this.deps.reapLeases) return;
+    try {
+      const reaped = await this.deps.reapLeases();
+      if (reaped > 0) {
+        this.deps.wsHub.publishVisual('LEASE_REAPED', { count: reaped });
+      }
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'lease reaper failed',
+      });
     }
   }
 

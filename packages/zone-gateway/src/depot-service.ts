@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
-import { SYSTEM_CONFIG_DEFAULTS } from '@ai-town/shared-types';
+import {
+  cfg,
+} from '@ai-town/shared-types';
 
 export interface DepotDbClient {
   query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
@@ -113,7 +115,7 @@ export class DepotService {
     const artifactUri = `depot://sha256:${sha256Hash}/${safeFileName}`;
     const isPinned = input.isPinned ?? false;
     const retentionDays =
-      input.retentionDays ?? SYSTEM_CONFIG_DEFAULTS['depot.temp_artifact_retention_days'];
+      input.retentionDays ?? cfg('depot.temp_artifact_retention_days');
 
     if (this.db) {
       await this.db.query(

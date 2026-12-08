@@ -128,8 +128,10 @@ export async function findSkill(pool: Pool, skillId: string): Promise<SkillRecor
 }
 
 export async function touchSkillBorrow(pool: Pool, skillId: string): Promise<void> {
+  // `skills_arsenal` tracks a borrow count only; there is no last_borrowed_at
+  // column (spec table 33), so asking for one failed the whole borrow.
   await pool.query(
-    'UPDATE skills_arsenal SET borrowed_count = borrowed_count + 1, last_borrowed_at = NOW() WHERE skill_id = $1',
+    'UPDATE skills_arsenal SET borrowed_count = borrowed_count + 1 WHERE skill_id = $1',
     [skillId],
   );
 }

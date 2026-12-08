@@ -103,6 +103,18 @@ async function main(): Promise<void> {
     depot: ctx.depot,
     supervisor: ctx.supervisor,
     workspaceRoot: path.join(ctx.dataDir, 'zones-workspaces'),
+    /** Read per call so a config edit applies on the next tool call, not the next restart. */
+    getOwnerTimezone: () =>
+      ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+    /** A task created through `dispatch_task` is inert until its event lands. */
+    announceTask: async ({ taskId, agentId, zoneId }) => {
+      await ctx.eventQueue.enqueueEvent(pool, {
+        eventType: 'TASK_DISPATCH',
+        ...(agentId ? { targetAgentId: agentId } : {}),
+        priority: 100,
+        payload: { taskId, zoneId },
+      });
+    },
     /** Spec §8.3 #8: a worker that needs a human must say so on every channel. */
     notifyHumanAssist: async ({ taskId, agentId, zoneId, reason }) => {
       await pool.query(
@@ -307,6 +319,9 @@ async function main(): Promise<void> {
       await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
     ),
     tickIntervalMs: 60_000,
+    // A crashed executor still holds its slot until someone releases it; the
+    // reaper is what turns "lease expired" into "the next agent starts".
+    reapLeases: async () => (await ctx.gateway.reapExpiredLeases()).length,
   });
   maintenanceTicker.start();
 
@@ -347,6 +362,22 @@ async function main(): Promise<void> {
     wsHub: ctx.wsHub as never,
     selfHeal: async (taskId: string) => {
       await ctx.selfHealing.heal(taskId);
+    },
+    requeueForRework: async ({ taskId, zoneId, agentId }) => {
+      await pool.query("UPDATE tasks SET status = 'QUEUED' WHERE task_id = $1", [taskId]);
+      await pool.query(
+        `UPDATE agents
+            SET lifecycle_state = 'DISPATCHED', wait_priority = 100,
+                pinned_zone_id = $2, current_zone_id = $2
+          WHERE agent_id = $1`,
+        [agentId, zoneId],
+      );
+      await ctx.eventQueue.enqueueEvent(pool, {
+        eventType: 'TASK_DISPATCH',
+        targetAgentId: agentId,
+        priority: 100,
+        payload: { taskId, zoneId, fromRework: true },
+      });
     },
   });
 

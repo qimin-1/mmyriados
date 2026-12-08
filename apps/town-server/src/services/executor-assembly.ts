@@ -7,6 +7,8 @@
  */
 import type { Pool } from 'pg';
 
+import { getMunicipalZone } from '@ai-town/municipal-zones';
+
 import type { AgentToolDispatcher } from './agent-tool-dispatcher.js';
 import { buildStepContext } from './executor-context.js';
 import { runToolLoop, type LoopDeps } from './executor-loop.js';
@@ -37,7 +39,13 @@ export function assembleLoopDeps(
   const loopDeps: LoopDeps = {
     loadZoneTools: async (zoneId: string) => {
       const schema = await zoneUiSchema(deps.pool, zoneId).catch(() => null);
-      return extractZoneTools(schema);
+      const declared = extractZoneTools(schema);
+      if (declared.length > 0) return declared;
+      // Rows seeded before the tools were carried in the UI schema have none.
+      // The plugin declaration is the authority for a municipal zone, so fall
+      // back to it rather than handing the model an empty tool list.
+      const plugin = getMunicipalZone(zoneId);
+      return plugin ? extractZoneTools({ tools: plugin.tools }) : declared;
     },
     loadContext: async (input) =>
       buildStepContext({

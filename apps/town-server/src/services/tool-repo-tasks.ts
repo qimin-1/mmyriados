@@ -62,6 +62,21 @@ export async function insertSchedule(pool: Pool, input: ScheduleInsertInput): Pr
   return String(res.rows[0]!['schedule_id']);
 }
 
+/**
+ * How many AI-created timers are live for a zone.
+ *
+ * The 30m/5m/10 guardrails apply to timers an agent creates for itself; they
+ * were only ever checked on the REST path, so a model could schedule a timer
+ * every minute through the tool and bypass them entirely.
+ */
+export async function countActiveZoneTimers(pool: Pool, zoneId: string): Promise<number> {
+  const res = await pool.query(
+    "SELECT COUNT(*)::int AS count FROM agent_schedules WHERE zone_id = $1 AND enabled = TRUE AND schedule_kind = 'AI_SELF_TIMER'",
+    [zoneId],
+  );
+  return Number(res.rows[0]?.['count'] ?? 0);
+}
+
 export async function disableSchedule(pool: Pool, scheduleId: string): Promise<boolean> {
   const res = await pool.query(
     'UPDATE agent_schedules SET enabled = FALSE WHERE schedule_id = $1 RETURNING schedule_id',

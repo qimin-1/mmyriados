@@ -221,7 +221,11 @@ export async function seedMunicipalTown(
         zone.gridX,
         zone.gridZ,
         JSON.stringify(zone.manifest),
-        JSON.stringify(zone.uiSchema),
+        // The zone's declared tools ride along inside the UI schema. They used
+        // to be dropped here, and the executor builds the model's tool list from
+        // `ui_schema_json.tools` — so 39 declared municipal tools existed as
+        // handlers nobody could call.
+        JSON.stringify({ ...zone.uiSchema, tools: zone.tools }),
       ],
     );
   }

@@ -1,14 +1,15 @@
 import {
-  SYSTEM_CONFIG_DEFAULTS,
   VALID_AGENT_TRANSITIONS,
   type AgentLifecycleState,
+  cfg,
+  onRuntimeConfigChange,
 } from '@ai-town/shared-types';
 import type { Pool, PoolClient } from 'pg';
 
 export type PgQueryable = Pool | PoolClient;
 
 export const DEFAULT_WAIT_PRIORITY = 50;
-export const RESUME_WAIT_PRIORITY = SYSTEM_CONFIG_DEFAULTS['wakeup.resume_priority_score'];
+export let RESUME_WAIT_PRIORITY = cfg('wakeup.resume_priority_score');
 
 const RESUMABLE_SUSPENDED_STATES: ReadonlySet<AgentLifecycleState> = new Set([
   'WAITING_ASYNC',
@@ -311,3 +312,14 @@ export class AgentLifecycleService {
     return row ? mapAgentRow(row) : null;
   }
 }
+
+/**
+ * Keeps the exported values in step with `system_configs`.
+ *
+ * They are captured at import time because callers use them as values,
+ * so a snapshot published later has to write them again.
+ */
+function refreshFromRuntimeConfig(): void {
+  RESUME_WAIT_PRIORITY = cfg('wakeup.resume_priority_score');
+}
+onRuntimeConfigChange(refreshFromRuntimeConfig);

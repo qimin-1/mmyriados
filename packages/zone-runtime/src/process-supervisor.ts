@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
-  SYSTEM_CONFIG_DEFAULTS,
   type AdapterType,
   type LifecycleMode,
+  cfg,
 } from '@ai-town/shared-types';
 import { buildCleanSubprocessEnv, type BuildCleanSubprocessEnvOptions } from './clean-env.js';
 import {
@@ -80,13 +80,13 @@ export class ProcessSupervisor {
   constructor(options: ProcessSupervisorOptions = {}) {
     this.maxConcurrentAwakeZones =
       options.maxConcurrentAwakeZones ??
-      SYSTEM_CONFIG_DEFAULTS['runtime.max_concurrent_awake_zones'];
+      cfg('runtime.max_concurrent_awake_zones');
     this.hostRamEvictRatio =
       options.hostRamEvictRatio ??
-      SYSTEM_CONFIG_DEFAULTS['runtime.host_ram_evict_ratio'];
+      cfg('runtime.host_ram_evict_ratio');
     this.defaultIdleSleepSec =
       options.defaultIdleSleepSec ??
-      SYSTEM_CONFIG_DEFAULTS['runtime.default_idle_sleep_sec'];
+      cfg('runtime.default_idle_sleep_sec');
     this.getMemoryUsageRatio = options.getMemoryUsageRatio ?? defaultHostRamUsageRatio;
     this.onZoneSlept = options.onZoneSlept;
     this.onAsyncJobExit = options.onAsyncJobExit;

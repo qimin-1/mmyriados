@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { buildCleanSubprocessEnv } from '@ai-town/zone-runtime';
 import type { TownWebSocketHub } from '../ws/town-hub.js';
 
 const execFileAsync = promisify(execFile);
@@ -13,14 +15,27 @@ const execFileAsync = promisify(execFile);
  * shipping them across machines is both huge and wrong (native builds, absolute
  * paths). That means the restored tree has manifests but no dependencies, and
  * without this rebuild every zone would come back unable to start.
+ *
+ * Two things this deliberately does *not* do: inherit the server's environment,
+ * and run package install scripts. A restored zone tree is untrusted input, and
+ * `pnpm install` without these guards would let it read `TOWN_MASTER_KEY` and
+ * `DATABASE_URL` from our own environment and run arbitrary postinstall code
+ * with them.
  */
 export interface ZoneEnvRebuilderDeps {
   zonesRoot: string;
   wsHub: TownWebSocketHub;
-  /** Injectable for tests; production passes execFileAsync. */
-  run?: (file: string, args: string[], cwd: string) => Promise<void>;
+  /** Injectable for tests; production passes execFileAsync with the clean env. */
+  run?: (
+    file: string,
+    args: string[],
+    cwd: string,
+    env: Record<string, string>,
+  ) => Promise<void>;
   /** Reports whether a binary is on PATH. */
   hasTool?: (name: string) => Promise<boolean>;
+  /** How many zones install at once. The spec asks for parallel, not unbounded. */
+  concurrency?: number;
 }
 
 export interface ZoneEnvResult {
@@ -30,8 +45,13 @@ export interface ZoneEnvResult {
   readonly detail?: string;
 }
 
-async function defaultRun(file: string, args: string[], cwd: string): Promise<void> {
-  await execFileAsync(file, args, { cwd, timeout: 300_000 });
+async function defaultRun(
+  file: string,
+  args: string[],
+  cwd: string,
+  env: Record<string, string>,
+): Promise<void> {
+  await execFileAsync(file, args, { cwd, timeout: 300_000, env });
 }
 
 async function defaultHasTool(name: string): Promise<boolean> {
@@ -50,6 +70,15 @@ async function exists(target: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Where a zone keeps a Node manifest: the zone root, or its two dependency roots. */
+function nodeManifestDirs(zoneDir: string): string[] {
+  return [
+    zoneDir,
+    path.join(zoneDir, 'runtime'),
+    path.join(zoneDir, 'zones-workspaces', path.basename(zoneDir)),
+  ];
 }
 
 export class ZoneEnvRebuilder {
@@ -72,20 +101,38 @@ export class ZoneEnvRebuilder {
 
     try {
       const entries = await fs.readdir(this.deps.zonesRoot, { withFileTypes: true });
-      const zoneDirs = entries.filter((e) => e.isDirectory()).map((e) => path.join(this.deps.zonesRoot, e.name));
+      const zoneDirs = entries
+        .filter((e) => e.isDirectory())
+        .map((e) => path.join(this.deps.zonesRoot, e.name));
 
       this.deps.wsHub.publishVisual('ZONE_ENV_REBUILD_STARTED', { total: zoneDirs.length });
 
-      for (const [index, zoneDir] of zoneDirs.entries()) {
-        const result = await this.rebuildOne(zoneDir, run, hasTool);
-        results.push(result);
-        this.deps.wsHub.publishVisual('ZONE_ENV_REBUILD_PROGRESS', {
-          done: index + 1,
-          total: zoneDirs.length,
-          zoneDir: path.basename(zoneDir),
-          status: result.status,
-        });
-      }
+      // Installs are IO-bound and independent; a restore of ten zones used to
+      // take the sum of all ten. Progress is still reported by completed count.
+      const queue = [...zoneDirs];
+      let done = 0;
+      const workerCount = Math.max(
+        1,
+        Math.min(this.deps.concurrency ?? 3, zoneDirs.length || 1),
+      );
+
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const zoneDir = queue.shift();
+          if (!zoneDir) return;
+          const result = await this.rebuildOne(zoneDir, run, hasTool);
+          results.push(result);
+          done += 1;
+          this.deps.wsHub.publishVisual('ZONE_ENV_REBUILD_PROGRESS', {
+            done,
+            total: zoneDirs.length,
+            zoneDir: path.basename(zoneDir),
+            status: result.status,
+          });
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
       this.deps.wsHub.publishVisual('ZONE_ENV_REBUILD_FINISHED', {
         rebuilt: results.filter((r) => r.status === 'REBUILT').length,
@@ -100,13 +147,19 @@ export class ZoneEnvRebuilder {
 
   private async rebuildOne(
     zoneDir: string,
-    run: (file: string, args: string[], cwd: string) => Promise<void>,
+    run: (
+      file: string,
+      args: string[],
+      cwd: string,
+      env: Record<string, string>,
+    ) => Promise<void>,
     hasTool: (name: string) => Promise<boolean>,
   ): Promise<ZoneEnvResult> {
-    // Node runtime: `runtime/` and `zones-workspaces/` are the two conventional
-    // dependency roots inside a zone.
-    for (const sub of ['runtime', path.join('zones-workspaces', path.basename(zoneDir))]) {
-      const dir = path.join(zoneDir, sub);
+    const home = path.join(os.tmpdir(), 'town-zone-rebuild-home');
+    await fs.mkdir(home, { recursive: true });
+    const env = buildCleanSubprocessEnv({ taskHomeDir: home });
+
+    for (const dir of nodeManifestDirs(zoneDir)) {
       const manifest = path.join(dir, 'package.json');
       if (!(await exists(manifest))) continue;
 
@@ -116,7 +169,14 @@ export class ZoneEnvRebuilder {
       try {
         // --ignore-workspace: each zone runtime is its own install root, and the
         // repo workspace must not absorb it.
-        await run('pnpm', ['install', '--prod', '--ignore-workspace'], dir);
+        // --ignore-scripts: a restored tree is untrusted; its install scripts do
+        // not get to run with this process's environment.
+        await run(
+          'pnpm',
+          ['install', '--prod', '--ignore-workspace', '--ignore-scripts'],
+          dir,
+          env,
+        );
         return { zoneDir, status: 'REBUILT', tool: 'pnpm' };
       } catch (err) {
         return {
@@ -137,8 +197,10 @@ export class ZoneEnvRebuilder {
         return { zoneDir, status: 'MISSING_TOOLCHAIN', tool: 'uv' };
       }
       try {
-        const args = (await exists(pyproject)) ? ['sync'] : ['pip', 'install', '-r', 'requirements.txt'];
-        await run('uv', args, zoneDir);
+        const args = (await exists(pyproject))
+          ? ['sync']
+          : ['pip', 'install', '-r', 'requirements.txt'];
+        await run('uv', args, zoneDir, env);
         return { zoneDir, status: 'REBUILT', tool: 'uv' };
       } catch (err) {
         return {

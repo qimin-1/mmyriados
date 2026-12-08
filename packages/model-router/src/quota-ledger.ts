@@ -1,4 +1,7 @@
-import { SYSTEM_CONFIG_DEFAULTS, type QuotaThresholdState } from '@ai-town/shared-types';
+import {
+  type QuotaThresholdState,
+  cfg,
+} from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 import {
   BurstCircuitBreaker,
@@ -72,7 +75,7 @@ export class QuotaLedgerService {
   constructor(options: QuotaLedgerServiceOptions) {
     this.pool = options.pool;
     this.ownerTimezone =
-      options.ownerTimezone ?? SYSTEM_CONFIG_DEFAULTS['global.owner_timezone'];
+      options.ownerTimezone ?? cfg('global.owner_timezone');
     this.burstBreaker = new BurstCircuitBreaker({
       limitTokens: options.burstLimitTokens,
       windowMs: options.burstWindowMs,
@@ -80,7 +83,7 @@ export class QuotaLedgerService {
     this.defaultZoneDailyLimit = options.defaultZoneDailyLimit ?? 2_000_000;
     this.defaultSystemOverheadDailyLimit =
       options.defaultSystemOverheadDailyLimit ??
-      SYSTEM_CONFIG_DEFAULTS['quota.system_overhead_daily_tokens'];
+      cfg('quota.system_overhead_daily_tokens');
     this.defaultReserveDailyLimit = options.defaultReserveDailyLimit ?? 1_000_000;
     this.callbacks = {
       onYellowWarning: options.onYellowWarning,
@@ -357,7 +360,7 @@ export class QuotaLedgerService {
   } = {}): Promise<{ ledgerDate: string; reserveLimitTokens: number }> {
     const tz = params.ownerTimezone ?? this.ownerTimezone;
     const ledgerDate = getOwnerDateString(tz, params.now);
-    const ratio = params.ratio ?? SYSTEM_CONFIG_DEFAULTS['quota.mayor_daily_reserve_ratio'];
+    const ratio = params.ratio ?? cfg('quota.mayor_daily_reserve_ratio');
 
     const totals = await this.pool.query<{ town_total: string | number | null }>(
       'SELECT COALESCE(SUM(daily_virtual_quota), 0) AS town_total FROM api_endpoints WHERE enabled = TRUE',

@@ -3,9 +3,11 @@ import { TownWsClient } from './api/client';
 import { BootstrapWizardModal } from './hud/BootstrapWizardModal';
 import { HudPanelsModal } from './hud/HudPanelsModal';
 import { TopHudBar } from './hud/TopHudBar';
+import { ZoneEnvRebuildBar } from './hud/ZoneEnvRebuildBar';
 import { AgentChatModal } from './inspector/AgentChatModal';
 import { TownCanvas3D } from './scene3d/TownCanvas3D';
 import { useTownStore } from './store/townStore';
+import { applyZoneEnvFrame } from './store/zone-env-progress';
 import { BuildingModal } from './visualizers/BuildingModal';
 
 export function App() {
@@ -29,7 +31,12 @@ export function App() {
       return;
     }
     const wsClient = new TownWsClient({
-      onFrame: (frame) => applyWsFrame(frame),
+      // The rebuild bar owns three maintenance frames; everything else stays
+      // with the town store. Both see the same socket.
+      onFrame: (frame) => {
+        applyZoneEnvFrame(frame.type, frame.payload);
+        applyWsFrame(frame);
+      },
       onStatusChange: (connected) => setWsConnected(connected),
     });
     wsClient.connect();
@@ -51,6 +58,7 @@ export function App() {
         <>
           <TownCanvas3D />
           <TopHudBar />
+          <ZoneEnvRebuildBar />
           <HudPanelsModal />
           <BuildingModal />
           <AgentChatModal />

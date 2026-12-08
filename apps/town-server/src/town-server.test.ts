@@ -81,6 +81,10 @@ beforeAll(async () => {
     pool: testPool,
     dataDir: tempDir,
     masterKey: '1111111111111111111111111111111111111111111111111111111111111111',
+    // Secrets no longer have source-level fallbacks: a missing key must abort
+    // startup, so the test injects all three like a real deployment does.
+    hmacSecret: '3333333333333333333333333333333333333333333333333333333333333333',
+    sessionSecret: '4444444444444444444444444444444444444444444444444444444444444444',
     sleepFn: async () => {},
     startInternalProxy: false,
   });

@@ -266,6 +266,11 @@ export class TaskExecutor {
        */
       if (err instanceof QuotaBlockedError) {
         await suspendTaskForQuota(this.deps.pool, task.task_id, agent.agent_id);
+        // `disconnectZone` writes whatever `nextState` says, unconditionally. It
+        // used to stay 'IDLE' here, so the release overwrote SUSPENDED_QUOTA a
+        // moment after it was written and `/api/quota/topup` — whose resume
+        // statement matches only SUSPENDED_QUOTA — could never find the task.
+        nextState = 'SUSPENDED_QUOTA';
         this.deps.wsHub.publishAlert('QUOTA_SOFT_STOP', {
           reason: err.reason,
           scopeType: err.scopeType ?? null,

@@ -106,8 +106,12 @@ export async function registerNexusNode(
 
 /** Links the foundry to the zone it produced. */
 export async function linkFoundryEdge(pool: Pool, zoneId: string): Promise<void> {
+  // The column is `relation_type` (spec 9, nexus_edges). Writing `edge_kind`
+  // failed on every zone the foundry created, and the caller swallowed the
+  // error, so a freshly made zone was never connected to the foundry in the
+  // causal graph.
   await pool.query(
-    'INSERT INTO nexus_edges (upstream_node_id, downstream_node_id, edge_kind) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+    'INSERT INTO nexus_edges (upstream_node_id, downstream_node_id, relation_type) VALUES ($1, $2, $3) ON CONFLICT (upstream_node_id, downstream_node_id, relation_type) DO NOTHING',
     ['zone.foundry', zoneId, 'PRODUCES'],
   );
 }

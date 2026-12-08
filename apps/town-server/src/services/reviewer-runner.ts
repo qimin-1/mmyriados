@@ -58,6 +58,18 @@ export interface ReviewerRunnerDeps {
   }) => Promise<unknown>;
   /** Escalate when rework hits the cap. */
   selfHeal?: (taskId: string) => Promise<unknown>;
+  /**
+   * Sends a rejected task back to its worker.
+   *
+   * A rejection used to leave the task in REJECTED_REWORK — a status no code
+   * reads — and the worker parked in VERIFY_PENDING. The first rework was
+   * therefore the last: the task never ran again.
+   */
+  requeueForRework?: (input: {
+    taskId: string;
+    zoneId: string;
+    agentId: string;
+  }) => Promise<void>;
 }
 
 interface ReviewTaskRow {
@@ -310,6 +322,32 @@ export class ReviewerRunner {
 
     if (circuitBroken && this.deps.selfHeal) {
       await this.deps.selfHeal(task.task_id).catch(() => null);
+    }
+
+    // Under the rework cap: hand the task back to the worker instead of letting
+    // it sit in REJECTED_REWORK. The worker is woken at priority 100 so the
+    // rework jumps ahead of new work in the same zone.
+    if (!circuitBroken && this.deps.requeueForRework) {
+      const worker = await this.deps.pool.query<{ assigned_agent_id: string | null }>(
+        'SELECT assigned_agent_id FROM tasks WHERE task_id = $1',
+        [task.task_id],
+      );
+      const agentId = worker.rows[0]?.assigned_agent_id;
+      if (agentId) {
+        await this.deps
+          .requeueForRework({
+            taskId: task.task_id,
+            zoneId: task.target_zone_id,
+            agentId,
+          })
+          .catch(() => null);
+        this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+          agentId,
+          lifecycleState: 'DISPATCHED',
+          taskId: task.task_id,
+          verdict: 'REWORK',
+        });
+      }
     }
 
     this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {

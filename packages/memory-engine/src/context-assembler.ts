@@ -1,7 +1,7 @@
 import {
-  SYSTEM_CONFIG_DEFAULTS,
   type AgentRole,
   type ZoneToolDefinition,
+  cfg,
 } from '@ai-town/shared-types';
 import {
   estimateTokens,
@@ -94,7 +94,7 @@ export interface AssembledContextResult {
 export function selectPreTaskPlaybooks(
   playbooks: readonly PlaybookCardInput[],
 ): PlaybookCardInput[] {
-  const topK = SYSTEM_CONFIG_DEFAULTS['playbook.pre_task_inject_top_k'];
+  const topK = cfg('playbook.pre_task_inject_top_k');
   return [...playbooks]
     .sort((a, b) => {
       const pinDiff = Number(Boolean(b.isPinnedIronLaw)) - Number(Boolean(a.isPinnedIronLaw));
@@ -170,7 +170,7 @@ export function sortAndSerializeTools(tools: readonly ZoneToolDefinition[]): {
  */
 export function sanitizePlaybookContent(
   rawText: string,
-  maxTokens = SYSTEM_CONFIG_DEFAULTS['playbook.max_card_tokens'],
+  maxTokens = cfg('playbook.max_card_tokens'),
 ): string {
   let cleaned = rawText;
   for (const pat of INJECTION_PATTERNS) {
@@ -204,8 +204,8 @@ export function computeEffectiveContextLimit(input: {
   overrideContextWindow?: number;
 }): number {
   const roleDefault = MANAGER_ROLES.has(input.role)
-    ? SYSTEM_CONFIG_DEFAULTS['context.manager_default_tokens']
-    : SYSTEM_CONFIG_DEFAULTS['context.worker_default_tokens'];
+    ? cfg('context.manager_default_tokens')
+    : cfg('context.worker_default_tokens');
 
   const desired = input.overrideContextWindow ?? roleDefault;
   return Math.max(1024, Math.min(desired, input.physicalContextLimit));
@@ -314,7 +314,7 @@ export function assembleAgentContext(
     .join('\n\n');
 
   // Slot 5: Last 50 raw turns (preserve reasoning_content on current turn, strip on old completed turns)
-  const rawLimit = SYSTEM_CONFIG_DEFAULTS['context.raw_sliding_turns'];
+  const rawLimit = cfg('context.raw_sliding_turns');
   const slicedTurns = (input.recentRawTurns ?? []).slice(-rawLimit);
   const slot5RecentRawTurns: RawConversationTurn[] = slicedTurns.map((t) => {
     if (t.isCurrentTurn) {
@@ -325,9 +325,9 @@ export function assembleAgentContext(
   });
 
   // Slot 6: Dynamic tail (keyFacts, deferred pendingCoreMemOps, ~800 token world digest, owner timezone, wakeups)
-  const ownerTz = input.ownerTimezone ?? SYSTEM_CONFIG_DEFAULTS['global.owner_timezone'];
+  const ownerTz = input.ownerTimezone ?? cfg('global.owner_timezone');
   const timestampStr = formatOwnerTimestamp(input.now ?? new Date(), ownerTz);
-  const worldDigestBudget = SYSTEM_CONFIG_DEFAULTS['ambient.world_digest_tokens'];
+  const worldDigestBudget = cfg('ambient.world_digest_tokens');
   const clampedWorldDigest = input.worldDigestText
     ? trimToTokenBudget(input.worldDigestText, worldDigestBudget)
     : '';
@@ -384,7 +384,7 @@ export function assembleAgentContext(
     staticTokens + turnsTokens(clampedTurns),
   );
   const compactionThreshold =
-    effectiveContextLimit * SYSTEM_CONFIG_DEFAULTS['context.compaction_trigger_ratio'];
+    effectiveContextLimit * cfg('context.compaction_trigger_ratio');
   const shouldTriggerCompaction =
     staticTokens + turnsTokens(slot5RecentRawTurns) >= compactionThreshold;
 

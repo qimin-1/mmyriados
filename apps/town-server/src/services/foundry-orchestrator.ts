@@ -305,8 +305,21 @@ export class FoundryOrchestrator {
     });
 
     // Register in the causal graph so the new zone is reachable from the foundry.
-    await registerNexusNode(this.deps.pool, zoneId, title).catch(() => undefined);
-    await linkFoundryEdge(this.deps.pool, zoneId).catch(() => undefined);
+    // These two were `catch(() => undefined)`, which hid a column-name bug for as
+    // long as it existed: every created zone was quietly left unlinked. A graph
+    // failure must not fail the creation, but it must be visible.
+    try {
+      await registerNexusNode(this.deps.pool, zoneId, title);
+      await linkFoundryEdge(this.deps.pool, zoneId);
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_WARNING', {
+        reason:
+          'foundry graph link failed for ' +
+          zoneId +
+          ': ' +
+          (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      });
+    }
 
     this.deps.wsHub.publishVisual('ZONE_REGISTERED', {
       zoneId,

@@ -1,10 +1,10 @@
 import {
-  SYSTEM_CONFIG_DEFAULTS,
   type AgentLifecycleState,
   type AgentRole,
   type AutonomyMode,
   type LeaseMode,
   type LeasePlane,
+  cfg,
 } from '@ai-town/shared-types';
 import { DepotService } from './depot-service.js';
 import {
@@ -91,11 +91,11 @@ export class ZoneGatewayService {
     this.hmacSecret = options.hmacSecret;
     this.depotService = options.depotService;
     this.defaultLeaseTtlSec =
-      options.defaultLeaseTtlSec ?? SYSTEM_CONFIG_DEFAULTS['gateway.default_lease_ttl_sec'];
+      options.defaultLeaseTtlSec ?? cfg('gateway.default_lease_ttl_sec');
     this.maxInlineToolBytes =
-      options.maxInlineToolBytes ?? SYSTEM_CONFIG_DEFAULTS['gateway.max_inline_tool_bytes'];
+      options.maxInlineToolBytes ?? cfg('gateway.max_inline_tool_bytes');
     this.maxManagerReworks =
-      options.maxManagerReworks ?? SYSTEM_CONFIG_DEFAULTS['healing.max_manager_reworks'];
+      options.maxManagerReworks ?? cfg('healing.max_manager_reworks');
     this.onKillZombieProcess = options.onKillZombieProcess;
   }
 

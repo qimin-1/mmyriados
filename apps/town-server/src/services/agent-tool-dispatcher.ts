@@ -16,7 +16,8 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { nextCronRunAfter } from '@ai-town/kernel-core';
+import { assertScheduleGuardrails, nextCronRunAfter } from '@ai-town/kernel-core';
+import { getOwnerDateString } from '@ai-town/model-router';
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
@@ -32,6 +33,7 @@ import {
 import {
   archiveChildren,
   archiveRoots,
+  countActiveZoneTimers,
   disableSchedule,
   insertSchedule,
   insertTask,
@@ -39,6 +41,7 @@ import {
   taskSnapshot,
 } from './tool-repo-tasks.js';
 import {
+  claimReserveGrant,
   resumeAgent,
   suspendedAgentIds,
   suspendTaskForHuman,
@@ -115,6 +118,26 @@ export interface DispatcherDeps {
     zoneId: string;
     reason: string;
   }) => Promise<void> | void;
+  /**
+   * Reads `global.owner_timezone` at call time.
+   *
+   * The quota day boundary is the owner's, not the server's. Resolved per call
+   * rather than captured at construction so a config change takes effect on the
+   * next tool call (C19: live activation boundary).
+   */
+  getOwnerTimezone?: () => Promise<string>;
+  /**
+   * Announces a newly created task on the event queue.
+   *
+   * `dispatch_task` used to insert the row and return, so a task an agent
+   * created for a colleague sat in QUEUED forever — nothing scans QUEUED rows,
+   * they are pulled by `TASK_DISPATCH` events.
+   */
+  announceTask?: (input: {
+    taskId: string;
+    agentId: string | null;
+    zoneId: string;
+  }) => Promise<void>;
   /**
    * Handlers for the ten municipal zones.
    *
@@ -230,7 +253,7 @@ export class AgentToolDispatcher {
       case 'browse_archive_tree':
         return this.browseArchive(args);
       case 'grant_reserve_quota':
-        return this.grantReserveQuota(args);
+        return this.grantReserveQuota(args, agent);
       case 'request_human_screen_assist':
         return this.requestHumanAssist(args, agent);
       case 'inspect_state_probe':
@@ -396,6 +419,18 @@ export class AgentToolDispatcher {
       objectiveSpec: (args['objectiveSpec'] as Record<string, unknown>) ?? {},
     });
 
+    const assignee = args['assignedAgentId'] ? String(args['assignedAgentId']) : null;
+    try {
+      await this.deps.announceTask?.({ taskId, agentId: assignee, zoneId: targetZoneId });
+    } catch (err) {
+      return {
+        content:
+          `task ${taskId} created but dispatch failed: ` +
+          (err instanceof Error ? err.message : 'unknown error'),
+        productive: false,
+      };
+    }
+
     return { content: `task created: ${taskId}`, orbType: 'TOOL_CALL', productive: true };
   }
 
@@ -403,20 +438,38 @@ export class AgentToolDispatcher {
     args: Record<string, unknown>,
     agent: { agentId: string },
   ): Promise<ToolExecutionResult> {
-    const triggerMode = String(args['triggerMode'] ?? 'DELAY_ONCE');
+    const triggerMode = args['triggerMode'] === 'CRON_REPEAT' ? 'CRON_REPEAT' : 'DELAY_ONCE';
     const now = new Date();
     const cronExpr = args['cronExpr'] ? String(args['cronExpr']) : null;
     const delayMinutes = Number(args['delayMinutes'] ?? 30);
+    const zoneId = String(args['zoneId'] ?? 'zone.citadel');
+    const timezone = (await this.deps.getOwnerTimezone?.()) ?? 'Asia/Shanghai';
+
+    // Spec §2.4: timers an agent creates for itself are capped at 30 minutes for
+    // recurring, 5 minutes for a one-shot, and 10 live timers per zone. Only the
+    // REST path enforced this, so a model could schedule itself a 1-minute loop.
+    try {
+      assertScheduleGuardrails(
+        { scheduleKind: 'AI_SELF_TIMER', triggerMode, cronExpr, delayMinutes, now },
+        await countActiveZoneTimers(this.deps.pool, zoneId),
+        timezone,
+      );
+    } catch (err) {
+      return {
+        content: `ERROR: ${err instanceof Error ? err.message : 'schedule rejected'}`,
+        productive: false,
+      };
+    }
 
     const nextRunAt =
       triggerMode === 'CRON_REPEAT' && cronExpr
-        ? nextCronRunAfter(cronExpr, 'Asia/Shanghai', now)
+        ? nextCronRunAfter(cronExpr, timezone, now)
         : new Date(now.getTime() + delayMinutes * 60_000);
 
     const scheduleId = await insertSchedule(this.deps.pool, {
       creatorAgentId: agent.agentId,
       targetAgentId: String(args['targetAgentId'] ?? agent.agentId),
-      zoneId: String(args['zoneId'] ?? 'zone.citadel'),
+      zoneId,
       triggerMode,
       cronExpr,
       baseIntervalSec: cronExpr ? null : Math.max(300, delayMinutes * 60),
@@ -459,14 +512,43 @@ export class AgentToolDispatcher {
     return { content: JSON.stringify(rows), productive: false };
   }
 
-  private async grantReserveQuota(args: Record<string, unknown>): Promise<ToolExecutionResult> {
-    const zoneId = String(args['zoneId'] ?? '');
-    const extraTokens = Number(args['extraTokens'] ?? 0);
+  /**
+   * Tops up a zone from the mayor's reserve pool.
+   *
+   * The declared schema is `{scopeType, scopeId, topupTokens}` while the handler
+   * only read `{zoneId, extraTokens}`, so a model calling it as documented was
+   * always rejected. The two reserve grants a task may spend (spec §5.3) were
+   * never counted either, which made the ceiling advisory.
+   */
+  private async grantReserveQuota(
+    args: Record<string, unknown>,
+    agent: { taskId: string },
+  ): Promise<ToolExecutionResult> {
+    const scopeType = String(args['scopeType'] ?? 'ZONE').toUpperCase();
+    const zoneId = String(args['scopeId'] ?? args['zoneId'] ?? '');
+    const extraTokens = Number(args['topupTokens'] ?? args['extraTokens'] ?? 0);
+    if (scopeType !== 'ZONE') {
+      return {
+        content: `ERROR: unsupported scopeType ${scopeType}; only ZONE can be topped up`,
+        productive: false,
+      };
+    }
     if (!zoneId || extraTokens <= 0) {
-      return { content: 'ERROR: zoneId and positive extraTokens are required', productive: false };
+      return { content: 'ERROR: scopeId and positive topupTokens are required', productive: false };
     }
 
-    await topupZoneQuota(this.deps.pool, zoneId, extraTokens);
+    const granted = await claimReserveGrant(this.deps.pool, agent.taskId);
+    if (!granted) {
+      return {
+        content: 'ERROR: reserve grants exhausted for this task (max 2)',
+        productive: false,
+      };
+    }
+
+    // The owner's day, not the server's: at 02:00 in Shanghai the UTC date is
+    // still yesterday, and the ledger row for "today" would not exist yet.
+    const timezone = (await this.deps.getOwnerTimezone?.()) ?? 'Asia/Shanghai';
+    await topupZoneQuota(this.deps.pool, zoneId, extraTokens, getOwnerDateString(timezone));
 
     // Wake anything the extra budget can now resume (chain #2).
     const suspended = await suspendedAgentIds(this.deps.pool);
@@ -487,7 +569,7 @@ export class AgentToolDispatcher {
   ): Promise<ToolExecutionResult> {
     const reason = this.deps.scrubber.scrub(String(args['reason'] ?? '需要人工操作'));
 
-    await suspendTaskForHuman(this.deps.pool, agent.taskId, agent.agentId, agent.zoneId, reason);
+    await suspendTaskForHuman(this.deps.pool, agent.taskId, agent.agentId);
 
     // Suspending without telling anyone parks the task where nobody is looking:
     // the worker hit a captcha and the owner never learns a screen is waiting.
@@ -601,10 +683,15 @@ export class AgentToolDispatcher {
       ? `${guarded.headText ?? ''}\n... [truncated: ${guarded.depotUri ?? 'n/a'}] ...\n${guarded.tailText ?? ''}`
       : (guarded.content ?? '');
 
+    // Tool stdout is model input, and a zone CLI can print anything it can read.
+    // Everything that reaches the model goes through the same scrubber as chat
+    // and the alert stream (spec §12: all tool output passes SecretScrubber).
+    const scrubbed = this.deps.scrubber.scrub(body);
+
     return {
       content:
         `<UNTRUSTED_TOOL_OUTPUT exitCode="${run.exitCode}">\n` +
-        `${body.slice(0, MAX_INLINE_OUTPUT)}\n</UNTRUSTED_TOOL_OUTPUT>`,
+        `${scrubbed.slice(0, MAX_INLINE_OUTPUT)}\n</UNTRUSTED_TOOL_OUTPUT>`,
       orbType: 'TOOL_CALL',
       productive: run.ok,
     };

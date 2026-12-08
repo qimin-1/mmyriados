@@ -90,7 +90,13 @@ describe('ZoneEnvRebuilder', () => {
     expect(results[0]?.status).toBe('REBUILT');
     expect(results[0]?.tool).toBe('pnpm');
     expect(runs[0]?.file).toBe('pnpm');
-    expect(runs[0]?.args).toEqual(['install', '--prod', '--ignore-workspace']);
+    expect(runs[0]?.args).toEqual([
+      'install',
+      '--prod',
+      '--ignore-workspace',
+      // A restored zone is untrusted input: its install scripts must not run.
+      '--ignore-scripts',
+    ]);
     expect(runs[0]?.cwd).toContain(path.join('zone.alpha', 'runtime'));
   });
 

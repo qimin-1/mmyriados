@@ -1,7 +1,10 @@
-import { SYSTEM_CONFIG_DEFAULTS } from '@ai-town/shared-types';
+import {
+  cfg,
+  onRuntimeConfigChange,
+} from '@ai-town/shared-types';
 
-export const MAX_HOP_DEPTH = SYSTEM_CONFIG_DEFAULTS['wakeup.max_hop_depth'];
-export const COALESCE_WINDOW_MS = SYSTEM_CONFIG_DEFAULTS['wakeup.coalesce_window_ms'];
+export let MAX_HOP_DEPTH = cfg('wakeup.max_hop_depth');
+export let COALESCE_WINDOW_MS = cfg('wakeup.coalesce_window_ms');
 export const TOWN_EVENTS_CHANNEL = 'town_events';
 
 export type EventQueueStatus = 'PENDING' | 'PROCESSING' | 'DONE' | 'DEAD_LETTER';
@@ -88,3 +91,15 @@ export function isUrgentBypass(
     input.eventType === 'USER_DIRECTIVE'
   );
 }
+
+/**
+ * Keeps the exported values in step with `system_configs`.
+ *
+ * They are captured at import time because callers use them as values,
+ * so a snapshot published later has to write them again.
+ */
+function refreshFromRuntimeConfig(): void {
+  MAX_HOP_DEPTH = cfg('wakeup.max_hop_depth');
+  COALESCE_WINDOW_MS = cfg('wakeup.coalesce_window_ms');
+}
+onRuntimeConfigChange(refreshFromRuntimeConfig);
