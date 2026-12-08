@@ -78,6 +78,17 @@ export class SelfHealingService {
           WHERE task_id = $1`,
         [taskId],
       );
+      // The retry has to be dispatched. Setting the row back to QUEUED without an
+      // event left the task waiting on a consumer that never comes; four foundry
+      // wishes were parked this way for thirteen hours.
+      await this.deps.pool.query(
+        `INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
+         VALUES ('TASK_DISPATCH', $1, 100, $2::jsonb)`,
+        [
+          task.assigned_agent_id,
+          JSON.stringify({ taskId, fromHealL1: true, attempt: task.l1_retry_count + 1 }),
+        ],
+      );
       this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
         taskId,
         lifecycleState: 'DISPATCHED',

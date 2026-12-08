@@ -309,16 +309,27 @@ export class TaskExecutor {
         return;
       }
 
-      // A failed build is a real failure, but it goes through the healing ladder
-      // first rather than being parked as FAILED_ESCALATED.
-      await parkTaskAtDoor(this.deps.pool, task.task_id);
+      // A failed build is a real failure. The healing ladder gets first refusal;
+      // if it schedules a retry the task goes back in the queue (and the L1 branch
+      // dispatches it), and if the ladder is exhausted the task is already
+      // isolated as FAILED_ESCALATED. What it must never do is leave the task in
+      // QUEUED with nothing coming to fetch it.
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: this.deps.scrubber
           .scrub('foundry failed: ' + (result.reason ?? 'unknown'))
           .slice(0, 240),
         taskId: task.task_id,
       });
-      await this.deps.selfHealing.heal(task.task_id).catch(() => null);
+      const healedRaw: unknown = await this.deps.selfHealing
+        .heal(task.task_id)
+        .catch(() => null);
+      const escalated =
+        typeof healedRaw === 'object' &&
+        healedRaw !== null &&
+        (healedRaw as { escalated?: unknown }).escalated === true;
+      if (!escalated) {
+        await parkTaskAtDoor(this.deps.pool, task.task_id);
+      }
     } finally {
       await releaseAgent(this.deps.pool, agent.agent_id).catch(() => undefined);
     }

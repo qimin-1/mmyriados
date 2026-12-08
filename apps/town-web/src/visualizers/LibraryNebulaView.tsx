@@ -11,50 +11,15 @@ interface StarNode {
   r: number;
 }
 
-const FALLBACK_PLAYBOOKS: PlaybookRecord[] = [
-  {
-    playbook_id: 'pb-1',
-    scope_zone_id: 'zone.foundry',
-    when_scenario: '封装 Python CLI 工具时依赖宿主机缺失',
-    do_rule: '优先使用 data/bin/uv 隔离创建 .venv，严禁污染系统 Python',
-    pitfall_warning: '禁止直接 pip install --break-system-packages',
-    confidence_score: 0.94,
-    is_pinned_iron_law: true,
-    status: 'ACTIVE',
-    updated_at: new Date().toISOString(),
-  },
-  {
-    playbook_id: 'pb-2',
-    scope_zone_id: 'zone.citadel',
-    when_scenario: '员工工具调用返回超过 256KB 大日志',
-    do_rule: '自动转存物流驿站 0444 并仅返回 URI + 头部摘要',
-    pitfall_warning: '大报文直塞消息体会导致前缀缓存失效',
-    confidence_score: 0.85,
-    is_pinned_iron_law: false,
-    status: 'ACTIVE',
-    updated_at: new Date().toISOString(),
-  },
-  {
-    playbook_id: 'pb-3',
-    scope_zone_id: 'zone.perception',
-    when_scenario: '端侧短信包含账单或快递通知',
-    do_rule: '幂等指纹去重后自动写入生活代办账本并换算农历提醒',
-    pitfall_warning: '禁止在未核验情况下重复派单外呼',
-    confidence_score: 0.82,
-    is_pinned_iron_law: false,
-    status: 'ACTIVE',
-    updated_at: new Date().toISOString(),
-  },
-];
 
 export function LibraryNebulaView() {
   const addToast = useTownStore((s) => s.addToast);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const starsRef = useRef<StarNode[]>([]);
 
-  const [playbooks, setPlaybooks] = useState<PlaybookRecord[]>(FALLBACK_PLAYBOOKS);
-  const [selected, setSelected] = useState<PlaybookRecord | null>(FALLBACK_PLAYBOOKS[0] ?? null);
-  const [editRule, setEditRule] = useState(FALLBACK_PLAYBOOKS[0]?.do_rule ?? '');
+  const [playbooks, setPlaybooks] = useState<PlaybookRecord[]>([]);
+  const [selected, setSelected] = useState<PlaybookRecord | null>(null);
+  const [editRule, setEditRule] = useState('');
   const [docTitle, setDocTitle] = useState('');
   const [docContent, setDocContent] = useState('');
 
@@ -214,7 +179,11 @@ export function LibraryNebulaView() {
         </div>
 
         <div className="lg:col-span-2 p-3.5 rounded-2xl bg-slate-900/75 border border-slate-800 flex flex-col justify-between gap-3">
-          {selected ? (
+          {playbooks.length === 0 ? (
+            <div className="text-slate-500 py-8 text-center">
+              暂无经验卡
+            </div>
+          ) : selected ? (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-cyan-300">{selected.scope_zone_id}</span>

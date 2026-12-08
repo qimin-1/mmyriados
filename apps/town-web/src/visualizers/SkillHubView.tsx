@@ -4,39 +4,11 @@ import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
 import type { SkillRecord } from '../types/town';
 
-const FALLBACK_SKILLS: SkillRecord[] = [
-  {
-    skill_id: 'skill.pg-diagnostics',
-    display_name: 'PostgreSQL 索引体检符文',
-    domain_category: 'INFRA',
-    brief_trigger_desc: '排查慢查询与 halfvec HNSW 索引命中率',
-    full_skill_markdown: '# PG Diagnostics\n只读 EXPLAIN ANALYZE 检视。',
-    security_scan_state: 'VERIFIED_SAFE',
-    security_report_json: { rulesChecked: 12, findings: 0 },
-    borrowed_count: 14,
-    effectiveness_score: 0.92,
-    enabled: true,
-    last_synced_at: new Date().toISOString(),
-  },
-  {
-    skill_id: 'skill.uv-packaging',
-    display_name: 'uv 隔离打包符文',
-    domain_category: 'FOUNDRY',
-    brief_trigger_desc: '在独立 .venv 中安全安装开源 CLI 依赖',
-    full_skill_markdown: '# uv Packaging\n使用 data/bin/uv 创建隔离环境。',
-    security_scan_state: 'VERIFIED_SAFE',
-    security_report_json: { rulesChecked: 12, findings: 0 },
-    borrowed_count: 9,
-    effectiveness_score: 0.89,
-    enabled: true,
-    last_synced_at: new Date().toISOString(),
-  },
-];
 
 export function SkillHubView() {
   const addToast = useTownStore((s) => s.addToast);
-  const [skills, setSkills] = useState<SkillRecord[]>(FALLBACK_SKILLS);
-  const [selected, setSelected] = useState<SkillRecord | null>(FALLBACK_SKILLS[0] ?? null);
+  const [skills, setSkills] = useState<SkillRecord[]>([]);
+  const [selected, setSelected] = useState<SkillRecord | null>(null);
   const [repoUrl, setRepoUrl] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -154,7 +126,11 @@ export function SkillHubView() {
         </div>
 
         <div className="p-3.5 rounded-2xl bg-slate-900/75 border border-slate-800 space-y-2.5">
-          {selected ? (
+          {skills.length === 0 ? (
+            <div className="text-slate-500 py-8 text-center">
+              技能库为空：巡猎结果或手动导入后会出现在此
+            </div>
+          ) : selected ? (
             <>
               <div className="font-semibold text-emerald-200">{selected.display_name}</div>
               <div className="text-[11px] font-mono text-slate-400">{selected.skill_id}</div>

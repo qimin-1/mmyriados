@@ -12,25 +12,12 @@ const DIMENSION_COLORS: Record<string, string> = {
   GOAL_OUTCOME: '#facc15',
 };
 
-const FALLBACK_NODES: NexusNodeRecord[] = [
-  { nodeId: 'ep:main', causalDimension: 'INFRA', nodeType: 'API_ENDPOINT', displayName: '主力 API 中转站', configPointer: {}, healthState: 'HEALTHY' },
-  { nodeId: 'model:chat', causalDimension: 'INFRA', nodeType: 'API_MODEL', displayName: '主对话推理模型', configPointer: {}, healthState: 'HEALTHY' },
-  { nodeId: 'zone:foundry', causalDimension: 'WORKFLOW', nodeType: 'ZONE', displayName: '造区工坊 Foundry', configPointer: {}, healthState: 'HEALTHY' },
-  { nodeId: 'zone:concierge', causalDimension: 'LIFE_EVENT', nodeType: 'ZONE', displayName: '生活代办阁', configPointer: {}, healthState: 'HEALTHY' },
-  { nodeId: 'goal:town_uptime', causalDimension: 'GOAL_OUTCOME', nodeType: 'GOAL', displayName: '全镇自治稳态目标', configPointer: {}, healthState: 'HEALTHY' },
-];
 
-const FALLBACK_EDGES: NexusEdgeRecord[] = [
-  { edgeId: 'e1', upstreamNodeId: 'ep:main', downstreamNodeId: 'model:chat', relationType: 'PROVIDES', bindingMode: 'LIVE_POINTER' },
-  { edgeId: 'e2', upstreamNodeId: 'model:chat', downstreamNodeId: 'zone:foundry', relationType: 'POWERS', bindingMode: 'OBSERVED_TRAFFIC' },
-  { edgeId: 'e3', upstreamNodeId: 'model:chat', downstreamNodeId: 'zone:concierge', relationType: 'POWERS', bindingMode: 'OBSERVED_TRAFFIC' },
-  { edgeId: 'e4', upstreamNodeId: 'zone:foundry', downstreamNodeId: 'goal:town_uptime', relationType: 'CONTRIBUTES', bindingMode: 'LIVE_POINTER' },
-];
 
 export function NexusRailwayView() {
   const addToast = useTownStore((s) => s.addToast);
-  const [rawNodes, setRawNodes] = useState<NexusNodeRecord[]>(FALLBACK_NODES);
-  const [rawEdges, setRawEdges] = useState<NexusEdgeRecord[]>(FALLBACK_EDGES);
+  const [rawNodes, setRawNodes] = useState<NexusNodeRecord[]>([]);
+  const [rawEdges, setRawEdges] = useState<NexusEdgeRecord[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [blastIds, setBlastIds] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
@@ -147,6 +134,11 @@ export function NexusRailwayView() {
 
   return (
     <div className="space-y-3 text-xs">
+      {rawNodes.length === 0 && (
+        <div className="p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 text-slate-500 text-center">
+          暂无因果节点：接入端点或创建区域后此处会出现织网
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-2xl bg-slate-900/75 border border-purple-500/30">
         <div className="flex items-center gap-2 text-purple-200">
           <GitBranch className="w-4 h-4 text-purple-400" />

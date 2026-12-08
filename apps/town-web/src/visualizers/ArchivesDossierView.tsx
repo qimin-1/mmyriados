@@ -6,30 +6,6 @@ import type { DossierNodeRecord } from '../types/town';
 
 const LEVEL_NAMES = ['', '1级·部委总志', '2级·区域分志', '3级·户籍履历袋/年月卷', '4级·专项案卷', '5级·原始不可篡改底单'];
 
-const FALLBACK_NODES: DossierNodeRecord[] = [
-  {
-    dossier_id: 'root-1',
-    parent_dossier_id: null,
-    hierarchy_path: '/ministry/municipal',
-    level_depth: 1,
-    dossier_type: 'MINISTRY_CHRONICLE',
-    title: '市政核心部委总志',
-    executive_summary: '统筹城镇算力调度、自愈巡检与造区工坊的不可篡改档案卷宗。',
-    linked_event_ids: [1, 2],
-    created_at: new Date().toISOString(),
-  },
-  {
-    dossier_id: 'root-2',
-    parent_dossier_id: null,
-    hierarchy_path: '/ministry/residents',
-    level_depth: 1,
-    dossier_type: 'RESIDENT_ARCHIVE',
-    title: '智能体户籍履历总册',
-    executive_summary: '记录全镇 9 类角色的功绩、休眠与跨区联席工作履历。',
-    linked_event_ids: [3],
-    created_at: new Date().toISOString(),
-  },
-];
 
 export function ArchivesDossierView() {
   const agents = useTownStore((s) => s.agents);
@@ -38,20 +14,21 @@ export function ArchivesDossierView() {
   const [breadcrumbs, setBreadcrumbs] = useState<Array<{ id: string | null; title: string }>>([
     { id: null, title: '全镇总档案库' },
   ]);
-  const [nodes, setNodes] = useState<DossierNodeRecord[]>(FALLBACK_NODES);
-  const [selectedNode, setSelectedNode] = useState<DossierNodeRecord | null>(FALLBACK_NODES[0] ?? null);
+  const [nodes, setNodes] = useState<DossierNodeRecord[]>([]);
+  const [selectedNode, setSelectedNode] = useState<DossierNodeRecord | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadLevel = async (parentId: string | null) => {
     try {
       const res = await townApi.getArchivesTree(parentId);
-      if (res.nodes.length > 0) {
-        setNodes(res.nodes);
-        setSelectedNode(res.nodes[0] ?? null);
-      } else if (parentId !== null) {
-        setNodes([]);
-      }
-    } catch {
-      // Keep fallback tree when offline
+      // An empty level is a real answer: show it, do not substitute fiction.
+      setNodes(res.nodes);
+      setSelectedNode(res.nodes[0] ?? null);
+      setLoadError(null);
+    } catch (err) {
+      setNodes([]);
+      setSelectedNode(null);
+      setLoadError(err instanceof Error ? err.message : '档案读取失败');
     }
   };
 
@@ -132,7 +109,9 @@ export function ArchivesDossierView() {
 
           <div className="space-y-2 max-h-60 overflow-y-auto holo-scroll">
             {nodes.length === 0 ? (
-              <div className="text-slate-500 py-8 text-center">该案卷下暂无子卷宗</div>
+              <div className={loadError ? 'text-rose-300 py-8 text-center' : 'text-slate-500 py-8 text-center'}>
+                {loadError ?? '该案卷下暂无子卷宗'}
+              </div>
             ) : (
               nodes.map((node) => (
                 <button
