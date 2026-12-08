@@ -148,6 +148,9 @@ async function main(): Promise<void> {
     /** Read per call so a config edit applies on the next tool call, not the next restart. */
     getOwnerTimezone: () =>
       ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+    /** Only shapes the refusal text; the delete gate blocks in every mode. */
+    getAutonomyMode: () =>
+      ctx.configStore.getValue('global.autonomy_mode').catch(() => 'FULL_OPEN_SANDBOX'),
     /** A task created through `dispatch_task` is inert until its event lands. */
     announceTask: async ({ taskId, agentId, zoneId }) => {
       await ctx.eventQueue.enqueueEvent(pool, {

@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { TownWsClient } from './api/client';
+import { townApi, TownWsClient } from './api/client';
 import { BootstrapWizardModal } from './hud/BootstrapWizardModal';
 import { HudPanelsModal } from './hud/HudPanelsModal';
 import { TopHudBar } from './hud/TopHudBar';
@@ -38,6 +38,9 @@ export function App() {
         applyWsFrame(frame);
       },
       onStatusChange: (connected) => setWsConnected(connected),
+      // A handshake URL is logged by every proxy; spend a 90-second single-use
+      // ticket there instead of the 30-day session cookie.
+      mintTicket: () => townApi.mintWsTicket(),
     });
     wsClient.connect();
     return () => {

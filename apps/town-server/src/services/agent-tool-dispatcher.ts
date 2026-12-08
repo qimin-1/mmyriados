@@ -24,6 +24,7 @@ import type { Pool } from 'pg';
 import { readTownContext } from './tool-repo-context.js';
 import { isMunicipalTool, executeMunicipalTool } from './municipal-tool-executor.js';
 import type { MunicipalDeps } from './municipal-tool-types.js';
+import { parkExternalDelete } from './delete-intent.js';
 import {
   findSkill,
   insertAgentMessage,
@@ -92,6 +93,26 @@ export interface DispatcherDeps {
       depotUri?: string;
       totalBytes: number;
     }>;
+    /**
+     * External-deletion gate (spec 1.3).
+     *
+     * Optional so dispatchers built in tests keep working; when the gateway is
+     * the real service this is always present and `runZoneTool` cannot skip it.
+     */
+    deleteBoundaryCheck?(input: {
+      zoneId: string;
+      taskId: string;
+      targetPath: string;
+      workspacesRoot: string;
+      autonomyMode: string;
+      agentId?: string;
+      recordApprovalIfBlocked?: boolean;
+    }): Promise<{
+      allowed: boolean;
+      requiresApproval: boolean;
+      approvalRequestId?: string;
+      reason: string;
+    }>;
   };
   depot: {
     putArtifact(input: {
@@ -133,6 +154,13 @@ export interface DispatcherDeps {
    * next tool call (C19: live activation boundary).
    */
   getOwnerTimezone?: () => Promise<string>;
+  /**
+   * Reads `global.autonomy_mode` at call time.
+   *
+   * Only used for the reason string on a blocked delete — the delete boundary
+   * blocks external deletions in *every* mode, including FULL_OPEN_SANDBOX.
+   */
+  getAutonomyMode?: () => Promise<string>;
   /**
    * Announces a newly created task on the event queue.
    *
@@ -662,7 +690,7 @@ export class AgentToolDispatcher {
   private async runZoneTool(
     toolName: string,
     args: Record<string, unknown>,
-    agent: { zoneId: string; taskId: string },
+    agent: { agentId: string; zoneId: string; taskId: string },
   ): Promise<ToolExecutionResult> {
     const zoneDir = path.join(this.deps.dataDir, 'zones', agent.zoneId);
 
@@ -687,6 +715,26 @@ export class AgentToolDispatcher {
     const binPath = path.join(zoneDir, bin);
     const workspace = path.join(this.deps.workspaceRoot, agent.zoneId, 'tasks', agent.taskId);
     await fs.mkdir(workspace, { recursive: true });
+
+    // External deletion is a permanent manual gate (spec 1.3): a zone binary can
+    // do anything the process can, so a call that declares itself destructive and
+    // names anything outside this task's workspace parks on approval_requests and
+    // never reaches the spawn. Inside the workspace it proceeds untouched.
+    const denial = await parkExternalDelete({
+      toolName,
+      args,
+      agentId: agent.agentId,
+      zoneId: agent.zoneId,
+      taskId: agent.taskId,
+      workspace,
+      dataDir: this.deps.dataDir,
+      workspacesRoot: this.deps.workspaceRoot,
+      autonomyMode: (await this.deps.getAutonomyMode?.()) ?? 'FULL_OPEN_SANDBOX',
+      ...(this.deps.gateway.deleteBoundaryCheck
+        ? { deleteBoundaryCheck: this.deps.gateway.deleteBoundaryCheck }
+        : {}),
+    });
+    if (denial) return { content: denial, productive: false };
 
     const callId = createHash('sha256')
       .update(`${agent.taskId}:${toolName}:${Date.now()}`)

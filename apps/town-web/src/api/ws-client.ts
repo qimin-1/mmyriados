@@ -1,0 +1,152 @@
+/**
+ * The town's WebSocket client: envelope filtering, heartbeat, backoff.
+ *
+ * Split out of `api/client.ts` to keep that module under the 800-line rail, and
+ * because the reconnect loop is the one part of the API surface that has state
+ * (timers, backoff, a single-use ticket) rather than being a pure call.
+ *
+ * Authentication detail: a browser cannot set an Authorization header on a
+ * WebSocket handshake, so the credential rides in the URL, where proxies log it.
+ * The client therefore asks the server for a 90-second single-use ticket
+ * (`POST /api/ws-ticket`) and spends it once per handshake; the long-lived
+ * session cookie stays out of the URL entirely.
+ */
+import type { WsFrameEnvelope } from '../types/town';
+
+export interface TownWsTicketResponse {
+  readonly ticket: string;
+}
+
+export interface TownWsClientOptions {
+  onFrame: (frame: WsFrameEnvelope) => void;
+  onStatusChange?: (connected: boolean) => void;
+  /** Mints a single-use handshake ticket; omit to authenticate by cookie only. */
+  mintTicket?: () => Promise<TownWsTicketResponse>;
+}
+
+export class TownWsClient {
+  private ws: WebSocket | null = null;
+  private closedManually = false;
+  private reconnectTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
+  private backoffMs = 1000;
+  private wsTicket: string | null = null;
+  /** Bumped by every connect(); a mint that resolves late must not open a stale socket. */
+  private attempt = 0;
+  private readonly opts: TownWsClientOptions;
+
+  constructor(opts: TownWsClientOptions) {
+    this.opts = opts;
+  }
+
+  setTicket(ticket: string | null): void {
+    this.wsTicket = ticket;
+  }
+
+  connect(): void {
+    this.closedManually = false;
+    this.clearTimers();
+    const attempt = ++this.attempt;
+
+    if (!this.wsTicket && this.opts.mintTicket) {
+      void this.opts
+        .mintTicket()
+        .then((res) => {
+          this.wsTicket = res.ticket;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          // A failed mint is not fatal: the session cookie still authenticates
+          // the handshake, so reconnect keeps working without a ticket.
+          if (attempt === this.attempt && !this.closedManually) this.openSocket();
+        });
+      return;
+    }
+    this.openSocket();
+  }
+
+  private openSocket(): void {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const qs = new URLSearchParams({ client: 'web3d' });
+    if (this.wsTicket) {
+      qs.set('ticket', this.wsTicket);
+      // A ticket buys exactly one handshake; the next reconnect mints a new one.
+      this.wsTicket = null;
+    }
+    const url = `${proto}//${window.location.host}/ws/town?${qs.toString()}`;
+
+    try {
+      const socket = new WebSocket(url);
+      this.ws = socket;
+
+      socket.onopen = () => {
+        this.backoffMs = 1000;
+        this.opts.onStatusChange?.(true);
+        this.heartbeatTimer = window.setInterval(() => {
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: 'PING', ts: new Date().toISOString() }));
+          }
+        }, 20000);
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data)) as WsFrameEnvelope;
+          if (parsed && typeof parsed.type === 'string' && parsed.channel) {
+            this.opts.onFrame(parsed);
+          }
+        } catch {
+          // Ignore malformed WS frame without crashing UI
+        }
+      };
+
+      socket.onclose = () => {
+        this.opts.onStatusChange?.(false);
+        this.clearHeartbeat();
+        if (!this.closedManually) {
+          this.scheduleReconnect();
+        }
+      };
+
+      socket.onerror = () => {
+        socket.close();
+      };
+    } catch {
+      this.scheduleReconnect();
+    }
+  }
+
+  disconnect(): void {
+    this.closedManually = true;
+    this.clearTimers();
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null) return;
+    const delay = this.backoffMs;
+    this.backoffMs = Math.min(this.backoffMs * 2, 15000);
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedManually) {
+        this.connect();
+      }
+    }, delay);
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearHeartbeat();
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+}

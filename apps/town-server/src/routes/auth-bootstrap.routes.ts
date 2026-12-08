@@ -2,10 +2,10 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { createSessionToken, hashPassword, verifyPassword } from '@ai-town/vault-security';
+import { createSessionToken, hashPassword, hashToken, verifyPassword } from '@ai-town/vault-security';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { SESSION_COOKIE_NAME } from '../auth-hook.js';
+import { SESSION_COOKIE_NAME, WS_TICKET_PREFIX } from '../auth-hook.js';
 import type { TownServerContext } from '../context.js';
 import { SESSION_TTL_DAYS, sessionCookieSecure } from '../services/cookie-policy.js';
 import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
@@ -202,6 +202,38 @@ export function registerAuthBootstrapRoutes(
     };
   });
 
+  /**
+   * Mints a 90-second WebSocket ticket for the calling session.
+   *
+   * The browser and the phone both need to authenticate a socket, and a socket
+   * URL ends up in proxy logs and browser history — the place where a 30-day
+   * session token must never appear. The ticket is a real `auth_sessions` row
+   * with a 90-second life, single-use (the handshake revokes it), and rejected
+   * by the REST hook because of its prefix.
+   */
+  app.post('/api/ws-ticket', async (request) => {
+    const user = request.townUser;
+    if (!user) {
+      // The preHandler guarantees this; keeping the check makes the route safe
+      // to mount anywhere.
+      return { ok: false, error: 'UNAUTHORIZED' };
+    }
+    const { token } = createSessionToken();
+    const ticket = `${WS_TICKET_PREFIX}${token}`;
+    const expiresAt = new Date(Date.now() + 90_000);
+    await ctx.pool.query(
+      `INSERT INTO auth_sessions (user_id, token_hash, expires_at)
+       VALUES ($1, $2, $3)`,
+      [user.userId, hashToken(ticket), expiresAt],
+    );
+    return {
+      ok: true,
+      ticket,
+      expiresAt: expiresAt.toISOString(),
+      expiresInSeconds: 90,
+    };
+  });
+
   app.post('/api/auth/logout', async (request, reply) => {
     if (request.townUser) {
       await ctx.pool.query(
@@ -350,6 +382,10 @@ export function registerAuthBootstrapRoutes(
 
   app.post('/api/town/resume', async () => {
     ctx.emergencyStopped = false;
+    // Owner resume is the one lever that overrides the burst breaker mid-window.
+    // Without this, a town that tripped its 5-minute ceiling stayed silent
+    // until someone restarted the process.
+    ctx.quotaLedger.burstBreaker.reset();
     ctx.wsHub.publishAlert('TOWN_RESUMED', {
       emergencyStopped: false,
       ts: new Date().toISOString(),

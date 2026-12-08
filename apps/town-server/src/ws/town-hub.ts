@@ -3,7 +3,7 @@ import { EdgeFrameSchema, type WsChannel, type WsEnvelope } from '@ai-town/share
 import { hashToken } from '@ai-town/vault-security';
 import type { FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
-import { verifySessionToken } from '../auth-hook.js';
+import { verifySessionToken, WS_TICKET_PREFIX } from '../auth-hook.js';
 import { deliverOtp } from '@ai-town/zone-gateway';
 import { classifyPerceptionMessage, toConciergeCategory } from '@ai-town/municipal-zones';
 import { upsertLifeConciergeItem } from '@ai-town/municipal-zones';
@@ -295,8 +295,23 @@ export class TownWebSocketHub {
 
     app.get('/ws/town', { websocket: true }, async (socket, request) => {
       const query = (request.query ?? {}) as Record<string, string | undefined>;
+
+      // A socket URL is recorded by every proxy and lands in browser history, so
+      // the long-lived session token is not accepted there any more — the client
+      // asks for a 90-second ticket first (`POST /api/ws-ticket`) and connects
+      // with `?ticket=`. A paired device's `deviceId:clientSecret` stays allowed
+      // in `?token=` because shipped APKs use it and it is revocable per device.
+      const queryToken = query['token'];
+      const deviceCredInQuery =
+        typeof queryToken === 'string' && queryToken.includes(':') ? queryToken : undefined;
+      if (queryToken && !deviceCredInQuery) {
+        socket.close(4001, 'Session tokens are not accepted in a URL; mint a ticket via POST /api/ws-ticket');
+        return;
+      }
+
       const rawToken =
-        query['token'] ??
+        query['ticket'] ??
+        deviceCredInQuery ??
         request.cookies?.['town_session'] ??
         (typeof request.headers.authorization === 'string' &&
         request.headers.authorization.startsWith('Bearer ')
@@ -312,6 +327,14 @@ export class TownWebSocketHub {
       // or a paired device credential `deviceId:clientSecret` — a phone has no
       // session and must not need one baked into its APK at build time.
       const user = await verifySessionToken(this.ctx, rawToken);
+      if (user && rawToken.startsWith(WS_TICKET_PREFIX)) {
+        // Single use: the ticket bought exactly this handshake.
+        await this.ctx.pool
+          .query(`UPDATE auth_sessions SET revoked_at = NOW() WHERE session_id = $1`, [
+            user.sessionId,
+          ])
+          .catch(() => undefined);
+      }
       if (!user) {
         const isDevice = await this.verifyEdgeDeviceCredential(rawToken);
         if (!isDevice) {
@@ -391,6 +414,14 @@ export class TownWebSocketHub {
           }
 
           const frame = validated.data;
+          // Identity comes from the credential that opened the socket, never from
+          // the frame body: a paired phone could otherwise send another device's
+          // id and write telemetry into that row or answer that device's
+          // approvals. A frame that disagrees is a broken (or hostile) client.
+          if ('deviceId' in frame && frame.deviceId !== deviceId) {
+            socket.send(JSON.stringify({ type: 'EDGE_ERROR', error: 'DEVICE_MISMATCH' }));
+            return;
+          }
           if (frame.type === 'EDGE_HELLO') {
             await this.ctx.pool.query(
               `INSERT INTO perception_hot_states
@@ -402,7 +433,7 @@ export class TownWebSocketHub {
                    latest_metrics = EXCLUDED.latest_metrics,
                    last_seen_at = NOW()`,
               [
-                frame.deviceId,
+                deviceId,
                 frame.deviceType,
                 JSON.stringify({
                   version: frame.version,
@@ -419,7 +450,7 @@ export class TownWebSocketHub {
                    last_seen_at = NOW()
                WHERE device_id = $1`,
               [
-                frame.deviceId,
+                deviceId,
                 JSON.stringify({
                   cpuPercent: frame.cpuPercent,
                   memoryUsedRatio: frame.memoryUsedRatio,

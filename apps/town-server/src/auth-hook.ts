@@ -4,6 +4,17 @@ import type { TownServerContext } from './context.js';
 
 export const SESSION_COOKIE_NAME = 'town_session';
 
+/**
+ * Prefix of a WebSocket ticket minted by `POST /api/ws-ticket`.
+ *
+ * A socket handshake carries its credential in the URL, which every proxy and
+ * access log records, so the long-lived session token must not go there. A
+ * ticket is a real `auth_sessions` row with a 90-second life that the handshake
+ * revokes on first use; the prefix is what lets the REST hook refuse it (a
+ * ticket is not a REST session) without a schema change.
+ */
+export const WS_TICKET_PREFIX = 'wst_';
+
 export interface AuthenticatedTownUser {
   readonly userId: string;
   readonly username: string;
@@ -84,10 +95,10 @@ export function registerAuthHook(app: FastifyInstance, ctx: TownServerContext): 
     }
 
     const token = extractSessionToken(request);
-    if (!token) {
+    if (!token || token.startsWith(WS_TICKET_PREFIX)) {
       return reply.code(401).send({
         error: 'UNAUTHORIZED',
-        message: 'Authentication required',
+        message: token ? 'A WebSocket ticket is not an API session' : 'Authentication required',
       });
     }
 

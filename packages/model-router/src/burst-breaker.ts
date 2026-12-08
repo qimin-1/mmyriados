@@ -120,6 +120,14 @@ export class BurstCircuitBreaker {
 
   isTripped(nowMs: number = Date.now()): boolean {
     this.prune(nowMs);
+    // A burst breaker guards a *window*, not the process lifetime. `tripped`
+    // was only ever set and never cleared, so one 5-minute excess silenced the
+    // town until a restart — and nothing called reset(). Once the window has
+    // drained back under the ceiling the breaker re-arms itself; an explicit
+    // reset() (owner hitting resume) clears it immediately, even mid-window.
+    if (this.tripped && this.getWindowUsage(nowMs) <= this.limitTokens) {
+      this.tripped = false;
+    }
     return this.tripped;
   }
 

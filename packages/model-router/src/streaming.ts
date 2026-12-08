@@ -13,7 +13,7 @@
  * the stream.
  */
 import { buildChatRequest, resolveProtocolUrl } from './protocol-codecs.js';
-import { computeStaggerJitterMs } from './protocols.js';
+import { computeStaggerJitterMs, parseRetryAfterMs, UpstreamHttpError } from './protocols.js';
 import type { EndpointSemaphorePool, SleepFn } from './protocols.js';
 import type {
   ChatMessage,
@@ -284,9 +284,18 @@ export async function executeChatCompletionStream(
 
     if (!response.ok) {
       const text = await response.text().catch(() => '');
-      throw new Error(
-        `stream upstream ${response.status} from ${params.endpoint.endpoint_id}: ${text.slice(0, 400)}`,
-      );
+      // A plain Error here was invisible to the router's error ladder, which
+      // branches on UpstreamHttpError: streaming requests therefore never
+      // cooled down on 429, never switched endpoint on 5xx, and never retried
+      // a thinking-parameter 400. Same class as the non-streaming path so both
+      // take the same ladder.
+      throw new UpstreamHttpError({
+        endpointId: params.endpoint.endpoint_id,
+        status: response.status,
+        bodyText: text,
+        retryAfterMs:
+          response.status === 429 ? parseRetryAfterMs(response.headers.get('retry-after')) : null,
+      });
     }
     if (!response.body) {
       throw new Error(`stream upstream returned no body (${params.endpoint.endpoint_id})`);

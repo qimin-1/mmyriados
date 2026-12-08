@@ -160,6 +160,18 @@ export const townApi = {
       body: JSON.stringify(body),
     }),
   logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  /**
+   * A 90-second, single-use WebSocket ticket.
+   *
+   * The socket handshake cannot set an Authorization header from the browser, so
+   * the credential has to ride in the URL — where it must not be the 30-day
+   * session token.
+   */
+  mintWsTicket: () =>
+    requestJson<{ ok: boolean; ticket: string; expiresAt: string; expiresInSeconds: number }>(
+      '/api/ws-ticket',
+      { method: 'POST' },
+    ),
 
   getConfig: async () => {
     const raw = await requestJson<{ version: number; values?: Record<string, unknown>; configs?: Record<string, unknown> }>('/api/config');
@@ -686,111 +698,7 @@ export const townApi = {
     }),
 };
 
-export interface TownWsClientOptions {
-  onFrame: (frame: WsFrameEnvelope) => void;
-  onStatusChange?: (connected: boolean) => void;
-}
-
-export class TownWsClient {
-  private ws: WebSocket | null = null;
-  private closedManually = false;
-  private reconnectTimer: number | null = null;
-  private heartbeatTimer: number | null = null;
-  private backoffMs = 1000;
-  private wsTicket: string | null = null;
-  private readonly opts: TownWsClientOptions;
-
-  constructor(opts: TownWsClientOptions) {
-    this.opts = opts;
-  }
-
-  setTicket(ticket: string | null): void {
-    this.wsTicket = ticket;
-  }
-
-  connect(): void {
-    this.closedManually = false;
-    this.clearTimers();
-
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const qs = new URLSearchParams({ client: 'web3d' });
-    if (this.wsTicket) {
-      qs.set('token', this.wsTicket);
-    }
-    const url = `${proto}//${window.location.host}/ws/town?${qs.toString()}`;
-
-    try {
-      const socket = new WebSocket(url);
-      this.ws = socket;
-
-      socket.onopen = () => {
-        this.backoffMs = 1000;
-        this.opts.onStatusChange?.(true);
-        this.heartbeatTimer = window.setInterval(() => {
-          if (this.ws?.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: 'PING', ts: new Date().toISOString() }));
-          }
-        }, 20000);
-      };
-
-      socket.onmessage = (event) => {
-        try {
-          const parsed = JSON.parse(String(event.data)) as WsFrameEnvelope;
-          if (parsed && typeof parsed.type === 'string' && parsed.channel) {
-            this.opts.onFrame(parsed);
-          }
-        } catch {
-          // Ignore malformed WS frame without crashing UI
-        }
-      };
-
-      socket.onclose = () => {
-        this.opts.onStatusChange?.(false);
-        this.clearHeartbeat();
-        if (!this.closedManually) {
-          this.scheduleReconnect();
-        }
-      };
-
-      socket.onerror = () => {
-        socket.close();
-      };
-    } catch {
-      this.scheduleReconnect();
-    }
-  }
-
-  disconnect(): void {
-    this.closedManually = true;
-    this.clearTimers();
-    this.ws?.close();
-    this.ws = null;
-  }
-
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) return;
-    const delay = this.backoffMs;
-    this.backoffMs = Math.min(this.backoffMs * 2, 15000);
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      if (!this.closedManually) {
-        this.connect();
-      }
-    }, delay);
-  }
-
-  private clearHeartbeat(): void {
-    if (this.heartbeatTimer !== null) {
-      window.clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-  }
-
-  private clearTimers(): void {
-    this.clearHeartbeat();
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-  }
-}
+// The socket client moved to ./ws-client (tail: line-count rail). Re-exported
+// here so `import { TownWsClient } from './api/client'` keeps working.
+export { TownWsClient } from './ws-client';
+export type { TownWsClientOptions } from './ws-client';

@@ -95,6 +95,7 @@ async function runTool(
         };
       }
 
+      const requestedIronLaw = args['isPinnedIronLaw'] === true;
       const result = await ingestExperienceCandidate(
         deps.pool,
         deps.sanitizer,
@@ -103,7 +104,12 @@ async function runTool(
           whenScenario,
           pitfallWarning,
           provenSolution,
-          isPinnedIronLaw: args['isPinnedIronLaw'] === true,
+          // Iron-law pinning is an owner act (REST PATCH on
+          // /api/knowledge/playbooks/:id). An agent that could pin its own
+          // lesson would make a self-written rule unremovable by the very
+          // ranking it drives, so the flag is forced here and the refusal is
+          // stated rather than silently dropped.
+          isPinnedIronLaw: false,
           sourceTaskIds: agent.taskId ? [agent.taskId] : [],
         },
         {
@@ -118,7 +124,8 @@ async function runTool(
         content:
           `playbook ${result.playbook.playbookId} stored as ${result.playbook.status} ` +
           `(${result.totalTokens} tokens)` +
-          (result.flags.length > 0 ? `; flags: ${result.flags.join(', ')}` : ''),
+          (result.flags.length > 0 ? `; flags: ${result.flags.join(', ')}` : '') +
+          (requestedIronLaw ? '; isPinnedIronLaw ignored (owner-only)' : ''),
         orbType: 'PLAYBOOK',
         productive: true,
       };
