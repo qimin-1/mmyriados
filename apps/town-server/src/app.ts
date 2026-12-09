@@ -18,6 +18,8 @@ import { registerEdgePairingRoutes } from './routes/edge-pairing.routes.js';
 import { registerStrategyRoutes } from './routes/strategy.routes.js';
 import { registerOperationsRoutes } from './routes/operations.routes.js';
 import { registerZonesFoundryRoutes } from './routes/zones-foundry.routes.js';
+import { registerWorldRoutes } from './routes/world.routes.js';
+import { registerHomeAssistantRoutes } from './routes/home-assistant.routes.js';
 
 export interface BuildTownAppOptions {
   readonly serveStatic?: boolean;
@@ -140,6 +142,8 @@ export async function buildTownApp(
   registerStrategyRoutes(app, ctx);
   registerEdgePairingRoutes(app, ctx);
   registerKnowledgeBackupRoutes(app, ctx);
+  registerWorldRoutes(app, ctx);
+  registerHomeAssistantRoutes(app, ctx, ctx.homeAssistant);
   ctx.wsHub.registerRoutes(app);
 
   app.addHook('onClose', async () => {

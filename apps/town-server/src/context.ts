@@ -28,6 +28,7 @@ import { DepotService, ZoneGatewayService } from '@ai-town/zone-gateway';
 import { ProcessSupervisor } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
 import { buildChannel, ImNotifier, type ImChannelConfig } from '@ai-town/zone-gateway';
+import { HomeAssistantService } from './services/home-assistant-service.js';
 import { SelfHealingService } from './services/self-healing.js';
 import { TownWebSocketHub } from './ws/town-hub.js';
 
@@ -62,6 +63,14 @@ export interface TownServerContext {
   readonly factExtractor: NativeFactExtractor;
   readonly proxyTokenRegistry: InternalProxyTokenRegistry;
   readonly imNotifier: ImNotifier;
+  /**
+   * The Home Assistant bridge (spec §1.1 / §6.1).
+   *
+   * Constructed here rather than in the entrypoint because the routes need it
+   * and the entrypoint already owns too much; `start()` is called separately so
+   * a bridge that cannot connect never blocks the server from listening.
+   */
+  readonly homeAssistant: HomeAssistantService;
   /** Rebuilds IM channels from config + vault; used by the save route. */
   readonly buildImChannels: () => Promise<ImChannel[]>;
   /** Assigned once the WS hub exists (declared late in this factory). */
@@ -262,6 +271,21 @@ export async function createTownServerContext(
     },
   });
 
+  /*
+   * Home Assistant (spec §1.1): a perception source, so it is wired with the
+   * rest of perception rather than as an optional integration. The token is
+   * resolved from the vault on every reconnect — this object never holds one.
+   */
+  const homeAssistant = new HomeAssistantService({
+    pool,
+    configStore,
+    vaultCipher,
+    scrubber,
+    onAlert: (level, reason) => {
+      wsHubRef.current?.publishAlert('TOAST_WARNING', { reason: `Home Assistant: ${reason}`, level });
+    },
+  });
+
   const lifecycle = new AgentLifecycleService(pool);
   const eventQueue = new EventQueueScheduler({
     onDeadLetterAlert: (alert) => {
@@ -406,6 +430,7 @@ export async function createTownServerContext(
     proxyTokenRegistry,
     imNotifier,
     buildImChannels,
+    homeAssistant,
     selfHealing: undefined as unknown as SelfHealingService,
     wsHub: null as unknown as TownWebSocketHub,
     internalProxy,

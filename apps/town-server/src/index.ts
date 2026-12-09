@@ -409,6 +409,22 @@ async function main(): Promise<void> {
     return { content: result.content, productive: result.productive };
   };
 
+  /*
+   * A saved-and-enabled bridge starts with the server. A failed start is a
+   * warning, not a crash: the rest of the town must come up even when the
+   * owner's Home Assistant is off.
+   */
+  void ctx.homeAssistant
+    .readConfig()
+    .then(async (config) => {
+      if (config.enabled && config.url) await ctx.homeAssistant.start(config);
+    })
+    .catch((err: unknown) => {
+      ctx.wsHub.publishAlert('TOAST_WARNING', {
+        reason: `Home Assistant 桥未启动：${err instanceof Error ? err.message : String(err)}`,
+      });
+    });
+
   const taskExecutor = new TaskExecutor({
     pool,
     dispatcher,
