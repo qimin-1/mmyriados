@@ -16,9 +16,9 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { assertScheduleGuardrails, nextCronRunAfter } from '@ai-town/kernel-core';
 import type { AgentRole } from '@ai-town/shared-types';
 import type { ProcessSupervisor } from '@ai-town/zone-runtime';
+import { prepareDepotMountPoint } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
 
 import { readTownContext } from './tool-repo-context.js';
@@ -26,20 +26,22 @@ import { isMunicipalTool, executeMunicipalTool } from './municipal-tool-executor
 import type { MunicipalDeps } from './municipal-tool-types.js';
 import { parkExternalDelete } from './delete-intent.js';
 import {
+  browseArchiveTree,
+  cancelAgentSchedule,
+  createAgentSchedule,
+  listAgentSchedules,
+  type SelfServiceDeps,
+} from './dispatcher-self-service.js';
+import {
   findSkill,
   insertAgentMessage,
   stageCoreMemoryOp,
   touchSkillBorrow,
+  recordBorrowedSkill,
 } from './tool-repo-memory.js';
 import {
   appendTaskArtifact,
-  archiveChildren,
-  archiveRoots,
-  countActiveZoneTimers,
-  disableSchedule,
-  insertSchedule,
   insertTask,
-  listMySchedules,
 } from './tool-repo-tasks.js';
 import { suspendTaskForHuman } from './tool-repo-quota.js';
 import { inspectProbeTool } from './dispatcher-inspect-tools.js';
@@ -309,7 +311,7 @@ export class AgentToolDispatcher {
       case 'core_memory_replace':
         return this.coreMemoryReplace(args, agent);
       case 'borrow_skill':
-        return this.borrowSkill(args);
+        return this.borrowSkill(args, agent);
       case 'save_depot_artifact':
         return this.saveDepotArtifact(args, agent);
       case 'dispatch_task':
@@ -419,7 +421,10 @@ export class AgentToolDispatcher {
     };
   }
 
-  private async borrowSkill(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+  private async borrowSkill(
+    args: Record<string, unknown>,
+    agent: { taskId: string },
+  ): Promise<ToolExecutionResult> {
     const skillId = String(args['skillId'] ?? '');
     if (!skillId) return { content: 'ERROR: skillId is required', productive: false };
 
@@ -435,6 +440,8 @@ export class AgentToolDispatcher {
     }
 
     await touchSkillBorrow(this.deps.pool, skillId);
+    // Remember it on the task so slot 2 reloads exactly this skill next hop.
+    await recordBorrowedSkill(this.deps.pool, agent.taskId, skillId).catch(() => undefined);
     return {
       content:
         `<skill id="${skillId}" name="${skill.displayName}">\n${skill.markdown}\n</skill>`,
@@ -515,78 +522,28 @@ export class AgentToolDispatcher {
     args: Record<string, unknown>,
     agent: { agentId: string },
   ): Promise<ToolExecutionResult> {
-    const triggerMode = args['triggerMode'] === 'CRON_REPEAT' ? 'CRON_REPEAT' : 'DELAY_ONCE';
-    const now = new Date();
-    const cronExpr = args['cronExpr'] ? String(args['cronExpr']) : null;
-    const delayMinutes = Number(args['delayMinutes'] ?? 30);
-    const zoneId = String(args['zoneId'] ?? 'zone.citadel');
-    const timezone = (await this.deps.getOwnerTimezone?.()) ?? 'Asia/Shanghai';
-
-    // Spec §2.4: timers an agent creates for itself are capped at 30 minutes for
-    // recurring, 5 minutes for a one-shot, and 10 live timers per zone. Only the
-    // REST path enforced this, so a model could schedule itself a 1-minute loop.
-    try {
-      assertScheduleGuardrails(
-        { scheduleKind: 'AI_SELF_TIMER', triggerMode, cronExpr, delayMinutes, now },
-        await countActiveZoneTimers(this.deps.pool, zoneId),
-        timezone,
-      );
-    } catch (err) {
-      return {
-        content: `ERROR: ${err instanceof Error ? err.message : 'schedule rejected'}`,
-        productive: false,
-      };
-    }
-
-    const nextRunAt =
-      triggerMode === 'CRON_REPEAT' && cronExpr
-        ? nextCronRunAfter(cronExpr, timezone, now)
-        : new Date(now.getTime() + delayMinutes * 60_000);
-
-    const scheduleId = await insertSchedule(this.deps.pool, {
-      creatorAgentId: agent.agentId,
-      targetAgentId: String(args['targetAgentId'] ?? agent.agentId),
-      zoneId,
-      triggerMode,
-      cronExpr,
-      baseIntervalSec: cronExpr ? null : Math.max(300, delayMinutes * 60),
-      wakeReason: this.deps.scrubber.scrub(String(args['wakeReason'] ?? 'agent timer')),
-      maxRuns: args['maxRuns'] ? Number(args['maxRuns']) : null,
-      perRunTokenBudget: Number(args['perRunTokenBudget'] ?? 50_000),
-      nextRunAt,
-    });
-
-    return {
-      content: `schedule created: ${scheduleId} (next ${nextRunAt.toISOString()})`,
-      orbType: 'TOOL_CALL',
-      productive: true,
-    };
+    return createAgentSchedule(this.selfServiceDeps(), args, agent);
   }
 
   private async cancelSchedule(args: Record<string, unknown>): Promise<ToolExecutionResult> {
-    const scheduleId = String(args['scheduleId'] ?? '');
-    if (!scheduleId) return { content: 'ERROR: scheduleId is required', productive: false };
-
-    const found = await disableSchedule(this.deps.pool, scheduleId);
-    return {
-      content: found
-        ? `schedule cancelled: ${scheduleId}`
-        : `ERROR: schedule ${scheduleId} not found`,
-      productive: found,
-    };
+    return cancelAgentSchedule(this.selfServiceDeps(), args);
   }
 
   private async listSchedules(agent: { agentId: string }): Promise<ToolExecutionResult> {
-    const rows = await listMySchedules(this.deps.pool, agent.agentId);
-    return { content: JSON.stringify(rows), productive: false };
+    return listAgentSchedules(this.selfServiceDeps(), agent);
   }
 
   private async browseArchive(args: Record<string, unknown>): Promise<ToolExecutionResult> {
-    const parentId = args['parentId'] ? String(args['parentId']) : null;
-    const rows = parentId
-      ? await archiveChildren(this.deps.pool, parentId)
-      : await archiveRoots(this.deps.pool);
-    return { content: JSON.stringify(rows), productive: false };
+    return browseArchiveTree(this.selfServiceDeps(), args);
+  }
+
+  /** Shared deps for the self-service tools, read once per call. */
+  private selfServiceDeps(): SelfServiceDeps {
+    return {
+      pool: this.deps.pool,
+      scrubber: this.deps.scrubber,
+      ...(this.deps.getOwnerTimezone ? { getOwnerTimezone: this.deps.getOwnerTimezone } : {}),
+    };
   }
 
   private async grantReserveQuota(
@@ -718,7 +675,13 @@ export class AgentToolDispatcher {
 
     // Artifacts the task referenced are materialised read-only under /depot_in
     // before the spawn, so a tool can open the exact file it was told about.
+    //
+    // The directory itself is created unconditionally: bwrap fails outright when
+    // a `--ro-bind` source does not exist, and a task with no declared inputs
+    // never created it — so every plain zone tool call in a sandbox died with
+    // `exitCode=1` and a bwrap error that looked like the tool's own failure.
     const depotInDir = path.join(workspace, 'depot_in');
+    await fs.mkdir(depotInDir, { recursive: true });
     await this.deps.stageDepotInputs?.(agent.taskId, depotInDir).catch(() => []);
 
     // Arguments travel as one JSON blob on argv; the supervisor spawns with
@@ -742,7 +705,13 @@ export class AgentToolDispatcher {
             bwrap: {
               enabled: true,
               taskWorkspaceDir: workspace,
-              depotInDir,
+              /*
+               * Only bind /depot_in when the host mount point exists. bwrap
+               * cannot create it after the read-only root bind, so passing a
+               * path it cannot mount makes the whole sandbox refuse to start
+               * — which the model then reads as its own tool failing.
+               */
+              ...(prepareDepotMountPoint() ? { depotInDir } : {}),
             },
           }
         : {}),

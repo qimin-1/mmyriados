@@ -32,6 +32,14 @@ export interface AgentIdentityRow {
   current_zone_id: string;
   home_zone_id: string;
   routing_tag: string;
+  /**
+   * The model this agent is pinned to, when the owner chose one.
+   *
+   * Loaded here because the working loop — not just the sideband chat — has to
+   * honour it: a pin that only affected idle conversation meant a worker kept
+   * running on the routing pool while the console showed a different model.
+   */
+  preferred_model_id: string | null;
 }
 
 export async function loadTask(pool: Pool, taskId: string): Promise<TaskIdentityRow | null> {
@@ -49,7 +57,7 @@ export async function loadTask(pool: Pool, taskId: string): Promise<TaskIdentity
 
 export async function loadAgent(pool: Pool, agentId: string): Promise<AgentIdentityRow | null> {
   const res = await pool.query(
-    'SELECT agent_id, display_name, role, current_zone_id, home_zone_id, routing_tag FROM agents WHERE agent_id = $1',
+    'SELECT agent_id, display_name, role, current_zone_id, home_zone_id, routing_tag, preferred_model_id FROM agents WHERE agent_id = $1',
     [agentId],
   );
   return (res.rows[0] as AgentIdentityRow | undefined) ?? null;
@@ -366,6 +374,50 @@ export async function verifiedSkills(
   }>;
 }
 
+/**
+ * Skills this task has borrowed, with their full text.
+ *
+ * Slot 2 is a per-task allowance, not a library mirror: loading the whole
+ * verified shelf there meant every task carried every skill in full and the
+ * slot grew with the library rather than with the task. A borrowed skill is
+ * recorded on the checkpoint (`borrowed_skill_ids`, written by `borrow_skill`),
+ * and this reads back exactly those, so a resumed task still has the bodies it
+ * asked for and nothing it did not.
+ */
+export async function borrowedSkillsForTask(
+  pool: Pool,
+  taskId: string,
+): Promise<Array<{ skill_id: string; display_name: string; full_skill_markdown: string }>> {
+  const res = await pool.query(
+    "SELECT s.skill_id, s.display_name, s.full_skill_markdown FROM skills_arsenal s WHERE s.skill_id IN (SELECT jsonb_array_elements_text(COALESCE((SELECT borrowed_skill_ids FROM task_checkpoints WHERE task_id = $1 LIMIT 1), '[]'::jsonb))) AND s.security_scan_state = 'VERIFIED_SAFE' ORDER BY s.skill_id ASC",
+    [taskId],
+  );
+  return res.rows as Array<{
+    skill_id: string;
+    display_name: string;
+    full_skill_markdown: string;
+  }>;
+}
+
+/**
+ * Core-memory edits staged during this task, for slot 6's deferred increment.
+ *
+ * `core_memory_append/replace` stages rather than writes mid-task so slot 1 stays
+ * byte-stable (spec §3.3 rule 2). The model still has to see what it staged, or
+ * it will stage the same edit again on the next hop.
+ */
+export async function pendingCoreMemOpsFor(
+  pool: Pool,
+  taskId: string,
+): Promise<Array<Record<string, unknown>>> {
+  const res = await pool.query(
+    "SELECT COALESCE((SELECT pending_core_mem_ops FROM task_checkpoints WHERE task_id = $1 LIMIT 1), '[]'::jsonb) AS ops",
+    [taskId],
+  );
+  const ops = res.rows[0]?.['ops'];
+  return Array.isArray(ops) ? (ops as Array<Record<string, unknown>>) : [];
+}
+
 export async function latestCheckpoint(
   pool: Pool,
   taskId: string,
@@ -373,9 +425,10 @@ export async function latestCheckpoint(
   compacted_summary: string | null;
   pending_user_directives: unknown;
   recent_raw_turns_json?: unknown;
+  key_facts_json?: unknown;
 } | null> {
   const res = await pool.query(
-    'SELECT compacted_summary, pending_user_directives, recent_raw_turns_json FROM task_checkpoints WHERE task_id = $1 ORDER BY step_seq DESC LIMIT 1',
+    'SELECT compacted_summary, pending_user_directives, recent_raw_turns_json, key_facts_json FROM task_checkpoints WHERE task_id = $1 ORDER BY step_seq DESC LIMIT 1',
     [taskId],
   );
   return (
@@ -384,6 +437,7 @@ export async function latestCheckpoint(
           compacted_summary: string | null;
           pending_user_directives: unknown;
           recent_raw_turns_json?: unknown;
+          key_facts_json?: unknown;
         }
       | undefined) ?? null
   );

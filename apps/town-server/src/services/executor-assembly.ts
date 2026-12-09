@@ -16,6 +16,7 @@ import { settleFromLoop } from './executor-settle-from-loop.js';
 import { appendRawTurns, compactCheckpointTurns } from './task-checkpoint-turns.js';
 import { extractZoneTools } from './task-executor-support.js';
 import { zoneUiSchema, type AgentIdentityRow, type TaskIdentityRow } from './task-executor-repo.js';
+import { readZoneToolsMap, type ZoneToolsFromDiskResult } from './zone-tools-map.js';
 
 export interface AssemblyDeps {
   pool: Pool;
@@ -29,12 +30,16 @@ export interface AssemblyDeps {
   publishVisual: LoopDeps['publishVisual'];
   publishAlert: (kind: string, frame: Record<string, unknown>) => void;
   ownerTimezone?: string;
+  /** Zone packages live here; a dynamic zone declares its tools on disk. */
+  dataDir: string;
   /** Long-term recall: memories written by settle are read back before a step. */
   memorySearch?: ContextInput['memorySearch'];
   embedQuery?: ContextInput['embedQuery'];
   activeEmbeddingDim?: number | null;
   /** Real model window for this agent, resolved per step. */
   contextLimitFor?: (agentId: string) => Promise<number>;
+  /** Town-wide environment digest injected into slot 6 (spec §3.3/§3.4). */
+  worldDigest?: ContextInput['worldDigest'];
 }
 
 /** Builds the loop dependency object for one task/agent pair. */
@@ -47,14 +52,36 @@ export function assembleLoopDeps(
   const loopDeps: LoopDeps = {
     ...(signal ? { signal } : {}),
     loadZoneTools: async (zoneId: string) => {
-      const schema = await zoneUiSchema(deps.pool, zoneId).catch(() => null);
-      const declared = extractZoneTools(schema);
-      if (declared.length > 0) return declared;
-      // Rows seeded before the tools were carried in the UI schema have none.
-      // The plugin declaration is the authority for a municipal zone, so fall
-      // back to it rather than handing the model an empty tool list.
+      // Municipal plugin first: it is the in-code authority and needs no query.
       const plugin = getMunicipalZone(zoneId);
-      return plugin ? extractZoneTools({ tools: plugin.tools }) : declared;
+      if (plugin) {
+        const declared = extractZoneTools({ tools: plugin.tools });
+        if (declared.length > 0) return declared;
+      }
+
+      // Seeded and foundry-built zones carry their declaration in one of two
+      // places; both are consulted because a zone may legitimately have either.
+      const schema = await zoneUiSchema(deps.pool, zoneId).catch(() => null);
+      const fromSchema = extractZoneTools(schema);
+      if (fromSchema.length > 0) return fromSchema;
+
+      /*
+       * A foundry-built zone declares tools only on disk: `tools.map.json` is
+       * what the validator checked and what `runZoneTool` resolves names
+       * against, and its UI schema holds widgets only. Without this read the
+       * model got an empty list for every zone the foundry ever built — the
+       * tools existed and were callable by name, but nothing ever told the
+       * model their names.
+       */
+      const onDisk = await readZoneToolsMap(deps.dataDir, zoneId).catch(
+        (): ZoneToolsFromDiskResult => ({ tools: [] }),
+      );
+      if (onDisk.error) {
+        deps.publishAlert('TOAST_WARNING', {
+          reason: `zone ${zoneId} tools.map.json unusable: ${onDisk.error}`,
+        });
+      }
+      return onDisk.tools;
     },
     loadContext: async (input) => {
       const physical = await deps.contextLimitFor?.(input.agentId).catch(() => null);
@@ -67,6 +94,7 @@ export function assembleLoopDeps(
           ? { activeEmbeddingDim: deps.activeEmbeddingDim }
           : {}),
         ...(physical ? { physicalContextLimit: physical } : {}),
+        ...(deps.worldDigest ? { worldDigest: deps.worldDigest } : {}),
       });
     },
     modelRouter: deps.modelRouter,

@@ -128,6 +128,10 @@ export interface TaskExecutorDeps {
   embedQuery?: AssemblyDeps['embedQuery'];
   activeEmbeddingDim?: number | null;
   contextLimitFor?: AssemblyDeps['contextLimitFor'];
+  /** Zone packages root: a dynamic zone declares its tools on disk. */
+  dataDir: string;
+  /** Town-wide ambient digest for slot 6; built per step from live rows. */
+  worldDigest?: AssemblyDeps['worldDigest'];
 }
 
 export class TaskExecutor {
@@ -152,6 +156,8 @@ export class TaskExecutor {
         ? { activeEmbeddingDim: deps.activeEmbeddingDim }
         : {}),
       ...(deps.contextLimitFor ? { contextLimitFor: deps.contextLimitFor } : {}),
+      dataDir: deps.dataDir,
+      ...(deps.worldDigest ? { worldDigest: deps.worldDigest } : {}),
     };
   }
 

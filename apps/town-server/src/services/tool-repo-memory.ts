@@ -149,3 +149,22 @@ export async function touchSkillBorrow(pool: Pool, skillId: string): Promise<voi
     [skillId],
   );
 }
+
+/**
+ * Records the borrow on the task's checkpoint, de-duplicated.
+ *
+ * This is what makes slot 2 a per-task allowance: the borrowed body is returned
+ * to the caller once, and the id is remembered so a later hop (or a resumed
+ * task) reloads exactly this skill instead of the whole verified shelf. The
+ * `NOT ... @>` guard keeps repeated borrows from growing the array.
+ */
+export async function recordBorrowedSkill(
+  pool: Pool,
+  taskId: string,
+  skillId: string,
+): Promise<void> {
+  await pool.query(
+    "INSERT INTO task_checkpoints (task_id, step_seq, last_step_idempotency, borrowed_skill_ids) VALUES ($1, 0, gen_random_uuid(), jsonb_build_array($2)) ON CONFLICT (task_id) DO UPDATE SET borrowed_skill_ids = CASE WHEN task_checkpoints.borrowed_skill_ids @> jsonb_build_array($2) THEN task_checkpoints.borrowed_skill_ids ELSE task_checkpoints.borrowed_skill_ids || jsonb_build_array($2) END, updated_at = NOW()",
+    [taskId, skillId],
+  );
+}

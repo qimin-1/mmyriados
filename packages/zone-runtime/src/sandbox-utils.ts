@@ -83,6 +83,13 @@ export function selectLruZonesForEviction(
 
 /**
  * Builds deterministic bwrap argv: --ro-bind root, rw task workspace, and --ro-bind /depot_in.
+ *
+ * The `/depot_in` mount point must already exist **on the host** before bwrap
+ * starts. bwrap builds the sandbox from an empty tree and the very first
+ * `--ro-bind / /` makes the root read-only, so it cannot create the directory
+ * itself; `--dir` / `--tmpfs` fail the same way once the read-only root is in
+ * place (verified against bwrap 0.11.1). `prepareDepotMountPoint()` is what
+ * creates it, and a caller that could not create it must omit `depotInDir`.
  */
 export function buildBwrapArgs(
   bin: string,
@@ -106,14 +113,29 @@ export function buildBwrapArgs(
     bwrapArgs.push('--ro-bind', path.resolve(sandbox.depotInDir), '/depot_in');
   }
 
-  if (sandbox.extraRoBinds) {
-    for (const bind of sandbox.extraRoBinds) {
-      bwrapArgs.push('--ro-bind', path.resolve(bind.src), bind.dest);
-    }
+  for (const bind of sandbox.extraRoBinds ?? []) {
+    bwrapArgs.push('--ro-bind', path.resolve(bind.src), bind.dest);
   }
 
   bwrapArgs.push('--die-with-parent', '--', bin, ...args);
   return bwrapArgs;
+}
+
+/**
+ * Ensures the container mount point exists on the host.
+ *
+ * Returns false when it cannot be created (unprivileged process, read-only root
+ * filesystem, a foreign platform). A caller that gets false must skip the
+ * `/depot_in` bind: bwrap would otherwise refuse to start, and the tool would
+ * report a sandbox failure as if it were its own.
+ */
+export function prepareDepotMountPoint(hostPath = '/depot_in'): boolean {
+  try {
+    fs.mkdirSync(hostPath, { recursive: true, mode: 0o755 });
+    return fs.statSync(hostPath).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export async function allocateEphemeralLoopbackPort(): Promise<number> {

@@ -17,6 +17,7 @@ import { recoverStrandedReviews } from './services/review-recovery.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
+import { buildWorldDigest } from './services/world-digest.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { FoundryAuthor } from './services/foundry-author.js';
 import { cloneUpstreamRepo } from './services/foundry-clone.js';
@@ -294,6 +295,18 @@ async function main(): Promise<void> {
     ownerTimezone: String(
       await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
     ),
+    dataDir: ctx.dataDir,
+    /**
+     * Slot 6's ambient card (spec §3.3/§3.4). A builder, not a string: the town
+     * changes between hops, and a long task must not carry hour-old busyness.
+     */
+    worldDigest: async () =>
+      buildWorldDigest({
+        pool,
+        ownerTimezone: String(
+          await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
+        ),
+      }),
   });
 
 

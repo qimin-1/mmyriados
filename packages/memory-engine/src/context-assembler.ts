@@ -30,6 +30,17 @@ export interface RawConversationTurn {
   readonly content: string;
   readonly toolCallId?: string;
   readonly toolName?: string;
+  /**
+   * Calls an assistant turn made.
+   *
+   * A tool result is only valid when the assistant turn that requested it is
+   * replayed with the same call id, so the pair travels together in the window.
+   */
+  readonly tool_calls?: ReadonlyArray<{
+    readonly id: string;
+    readonly type: 'function';
+    readonly function: { readonly name: string; readonly arguments: string };
+  }>;
   readonly reasoning_content?: string;
   readonly reasoningSignature?: string;
   readonly isCurrentTurn?: boolean;

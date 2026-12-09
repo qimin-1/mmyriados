@@ -6,7 +6,7 @@
  * dynamic tail. Slot 1 is byte-stable across turns, which is what lets the
  * upstream prefix cache hit.
  */
-import { assembleAgentContext, type CoreMemoryBlock, type PlaybookCardInput } from '@ai-town/memory-engine';
+import { assembleAgentContext, type CoreMemoryBlock, type PendingCoreMemOp, type PlaybookCardInput } from '@ai-town/memory-engine';
 import type { ToolDefinition } from '@ai-town/model-router';
 import { modelToolsToZoneTools } from './executor-tool-shapes.js';
 import type { AgentRole } from '@ai-town/shared-types';
@@ -16,11 +16,12 @@ import { toBorrowedSkill, toCoreMemoryBlock, toPlaybookCard } from './executor-m
 import type { PersistedTurn } from './task-checkpoint-turns.js';
 import { recordInjectedPlaybooks } from './tool-repo-memory.js';
 import {
+  borrowedSkillsForTask,
   coreMemoryBlocksFor,
   latestCheckpoint,
+  pendingCoreMemOpsFor,
   playbooksForZone,
   rolePrompt,
-  verifiedSkills,
 } from './task-executor-repo.js';
 import {
   defaultRolePrompt,
@@ -80,13 +81,31 @@ export interface ContextInput {
   readonly activeEmbeddingDim?: number | null;
   /** Real model window; the assembler clamps this against the role ceiling. */
   readonly physicalContextLimit?: number;
+  /**
+   * Town-wide ambient digest for slot 6 (spec §3.3/§3.4, ~800 tokens).
+   *
+   * Supplied as a builder rather than text so it is generated per step: a busy
+   * town at 09:00 and a calm one at 21:00 should not look identical, and a
+   * long task must not carry hour-old busyness into its next hop.
+   */
+  readonly worldDigest?: () => Promise<string>;
 }
 
 export async function buildStepContext(input: ContextInput): Promise<StepContext> {
   const blocks = await coreMemoryBlocksFor(input.pool, input.agentId).catch(() => []);
   const playbooks = await playbooksForZone(input.pool, input.zoneId).catch(() => []);
-  const skills = await verifiedSkills(input.pool).catch(() => []);
+  /*
+   * Only the skills this task actually borrowed.
+   *
+   * The whole verified library used to be stuffed into slot 2, so every task
+   * carried every skill in full — exponentially wrong as the library grows, and
+   * it turned slot 2 (a per-task allowance) into a global dump. `borrow_skill`
+   * already returns the body to the caller; this reads back the ones recorded
+   * for this task so a resumed task still has what it asked for.
+   */
+  const skills = await borrowedSkillsForTask(input.pool, input.taskId).catch(() => []);
   const checkpoint = await latestCheckpoint(input.pool, input.taskId).catch(() => null);
+  const pendingOps = await pendingCoreMemOpsFor(input.pool, input.taskId).catch(() => []);
 
   const memoryBlocks: CoreMemoryBlock[] = [];
   for (const row of blocks) {
@@ -106,10 +125,15 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
   const directiveText = normalizeDirectives(checkpoint?.pending_user_directives);
   const roleText = await resolveRolePrompt(input.pool, input.role);
   const compacted = checkpoint?.compacted_summary;
+  const keyFacts = checkpoint?.key_facts_json;
 
   const persistedTurns: PersistedTurn[] = Array.isArray(checkpoint?.recent_raw_turns_json)
     ? (checkpoint!.recent_raw_turns_json as PersistedTurn[])
     : [];
+
+  const worldDigestText = input.worldDigest
+    ? await input.worldDigest().catch(() => '')
+    : '';
 
   const assembled = assembleAgentContext({
     role: input.role as AgentRole,
@@ -123,6 +147,13 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
     taskObjective: input.objective,
     ...(compacted ? { compactedSummary: compacted } : {}),
     ...(directiveText.length > 0 ? { userDirectives: directiveText } : {}),
+    ...(worldDigestText ? { worldDigestText } : {}),
+    ...(pendingOps.length > 0
+      ? { pendingCoreMemOps: pendingOps as unknown as readonly PendingCoreMemOp[] }
+      : {}),
+    ...(keyFacts && typeof keyFacts === 'object' && Object.keys(keyFacts).length > 0
+      ? { keyFacts: keyFacts as Record<string, unknown> }
+      : {}),
     ownerTimezone: input.ownerTimezone,
   });
 

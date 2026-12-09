@@ -20,6 +20,20 @@ export interface PersistedTurn {
   readonly toolCallId?: string;
   readonly toolName?: string;
   readonly reasoning_content?: string;
+  /**
+   * The tool calls an assistant turn made.
+   *
+   * Persisting the assistant text without its calls made the resumed history
+   * unanswerable: a replayed assistant turn claiming to have called a tool,
+   * followed by tool results addressed to call ids that no longer appeared
+   * anywhere. Every provider rejects that pairing, so a task that parked
+   * overnight failed on its first hop after resume.
+   */
+  readonly tool_calls?: ReadonlyArray<{
+    readonly id: string;
+    readonly type: 'function';
+    readonly function: { readonly name: string; readonly arguments: string };
+  }>;
   readonly isCurrentTurn?: boolean;
 }
 

@@ -61,7 +61,25 @@ export interface LoopDeps {
   modelRouter: {
     chatCompletion(input: {
       routingTag?: string;
+      /**
+       * The agent's pinned model, when it has one.
+       *
+       * Function calling, thinking gears and the context ceiling all vary by
+       * model, so a pin has to reach the real work: previously only the idle
+       * sideband chat passed it, and a worker the owner pinned to one model kept
+       * running on whatever the routing pool picked.
+       */
+      modelId?: string;
       messages: ChatMessage[];
+      /**
+       * Native function-calling declarations, in deterministic name order.
+       *
+       * Passing them is what makes the prefix cache stable (spec §3.3 red line
+       * 8) and what lets the model call a tool by schema instead of by writing
+       * DSML markers into prose. The marker recovery path stays as a fallback
+       * for gateways that ignore `tools`.
+       */
+      tools?: ToolDefinition[];
       maxTokens?: number;
       quotaContext?: Record<string, unknown>;
       signal?: AbortSignal;
@@ -148,7 +166,9 @@ export async function runToolLoop(
   const restored = context.recentTurns ?? [];
   for (const turn of restored) {
     if (turn.role === 'assistant') {
-      messages.push({ role: 'assistant', content: turn.content });
+      // Replay the calls with the text: a tool result whose call id is missing
+      // from the preceding assistant turn is rejected by every provider.
+      messages.push(assistantTurn(turn.content, turn.tool_calls ?? [], turn.reasoning_content));
     } else if (turn.role === 'tool') {
       messages.push(toolResultTurn(turn.toolCallId ?? '', turn.toolName ?? 'tool', turn.content));
     } else {
@@ -231,7 +251,11 @@ export async function runToolLoop(
 
     let raw = await deps.modelRouter.chatCompletion({
       routingTag: agent.routing_tag,
+      // A pin is an explicit owner choice; the routing tag is the fallback.
+      ...(agent.preferred_model_id ? { modelId: agent.preferred_model_id } : {}),
       messages,
+      // Kernel + zone tools, already sorted by name above.
+      tools,
       maxTokens: MAX_TOKENS_PER_HOP,
       quotaContext,
       ...(deps.signal ? { signal: deps.signal } : {}),
@@ -267,7 +291,9 @@ export async function runToolLoop(
       });
       raw = await deps.modelRouter.chatCompletion({
         routingTag: agent.routing_tag,
+        ...(agent.preferred_model_id ? { modelId: agent.preferred_model_id } : {}),
         messages,
+        tools,
         maxTokens: MAX_TOKENS_PER_HOP * 2,
         quotaContext,
         ...(deps.signal ? { signal: deps.signal } : {}),
@@ -349,6 +375,7 @@ export async function runToolLoop(
           turnIndex: step,
           role: 'assistant',
           content: deps.scrubber.scrub(hop.content),
+          tool_calls: hop.toolCalls,
           ...(hop.reasoning ? { reasoning_content: hop.reasoning } : {}),
         },
         ...hopTurns,

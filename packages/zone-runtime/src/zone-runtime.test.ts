@@ -12,6 +12,7 @@ import {
   selectLruZonesForEviction,
   type EvictionCandidate,
 } from './process-supervisor.js';
+import { prepareDepotMountPoint } from './sandbox-utils.js';
 import { validateZonePackage } from './zone-validator.js';
 import { PiRpcCodingDriver, parsePiJsonlLine } from './pi-driver.js';
 
@@ -134,6 +135,9 @@ describe('LRU eviction & ProcessSupervisor', () => {
     });
     expect(args.slice(0, 6)).toEqual(['--ro-bind', '/', '/', '--dev', '/dev', '--proc']);
     expect(args).toContain('/depot_in');
+    // bwrap cannot create the mount point once the root is read-only, so the
+    // host must provide it; the argv only carries the bind.
+    expect(prepareDepotMountPoint('/tmp')).toBe(true);
     expect(args.slice(-5)).toEqual(['--', 'python3', 'worker.py', '--task', '1']);
   });
 
