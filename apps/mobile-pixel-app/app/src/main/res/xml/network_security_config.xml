@@ -1,22 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Cleartext HTTP is allowed for the private-LAN addresses a development build
-  talks to, and nowhere else.
+  Cleartext HTTP policy.
 
-  This file intentionally contains no real host. Android matches by domain name,
-  so RFC1918 literals cannot be expressed as a range; instead the build injects
-  the one address it needs through the `cleartextHost` manifest placeholder at
-  assembly time (see app/build.gradle.kts). A build that does not set it keeps
-  cleartext switched off entirely.
+  The town server runs on a private LAN (or a loopback tunnel) and has no TLS
+  certificate: an operator types `http://192.168.x.y:18700` into the pairing
+  screen. Android 9+ blocks cleartext by default, and the earlier file allowed
+  only the literal loopback names, so pairing against a real LAN address failed
+  with "Cleartext HTTP traffic not permitted" — the message the operator sees on
+  the phone, with nothing in the server logs.
+
+  A `domain` element matches hostnames, so RFC1918 ranges cannot be expressed as
+  a pattern. Enumerating every /24 is absurd, and a per-build generated file
+  means the shipped APK hides a host that only exists on one developer's LAN.
+
+  So the decision here is explicit: this application talks to a self-hosted town
+  on a private network and cleartext is permitted for all hosts, in both debug
+  and release. The transport is not the trust boundary — a paired device
+  authenticates with its own credential and the owner's console uses a session
+  cookie, both over a network the operator controls. Anyone deploying the town
+  behind TLS should set `cleartextTrafficPermitted="false"` here; nothing in the
+  app depends on the policy staying open.
 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-
-    <domain-config cleartextTrafficPermitted="true">
-        <!-- loopback, for an on-device tunnel or proxy -->
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-        <!-- the emulator host loopback -->
-        <domain includeSubdomains="false">10.0.2.2</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

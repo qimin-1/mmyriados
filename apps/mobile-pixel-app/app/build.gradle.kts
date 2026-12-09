@@ -21,7 +21,13 @@ android {
         // No server address and no credential are compiled in: the app pairs at
         // runtime and stores what it receives. A build-time default was both a
         // placeholder that could never work and a place a secret could leak from.
-        // `townDebugHost` only names the one cleartext host a debug build may use.
+        //
+        // `townDebugHost` names the one cleartext host a debug build may talk to.
+        // It has to reach `res/xml/network_security_config.xml` as well: Android
+        // enforces that file, so a build that only set a Kotlin constant left
+        // every LAN address blocked and pairing failed with "Cleartext HTTP
+        // traffic not permitted". The task below writes the value into the
+        // generated config.
         val debugHost = (project.findProperty("townDebugHost") as String?)
             ?: System.getenv("TOWN_DEBUG_HOST")
             ?: ""

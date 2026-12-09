@@ -297,6 +297,22 @@ private fun PairingPanel(
             Text(error!!, color = Color(0xFFF87171))
         }
 
+        /*
+         * The button reports why it is inert.
+         *
+         * A disabled Compose button looks identical to one whose click handler
+         * never ran, and the pairing screen had no other signal: an operator
+         * could type a code the field silently rejected and the only feedback was
+         * nothing happening. Showing the two gate conditions makes the failure
+         * legible from the screen alone.
+         */
+        if (!busy && (serverUrl.isBlank() || code.length != 8)) {
+            Text(
+                "填写服务器地址与 8 位配对码后可配对（当前 ${code.length}/8）",
+                color = Color(0xFF94A3B8),
+            )
+        }
+
         Button(
             enabled = !busy && serverUrl.isNotBlank() && code.length == 8,
             onClick = {
