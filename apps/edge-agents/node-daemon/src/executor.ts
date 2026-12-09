@@ -18,8 +18,40 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-/** Directories `tail_file` may read from. */
+/**
+ * Directories `tail_file` may read from, per platform.
+ *
+ * A Windows host has no `/var/log`, so the Linux list confined `tail_file` to
+ * paths that do not exist — every read was refused for being out of bounds
+ * rather than for being absent.
+ */
+export function defaultAllowedRoots(platform: NodeJS.Platform = process.platform): string[] {
+  if (platform === 'win32') {
+    const roots = ['C:\\ProgramData', 'C:\\Windows\\Logs', os.tmpdir()];
+    const localAppData = process.env['LOCALAPPDATA'];
+    if (localAppData) roots.push(localAppData);
+    return roots;
+  }
+  return ['/var/log', '/opt/ai-town-os/data', '/tmp'];
+}
+
+/** Kept for callers that only ever ran on Linux. */
 export const DEFAULT_ALLOWED_ROOTS = ['/var/log', '/opt/ai-town-os/data', '/tmp'] as const;
+
+/** Which device type this host should pair as. */
+export function platformDeviceType(platform: NodeJS.Platform = process.platform): 'LINUX_DAEMON' | 'WIN_DAEMON' {
+  return platform === 'win32' ? 'WIN_DAEMON' : 'LINUX_DAEMON';
+}
+
+/** Human uptime, from Node's own counter so it never depends on a tool. */
+export function humanUptime(seconds: number): string {
+  const days = Math.floor(seconds / 86_400);
+  const hours = Math.floor((seconds % 86_400) / 3_600);
+  const minutes = Math.floor((seconds % 3_600) / 60);
+  if (days > 0) return `${String(days)}d ${String(hours)}h`;
+  if (hours > 0) return `${String(hours)}h ${String(minutes)}m`;
+  return `${String(minutes)}m`;
+}
 
 /** Hard ceiling on how much of a file one request may read. */
 const MAX_TAIL_LINES = 500;
@@ -46,6 +78,68 @@ export interface ExecuteResult {
   readonly output?: Record<string, unknown>;
   readonly error?: string;
   readonly exitCode: number;
+}
+
+
+/**
+ * The Windows capture script.
+ *
+ * It takes no parameters: no path, no coordinate, nothing from a caller. The PNG
+ * is written to stdout as base64 and decoded by `defaultCaptureScreen`, so no
+ * value has to be interpolated anywhere.
+ */
+const WIN_CAPTURE_SCRIPT = [
+  'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+  '$b = [System.Windows.Forms.SystemInformation]::VirtualScreen',
+  '$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height',
+  '$g = [System.Drawing.Graphics]::FromImage($bmp)',
+  '$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)',
+  '$ms = New-Object System.IO.MemoryStream',
+  '$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)',
+  '[Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))',
+  '$g.Dispose(); $bmp.Dispose(); $ms.Dispose()',
+].join('; ');
+
+/**
+ * Runs one capture tool whose image goes to stdout, and returns it as base64.
+ *
+ * `argv` is a literal written at the call site; this helper only decodes what
+ * comes back, so it is not a command builder.
+ */
+function runCapture(command: string, argv: readonly string[]): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      [...argv],
+      { timeout: 15_000, shell: false, windowsHide: true, maxBuffer: 48 * 1024 * 1024, encoding: 'buffer' },
+      (err, stdout) => {
+        if (err) {
+          resolve('');
+          return;
+        }
+        resolve(Buffer.isBuffer(stdout) ? stdout.toString('base64') : '');
+      },
+    );
+  });
+}
+
+/**
+ * The real screen backend: `grim` then `import` on Linux, PowerShell on Windows.
+ *
+ * Both tools are asked to write PNG to stdout. A host with neither returns null,
+ * which the executor reports as headless-with-reason rather than as an empty
+ * frame that looks like a black screen.
+ */
+export async function defaultCaptureScreen(): Promise<{ mime: string; data: string } | null> {
+  if (process.platform === 'win32') {
+    const data = await runCapture('powershell', ['-NoProfile', '-STA', '-Command', WIN_CAPTURE_SCRIPT]);
+    return data ? { mime: 'image/png', data } : null;
+  }
+  const grim = await runCapture('grim', ['-']);
+  if (grim) return { mime: 'image/png', data: grim };
+  const imp = await runCapture('import', ['-window', 'root', 'png:-']);
+  if (imp) return { mime: 'image/png', data: imp };
+  return null;
 }
 
 export interface ExecutorOptions {
@@ -91,7 +185,7 @@ export class NodeDaemonExecutor {
   private readonly roots: readonly string[];
 
   constructor(private readonly options: ExecutorOptions = {}) {
-    this.roots = options.allowedRoots ?? DEFAULT_ALLOWED_ROOTS;
+    this.roots = options.allowedRoots ?? defaultAllowedRoots();
   }
 
   /** Runs one whitelisted command. Never throws: failures come back as results. */
@@ -114,12 +208,18 @@ export class NodeDaemonExecutor {
     }
   }
 
+  /**
+   * One host snapshot, on any platform.
+   *
+   * Every number Node can answer portably (memory, uptime, cpu count) comes from
+   * Node. Only the two details Node cannot give — per-volume free space and a
+   * human uptime string — consult a platform tool, and a missing tool yields
+   * `null` for that field instead of failing the whole command.
+   */
   private async hostMetrics(): Promise<ExecuteResult> {
-    const [loadRes, memRes, diskRes] = await Promise.all([
-      runFile('uptime', ['-p']),
-      runFile('free', ['-b']),
-      runFile('df', ['-Pk', '/']),
-    ]);
+    const platform = process.platform;
+    const disk = await this.diskUsage(platform);
+    const uptimeSeconds = Math.round(os.uptime());
 
     return {
       ok: true,
@@ -127,17 +227,38 @@ export class NodeDaemonExecutor {
       output: {
         cpuCount: os.cpus().length,
         loadAverage: os.loadavg(),
-        uptimeSeconds: Math.round(os.uptime()),
-        uptimeHuman: loadRes.out.trim(),
+        // Windows always reports [0,0,0]; saying so is better than a fake zero.
+        loadAverageSupported: platform !== 'win32',
+        uptimeSeconds,
+        uptimeHuman: humanUptime(uptimeSeconds),
         totalMemBytes: os.totalmem(),
         freeMemBytes: os.freemem(),
-        memoryDetail: memRes.out.trim().slice(0, 2000),
-        diskDetail: diskRes.out.trim().slice(0, 1000),
-        platform: os.platform(),
+        diskFreeBytes: disk.freeBytes,
+        diskTotalBytes: disk.totalBytes,
+        diskDetail: disk.detail,
+        platform,
         release: os.release(),
         collectedAt: new Date().toISOString(),
       },
     };
+  }
+
+  /** Volume usage for the system drive; nulls when the host cannot say. */
+  private async diskUsage(
+    platform: NodeJS.Platform,
+  ): Promise<{ freeBytes: number | null; totalBytes: number | null; detail: string | null }> {
+    const target = platform === 'win32' ? `${process.env['SystemDrive'] ?? 'C:'}\\` : '/';
+    try {
+      // `statfs` answers on every platform Node 18.15+ supports, with no tool.
+      const stat = await fs.statfs(target);
+      return {
+        freeBytes: Number(stat.bavail) * Number(stat.bsize),
+        totalBytes: Number(stat.blocks) * Number(stat.bsize),
+        detail: null,
+      };
+    } catch {
+      return { freeBytes: null, totalBytes: null, detail: null };
+    }
   }
 
   private async tailFile(args: Record<string, unknown>): Promise<ExecuteResult> {
@@ -171,18 +292,21 @@ export class NodeDaemonExecutor {
     };
   }
 
+  /**
+   * A screen frame, or a diagnostic saying why there is none.
+   *
+   * The default collector is a real one: `grim`/`import` on Linux, PowerShell on
+   * Windows. `output.frame` is a base64 PNG the console can render directly.
+   */
   private async captureScreen(): Promise<ExecuteResult> {
     if (!this.options.captureScreen) {
-      // Headless: report why there is no picture instead of inventing one.
-      const stat = await fs.stat('/').catch(() => null);
       return {
         ok: true,
         exitCode: 0,
         output: {
           headless: true,
-          reason: 'no capture backend on this host',
+          reason: 'captureScreen was not wired into this executor',
           frame: null,
-          hostRoot: stat ? 'present' : 'unknown',
           collectedAt: new Date().toISOString(),
         },
       };
@@ -190,11 +314,23 @@ export class NodeDaemonExecutor {
 
     try {
       const frame = await this.options.captureScreen();
+      /*
+       * A null frame means a backend exists but this host has no screen, or
+       * none of the known tools is installed. Saying which one is the
+       * difference between "fix the wiring" and "this machine is a server".
+       */
+      const reason =
+        frame === null
+          ? process.platform === 'win32'
+            ? 'PowerShell 截屏返回空帧'
+            : '未找到可用截屏工具（grim / import 均失败），本机可能是无头服务器'
+          : undefined;
       return {
         ok: true,
         exitCode: 0,
         output: {
           headless: frame === null,
+          ...(reason !== undefined ? { reason } : {}),
           frame: frame === null ? null : { mime: frame.mime, data: frame.data },
           collectedAt: new Date().toISOString(),
         },
