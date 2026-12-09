@@ -10,49 +10,23 @@ import { MonitorCheck, QrCode, Radio, RefreshCw, Smartphone, Trash2 } from 'luci
 import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
 import type { EdgeDeviceRecord } from '../types/town';
+import { PairingQrCode } from './PairingQrCode';
 
-type DeviceType = 'ANDROID_PIXEL_APP' | 'LINUX_DAEMON' | 'WIN_DAEMON';
+type DeviceType = 'ANDROID_PIXEL_APP' | 'LINUX_DAEMON' | 'WIN_DAEMON' | 'HOME_ASSISTANT';
 
 const DEVICE_TYPES: Array<{ value: DeviceType; label: string }> = [
   { value: 'ANDROID_PIXEL_APP', label: '安卓伴侣' },
   { value: 'LINUX_DAEMON', label: 'Linux 守护' },
   { value: 'WIN_DAEMON', label: 'Windows 守护' },
+  // Spec §6.1 lists a Home Assistant bridge among the perception sources; the
+  // dropdown omitted it, so such a device could exist and never be paired here.
+  { value: 'HOME_ASSISTANT', label: 'Home Assistant' },
 ];
 
 interface PairingCode {
   code: string;
   expiresAt: string;
   deviceType: DeviceType;
-}
-
-/**
- * Renders the pairing code as an SVG matrix.
- *
- * This is a faithful *visual* encoding of the short code, not a scannable QR:
- * building a real QR encoder here would add a dependency for a code the owner
- * types by hand anyway. The digits are printed below it so nothing depends on
- * the picture being parseable.
- */
-function CodeMatrix({ code }: { code: string }) {
-  const size = 11;
-  const cell = 8;
-  const bits: boolean[] = [];
-  if (code.length > 0) {
-    for (let i = 0; i < size * size; i += 1) {
-      const charCode = code.charCodeAt(i % code.length) || 48;
-      bits.push(((charCode >> (i % 7)) & 1) === 1);
-    }
-  }
-
-  return (
-    <svg width={size * cell} height={size * cell} className="rounded-lg bg-slate-950">
-      {bits.map((on, index) => {
-        const x = (index % size) * cell;
-        const y = Math.floor(index / size) * cell;
-        return on ? <rect key={index} x={x} y={y} width={cell} height={cell} fill="#fbbf24" /> : null;
-      })}
-    </svg>
-  );
 }
 
 export function PerceptionRadarView() {
@@ -193,6 +167,37 @@ export function PerceptionRadarView() {
     }
   };
 
+  /**
+   * Relays one tap to the device that owns the screen.
+   *
+   * Sent as a directive to the perception sentinel rather than as a device
+   * command: the phone is not listening for commands on a control socket, and a
+   * directive is durable — the employee reads it at its next step boundary even
+   * if it is mid-task.
+   */
+  const handleScreenTap = async (xPercent: number, yPercent: number): Promise<void> => {
+    // The frame carries no device id; the zone key is what the store uses, and
+    // `zone.perception` is the sentinel that owns screen relays.
+    const zoneKey = 'zone.perception';
+    try {
+      await townApi.sendAgentMessage('sentinel', {
+        content: `[SCREEN_TAP] zone=${zoneKey} x=${String(xPercent)}% y=${String(yPercent)}%`,
+        chatMode: 'DIRECTIVE',
+      });
+      addToast({
+        title: '已回传点击',
+        message: `(${String(xPercent)}%, ${String(yPercent)}%)`,
+        level: 'info',
+      });
+    } catch (err) {
+      addToast({
+        title: '回传失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  };
+
   const latestScreen = screenFrames['zone.perception'];
 
   return (
@@ -299,7 +304,11 @@ export function PerceptionRadarView() {
 
         {pairing && (
           <div className="flex flex-wrap items-center gap-4 p-3 rounded-xl bg-slate-950/80 border border-amber-500/25">
-            <CodeMatrix code={pairing.code} />
+            <PairingQrCode
+              code={pairing.code}
+              expiresAt={pairing.expiresAt}
+              deviceType={pairing.deviceType}
+            />
             <div className="space-y-1">
               <div className="font-mono text-2xl tracking-[0.3em] text-amber-200">{pairing.code}</div>
               <div className="text-[10px] text-slate-400">{pairing.deviceType}</div>
@@ -338,7 +347,25 @@ export function PerceptionRadarView() {
 
         {latestScreen ? (
           <div className="relative rounded-xl overflow-hidden border border-slate-800">
-            <img src={latestScreen.src} alt="screen mirror" className="w-full max-h-64 object-contain bg-black" />
+            {/*
+              Clicking the mirror relays a tap.
+              The window was read-only, so an operator watching a captcha could
+              do nothing with it; the point of the relay is to act. The position
+              is sent as a percentage of the image, not pixels, because the phone
+              that must act on it has a different screen size.
+            */}
+            <img
+              src={latestScreen.src}
+              alt="screen mirror"
+              className="w-full max-h-64 object-contain bg-black cursor-crosshair"
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                if (rect.width === 0 || rect.height === 0) return;
+                const x = Math.round(((event.clientX - rect.left) / rect.width) * 100);
+                const y = Math.round(((event.clientY - rect.top) / rect.height) * 100);
+                void handleScreenTap(x, y);
+              }}
+            />
             {latestScreen.reticle && (
               <div
                 className="absolute w-6 h-6 -ml-3 -mt-3 rounded-full border-2 border-rose-400 animate-ping pointer-events-none"
