@@ -12,7 +12,8 @@ function TelemetryPanel() {
     totalTokensToday: number;
     activeAgents: number;
     totalTasks: number;
-    successRate: number;
+    /** Null when no task has settled yet: "100%" across zero tasks is not a fact. */
+    successRate: number | null;
     hourlySeries?: Array<{ hour: string; tokens: number }>;
   } | null>(null);
   const [activations, setActivations] = useState<ActivationLogRecord[]>([]);
@@ -25,13 +26,30 @@ function TelemetryPanel() {
   useEffect(() => {
     if (!chartRef.current) return;
     const chart = echarts.init(chartRef.current);
-    const series = overview?.hourlySeries ?? [
-      { hour: '09:00', tokens: 12400 },
-      { hour: '12:00', tokens: 24800 },
-      { hour: '14:30', tokens: 19200 },
-      { hour: '18:00', tokens: 31500 },
-      { hour: '21:00', tokens: 16800 },
-    ];
+    /*
+     * No fallback bars. The chart used to draw five invented hours whenever the
+     * server sent no series, which made an idle town look busy; the series is
+     * real now (hourly token sums from `agent_activation_logs`), and an empty
+     * series means "nothing happened yet" — which is what it should say.
+     */
+    const series = overview?.hourlySeries ?? [];
+    if (series.length === 0) {
+      chart.setOption({
+        backgroundColor: 'transparent',
+        title: {
+          text: '今日尚无激活记录',
+          left: 'center',
+          top: 'middle',
+          textStyle: { color: '#64748b', fontSize: 12, fontWeight: 'normal' },
+        },
+      });
+      const onResizeEmpty = () => chart.resize();
+      window.addEventListener('resize', onResizeEmpty);
+      return () => {
+        window.removeEventListener('resize', onResizeEmpty);
+        chart.dispose();
+      };
+    }
     chart.setOption({
       backgroundColor: 'transparent',
       tooltip: { trigger: 'axis' },
@@ -83,7 +101,9 @@ function TelemetryPanel() {
         <div className="p-3 rounded-2xl bg-slate-900/75 border border-emerald-500/30">
           <div className="text-slate-400">验货通过率</div>
           <div className="text-lg font-mono text-emerald-300 mt-1">
-            {Math.round((overview?.successRate ?? 1) * 100)}%
+            {overview?.successRate === null || overview === null
+              ? '—'
+              : `${String(Math.round(overview.successRate * 100))}%`}
           </div>
         </div>
       </div>
@@ -483,9 +503,30 @@ export function HudPanelsModal() {
   const header = titleMap[activeHudPanel] ?? { title: '控制台', icon: <Settings className="w-4 h-4" /> };
 
   return (
-    <div className="fixed inset-0 z-40 bg-slate-950/65 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="holo-glass rounded-3xl w-full max-w-4xl max-h-[86vh] flex flex-col overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800/90 flex items-center justify-between">
+    <div
+      /*
+       * A real dark scrim, not a step on the remapped slate ramp: the ramp is inverted for the
+       * light theme, so `bg-slate-900/35` would now be a white wash that bleaches the scene
+       * behind the card instead of dimming it.
+       */
+      className="fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-sm flex items-center justify-center p-4"
+      /*
+       * Clicking anywhere outside the card closes it, except on the settings panel, which the
+       * brief keeps on its close button alone: it holds the vault, the move and the approvals, and
+       * a stray tap beside it would drop whatever was half done there.
+       *
+       * The card stops the event itself, so a click that starts inside the card and ends on the
+       * backdrop — a text selection dragged past the edge, say — does not close it either.
+       */
+      onClick={() => {
+        if (activeHudPanel !== 'settings') setHudPanel('none');
+      }}
+    >
+      <div
+        className="holo-glass rounded-3xl w-full max-w-4xl max-h-[86vh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-3.5 border-b border-slate-700/70 flex items-center justify-between">
           <div className="flex items-center gap-2 font-semibold text-sm text-slate-100">
             {header.icon}
             <span>{header.title}</span>
@@ -493,7 +534,7 @@ export function HudPanelsModal() {
           <button
             type="button"
             onClick={() => setHudPanel('none')}
-            className="p-1.5 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+            className="p-1.5 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-slate-100 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>

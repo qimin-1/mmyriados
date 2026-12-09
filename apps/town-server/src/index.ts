@@ -395,6 +395,20 @@ async function main(): Promise<void> {
     },
   });
 
+  /*
+   * Console invocation of a zone's declared tools. The agent id is not a real
+   * employee: this path exists for the owner clicking a widget button, so the
+   * workspace is per-invocation and nothing is written to an agent's history.
+   */
+  ctx.invokeZoneTool = async ({ zoneId, toolName, args }) => {
+    const result = await dispatcher.execute({
+      toolName,
+      args,
+      agent: { agentId: 'owner', role: 'MAYOR', zoneId, taskId: 'console' },
+    });
+    return { content: result.content, productive: result.productive };
+  };
+
   const taskExecutor = new TaskExecutor({
     pool,
     dispatcher,

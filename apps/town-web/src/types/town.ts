@@ -186,6 +186,54 @@ export interface QuotaLedgerRecord {
   manual_topup_tokens: number;
 }
 
+export interface ArchiveEventRecord {
+  event_id: number;
+  event_category: string;
+  source_id: string;
+  is_untrusted_ext?: boolean;
+  summary_text: string;
+  occurred_at: string;
+}
+
+export interface ResidentHistoryPayload {
+  agentId: string;
+  activations: Array<{
+    activation_id: number;
+    wakeup_source: string;
+    zone_id: string;
+    task_id?: string | null;
+    status: string;
+    tokens: number;
+    duration_ms: number;
+    summary_text: string;
+    created_at: string;
+  }>;
+  dossiers: Array<{
+    dossier_id: string;
+    hierarchy_path: string;
+    level_depth: number;
+    title: string;
+    executive_summary: string;
+    created_at: string;
+  }>;
+  tasks: Array<{
+    task_id: string;
+    title: string;
+    status: string;
+    created_at: string;
+    completed_at: string | null;
+  }>;
+}
+
+export interface LibraryMemoryRecord {
+  memory_id: string;
+  namespace: string;
+  category: string;
+  content: string;
+  has_embedding: boolean;
+  created_at: string;
+}
+
 export interface PlaybookRecord {
   playbook_id: string;
   scope_zone_id: string;
@@ -200,17 +248,27 @@ export interface PlaybookRecord {
   updated_at: string;
 }
 
+/**
+ * One dossier node.
+ *
+ * `browseArchiveTree` serialises its camelCase records straight to JSON, while
+ * every other row in this file is a snake_case table row. The tree read
+ * `node.title` off an object that only had `title` in camelCase for its *id*
+ * fields — `dossierId`, `levelDepth`, `executiveSummary` — so titles and levels
+ * rendered empty. One interface, camelCase, matching what the route sends.
+ */
 export interface DossierNodeRecord {
-  dossier_id: string;
-  parent_dossier_id: string | null;
-  hierarchy_path: string;
-  level_depth: number;
-  dossier_type: string;
-  subject_ref_id?: string | null;
+  dossierId: string;
+  parentDossierId: string | null;
+  hierarchyPath: string;
+  levelDepth: number;
+  dossierType: string;
+  subjectRefId: string | null;
   title: string;
-  executive_summary: string;
-  linked_event_ids: number[];
-  created_at: string;
+  executiveSummary: string;
+  linkedEventIds: number[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface SkillRecord {

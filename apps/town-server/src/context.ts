@@ -76,6 +76,23 @@ export interface TownServerContext {
    * marked rows and the running request kept going until it finished.
    */
   abortAgent?: (agentId: string) => boolean;
+  /**
+   * Runs one declared tool for a zone on behalf of the console.
+   *
+   * `quick_action_buttons` widgets declare tools (a foundry zone's own
+   * `tools.map.json`, or a municipal zone's schema) and the console had no way
+   * to invoke one: the three buttons it drew were hardcoded lifecycle calls.
+   * The dispatcher lives in the entrypoint, so the context carries the entry
+   * point rather than a second registry — same arrangement as `abortAgent`.
+   *
+   * Destructive names are refused by the route, not here: an invocation has no
+   * task to attach an approval to, and a tool that deletes files needs one.
+   */
+  invokeZoneTool?: (input: {
+    zoneId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) => Promise<{ content: string; productive: boolean }>;
   readonly wsHub: TownWebSocketHub;
   internalProxy: InternalProxyHandle | null;
   readonly dataDir: string;

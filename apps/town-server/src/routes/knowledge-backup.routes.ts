@@ -160,6 +160,111 @@ export function registerKnowledgeBackupRoutes(
     return reply.code(201).send({ document: res.rows[0], safe: sanitized.safe, flags: sanitized.flags });
   });
 
+
+  /*
+   * Recent immutable events, for the archives waveform.
+   *
+   * The panel drew `Math.sin` bars and called it the event river: it never read
+   * `archive_events` at all, so a quiet town and a busy one looked identical.
+   * Only what the waveform needs — no payloads.
+   */
+  app.get('/api/archives/events', async (request) => {
+    const q = request.query as { limit?: string };
+    const limit = Math.max(1, Math.min(200, Number(q.limit ?? 60) || 60));
+    const res = await ctx.pool.query(
+      `SELECT event_id, event_category, source_id, is_untrusted_ext,
+              left(summary_text, 240) AS summary_text, occurred_at
+       FROM archive_events
+       ORDER BY occurred_at DESC, event_id DESC
+       LIMIT $1`,
+      [limit],
+    );
+    return { events: res.rows };
+  });
+
+  /*
+   * One resident's history: activations, dossiers and tasks.
+   *
+   * The roster in this panel listed names and nothing else — a "履历袋" that
+   * could not be opened. Everything here is a real query on that agent's own
+   * rows; nothing is synthesised when a section is empty.
+   */
+  app.get('/api/archives/resident/:agentId', async (request) => {
+    const { agentId } = request.params as { agentId: string };
+    const [activations, dossiers, tasks] = await Promise.all([
+      ctx.pool.query(
+        `SELECT activation_id, wakeup_source, zone_id, task_id, status,
+                prompt_tokens + thinking_tokens + output_tokens AS tokens,
+                duration_ms, left(summary_text, 200) AS summary_text, created_at
+         FROM agent_activation_logs
+         WHERE agent_id = $1
+         ORDER BY created_at DESC
+         LIMIT 20`,
+        [agentId],
+      ),
+      ctx.pool.query(
+        `SELECT dossier_id, hierarchy_path, level_depth, title,
+                left(executive_summary, 160) AS executive_summary, created_at
+         FROM archive_dossier_nodes
+         WHERE subject_ref_id = $1 OR hierarchy_path LIKE '%' || $1 || '%'
+         ORDER BY level_depth DESC, created_at DESC
+         LIMIT 20`,
+        [agentId],
+      ),
+      /*
+       * `tasks` records `created_at` and `completed_at`; there is no
+       * `updated_at`, so ordering by it made this whole endpoint 500. A task's
+       * most recent change is its completion when it has one, else its creation.
+       */
+      ctx.pool.query(
+        `SELECT task_id, title, status, created_at, completed_at
+         FROM tasks
+         WHERE assigned_agent_id = $1
+         ORDER BY COALESCE(completed_at, created_at) DESC
+         LIMIT 10`,
+        [agentId],
+      ),
+    ]);
+    return {
+      agentId,
+      activations: activations.rows,
+      dossiers: dossiers.rows,
+      tasks: tasks.rows,
+    };
+  });
+
+  /*
+   * Long-term memories, for the library nebula.
+   *
+   * The nebula only plotted `experience_playbooks`, so the memory table — the
+   * larger half of what the library is supposed to hold — was invisible. Bodies
+   * are truncated: the graph needs labels, not whole documents.
+   */
+  app.get('/api/library/memories', async (request) => {
+    const q = request.query as { limit?: string; namespace?: string };
+    const limit = Math.max(1, Math.min(300, Number(q.limit ?? 120) || 120));
+    const namespace = typeof q.namespace === 'string' && q.namespace ? q.namespace : null;
+    const res = namespace
+      ? await ctx.pool.query(
+          `SELECT memory_id, namespace, category, left(content, 400) AS content,
+                  (embedding IS NOT NULL) AS has_embedding, created_at
+           FROM memories
+           WHERE namespace = $1
+           ORDER BY created_at DESC
+           LIMIT $2`,
+          [namespace, limit],
+        )
+      : await ctx.pool.query(
+          `SELECT memory_id, namespace, category, left(content, 400) AS content,
+                  (embedding IS NOT NULL) AS has_embedding, created_at
+           FROM memories
+           ORDER BY created_at DESC
+           LIMIT $1`,
+          [limit],
+        );
+    return { memories: res.rows };
+  });
+
   // Skills Arsenal
   app.get('/api/skills', async () => {
     const res = await ctx.pool.query(`SELECT * FROM skills_arsenal ORDER BY created_at DESC`);
@@ -358,12 +463,38 @@ export function registerKnowledgeBackupRoutes(
   app.get('/api/telemetry/overview', async () => {
     const ownerTz = await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai');
     const ledgerDate = getOwnerDateString(ownerTz);
-    const [zonesRes, agentsRes, approvalsRes, ledgersRes] = await Promise.all([
+    /*
+     * The war report used to be assembled on the client from fields the server
+     * never sent: `totalTasks` and `successRate` fell back to 0 and 100%, and the
+     * hourly chart fell back to five hardcoded bars. Those numbers are computed
+     * here now, from the rows that actually record them.
+     */
+    const [zonesRes, agentsRes, approvalsRes, ledgersRes, tasksRes, hourlyRes] = await Promise.all([
       ctx.pool.query(`SELECT runtime_status, COUNT(*)::int AS count FROM zones GROUP BY runtime_status`),
       ctx.pool.query(`SELECT lifecycle_state, COUNT(*)::int AS count FROM agents GROUP BY lifecycle_state`),
       ctx.pool.query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM approval_requests WHERE status = 'PENDING'`),
       ctx.pool.query(`SELECT * FROM quota_ledgers WHERE ledger_date = $1`, [ledgerDate]),
+      ctx.pool.query<{ total: number; completed: number; settled: number }>(
+        `SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS completed,
+                COUNT(*) FILTER (WHERE status IN ('COMPLETED', 'FAILED_ESCALATED', 'REJECTED_REWORK'))::int AS settled
+         FROM tasks`,
+      ),
+      ctx.pool.query<{ hour: string; tokens: number }>(
+        `SELECT to_char(date_trunc('hour', created_at AT TIME ZONE $1), 'HH24:00') AS hour,
+                SUM(prompt_tokens + thinking_tokens + output_tokens)::int AS tokens
+         FROM agent_activation_logs
+         WHERE (created_at AT TIME ZONE $1)::date = $2::date
+         GROUP BY 1
+         ORDER BY 1`,
+        [ownerTz, ledgerDate],
+      ),
     ]);
+    const taskCounts = tasksRes.rows[0] ?? { total: 0, completed: 0, settled: 0 };
+    const totalTokensToday = ledgersRes.rows.reduce(
+      (sum, row) => sum + Number((row as { consumed_tokens?: unknown }).consumed_tokens ?? 0),
+      0,
+    );
     return {
       ledgerDate,
       awakeProcessCount: ctx.supervisor.getAwakeZones().length,
@@ -371,6 +502,18 @@ export function registerKnowledgeBackupRoutes(
       agentsByState: agentsRes.rows,
       pendingApprovals: Number(approvalsRes.rows[0]?.c ?? '0'),
       quotaLedgers: ledgersRes.rows,
+      totalTokensToday,
+      totalTasks: Number(taskCounts.total ?? 0),
+      /**
+       * Null — not 1 — when nothing has settled yet: an honest "no data" the
+       * panel can render as `—`, because "100% pass rate" on zero tasks is a
+       * claim nobody made.
+       */
+      successRate:
+        Number(taskCounts.settled ?? 0) > 0
+          ? Number(taskCounts.completed ?? 0) / Number(taskCounts.settled ?? 1)
+          : null,
+      hourlySeries: hourlyRes.rows,
     };
   });
 

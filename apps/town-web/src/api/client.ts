@@ -6,12 +6,10 @@ import type {
   ApiModelRecord,
   ApprovalRecord,
   BootstrapStatus,
-  DossierNodeRecord,
   HostDoctorReport,
   HostDoctorToolStatus,
   NexusEdgeRecord,
   NexusNodeRecord,
-  PlaybookRecord,
   QuotaLedgerRecord,
   SkillRecord,
   TownAgent,
@@ -147,6 +145,34 @@ export const townApi = {
     requestJson<{ ok: boolean }>(`/api/zones/${encodeURIComponent(zoneId)}/restart`, { method: 'POST' }),
   deleteZone: (zoneId: string) =>
     requestJson<{ ok: boolean }>(`/api/zones/${encodeURIComponent(zoneId)}`, { method: 'DELETE' }),
+  /**
+   * Runs a tool the zone declares (`quick_action_buttons` widgets name one).
+   *
+   * The route refuses an undeclared name and refuses a destructive tool, so the
+   * caller does not have to know either rule; it only has to show the refusal.
+   */
+  invokeZoneTool: (zoneId: string, tool: string, args?: Record<string, unknown>) =>
+    requestJson<{ ok: boolean; content: string; productive: boolean }>(
+      `/api/zones/${encodeURIComponent(zoneId)}/invoke-tool`,
+      { method: 'POST', body: JSON.stringify({ tool, args: args ?? {} }) },
+    ),
+  /**
+   * POSTs to a path a zone's own UI schema named.
+   *
+   * The path comes from data, not from code, so it is checked here: only a
+   * same-origin `/api/` path is accepted. A widget is configuration, and letting
+   * configuration choose the request destination would let any zone author point
+   * the owner's authenticated session at another host.
+   */
+  postZoneEndpoint: (path: string, body: Record<string, unknown>) => {
+    if (!path.startsWith('/api/')) {
+      return Promise.reject(new Error(`拒绝非本机 API 路径：${path}`));
+    }
+    return requestJson<Record<string, unknown>>(path, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
 
   foundryWish: (wish: string, displayName?: string) =>
     requestJson<{ ok: boolean; taskId?: string; message?: string }>('/api/foundry/wish', {
@@ -423,19 +449,6 @@ export const townApi = {
   completeScreenHandoff: (taskId: string) =>
     requestJson<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/screen-handoff-done`, { method: 'POST' }),
 
-  getArchivesTree: (parentId?: string | null) => {
-    const qs = parentId ? `?parent_id=${encodeURIComponent(parentId)}` : '';
-    return requestJson<{ nodes: DossierNodeRecord[] }>(`/api/archives/tree${qs}`);
-  },
-  getPlaybooks: () => requestJson<{ playbooks: PlaybookRecord[] }>('/api/library/playbooks'),
-  patchPlaybook: (id: string, body: Record<string, unknown>) =>
-    requestJson<{ playbook: PlaybookRecord }>(`/api/library/playbooks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
-  uploadLibraryDoc: (body: { title: string; content: string; scopeZoneId?: string }) =>
-    requestJson<{ ok: boolean }>('/api/library/docs/upload', { method: 'POST', body: JSON.stringify(body) }),
-
   getSkills: () => requestJson<{ skills: SkillRecord[] }>('/api/skills'),
   importSkill: (body: { repoUrl: string; displayName?: string }) =>
     requestJson<{ skill: SkillRecord }>('/api/skills', { method: 'POST', body: JSON.stringify(body) }),
@@ -660,7 +673,11 @@ export const townApi = {
       totalTokensToday,
       activeAgents,
       totalTasks: Number(raw.totalTasks ?? 0),
-      successRate: Number(raw.successRate ?? 1),
+      // Null passes through: the server omits a rate when nothing has settled.
+      successRate:
+        raw.successRate === null || raw.successRate === undefined
+          ? null
+          : Number(raw.successRate),
       hourlySeries: Array.isArray(raw.hourlySeries)
         ? (raw.hourlySeries as Array<{ hour: string; tokens: number }>)
         : undefined,

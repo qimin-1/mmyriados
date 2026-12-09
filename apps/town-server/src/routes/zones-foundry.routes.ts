@@ -2,6 +2,9 @@ import { AutonomyModeSchema } from '@ai-town/shared-types';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
+import { isDestructiveTool } from '../services/delete-intent.js';
+import { isMunicipalTool } from '../services/municipal-tool-executor.js';
+import { readZoneToolsMap } from '../services/zone-tools-map.js';
 
 const PatchZoneSchema = z.object({
   display_name: z.string().min(1).max(128).optional(),
@@ -97,6 +100,68 @@ export function registerZonesFoundryRoutes(
       return reply.code(404).send({ error: 'NOT_FOUND', message: `Zone ${id} not found` });
     }
     return { zone: res.rows[0] };
+  });
+
+  /*
+   * Runs one tool a zone actually declares.
+   *
+   * `quick_action_buttons` widgets name a tool and the console drew three
+   * hardcoded lifecycle buttons instead, so a foundry zone's own actions were
+   * unreachable from the UI that advertises them. The declaration is checked
+   * first: a zone id is not permission to run arbitrary tools in its name.
+   */
+  app.post('/api/zones/:id/invoke-tool', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z
+      .object({ tool: z.string().trim().min(1).max(96), args: z.record(z.string(), z.unknown()).optional() })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+    const zoneRes = await ctx.pool.query<{ ui_schema_json: unknown }>(
+      'SELECT ui_schema_json FROM zones WHERE zone_id = $1',
+      [id],
+    );
+    if (zoneRes.rowCount === 0) return reply.code(404).send({ error: 'NOT_FOUND' });
+
+    const declared = new Set<string>();
+    const schema = zoneRes.rows[0]?.ui_schema_json as { tools?: Array<{ name?: unknown }> } | null;
+    for (const tool of schema?.tools ?? []) {
+      if (typeof tool.name === 'string') declared.add(tool.name);
+    }
+    for (const tool of (await readZoneToolsMap(ctx.dataDir, id)).tools) {
+      declared.add(tool.function.name);
+    }
+    if (isMunicipalTool(parsed.data.tool)) declared.add(parsed.data.tool);
+
+    if (!declared.has(parsed.data.tool)) {
+      return reply.code(400).send({
+        error: 'UNKNOWN_TOOL',
+        message: `zone ${id} does not declare tool ${parsed.data.tool}`,
+        declared: [...declared],
+      });
+    }
+    /*
+     * A console invocation has no task, so there is nowhere for the external
+     * delete gate to park an approval. Refusing is the safe direction and says
+     * so; the same tool still works from an agent task, where approvals exist.
+     */
+    if (isDestructiveTool(parsed.data.tool, parsed.data.args ?? {})) {
+      reply.code(409);
+      return {
+        error: 'NEEDS_TASK',
+        message: 'destructive tools need a task so the deletion can be approved; run it from an agent task',
+      };
+    }
+    if (!ctx.invokeZoneTool) {
+      return reply.code(503).send({ error: 'DISPATCHER_UNAVAILABLE' });
+    }
+    const result = await ctx.invokeZoneTool({
+      zoneId: id,
+      toolName: parsed.data.tool,
+      args: parsed.data.args ?? {},
+    });
+    return { ok: true, ...result };
   });
 
   app.post('/api/zones/:id/pause', async (request, reply) => {
