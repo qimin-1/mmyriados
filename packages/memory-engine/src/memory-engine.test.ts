@@ -391,4 +391,67 @@ describe('MemoryEngine PG integration (ai_town_os_test)', () => {
     expect(activeEdges).toHaveLength(1);
     expect(activeEdges[0]!.objectEntity).toBe('deepseek-reasoner');
   });
+
+  /**
+   * The extractor writes edges itself, in the same transaction as the facts.
+   *
+   * Before this, `TemporalEntityEdgeService` had no caller at all: the service
+   * and the table were complete but nothing ever produced an edge, so the town
+   * could not record that a relationship changed. The claim that matters is not
+   * "the service works" (tested above) but "a settle actually mints edges".
+   */
+  it('mints entity edges from the same extraction that writes facts, and retires the superseded one', async () => {
+    let round = 0;
+    const llm: LlmCallPort = {
+      callStructured: async () => {
+        round += 1;
+        return {
+          rawText: JSON.stringify({
+            operations: [
+              {
+                op: 'ADD',
+                category: 'relationship',
+                content: round === 1 ? '主人用 A 型号打印机' : '主人换成了 B 型号打印机',
+              },
+            ],
+            entityEdges: [
+              {
+                subjectEntity: 'owner',
+                predicate: 'uses_printer',
+                objectEntity: round === 1 ? 'A 型号' : 'B 型号',
+              },
+            ],
+          }),
+        };
+      },
+    };
+
+    const extractor = new NativeFactExtractor({ llm, pool: scopedPool });
+    const first = await extractor.extractAndApply({
+      namespace: 'mem:mayor:global',
+      conversationExcerpt: '主人说用 A 型号打印机。',
+    });
+    expect(first.applied.edgesUpserted).toBe(1);
+
+    const second = await extractor.extractAndApply({
+      namespace: 'mem:mayor:global',
+      conversationExcerpt: '主人换了 B 型号打印机。',
+    });
+    expect(second.applied.edgesUpserted).toBe(1);
+
+    // Exactly one live edge, and it is the new one.
+    const live = await scopedPool.query(
+      "SELECT object_entity FROM memory_entity_edges WHERE namespace = 'mem:mayor:global' AND subject_entity = 'owner' AND predicate = 'uses_printer' AND invalidated_at IS NULL",
+    );
+    expect(live.rows).toHaveLength(1);
+    expect(String(live.rows[0]!['object_entity'])).toBe('B 型号');
+
+    // The old edge survives with an invalidation stamp: that is the bi-temporal
+    // record the spec asks for, and deleting it would erase the history.
+    const retired = await scopedPool.query(
+      "SELECT object_entity FROM memory_entity_edges WHERE namespace = 'mem:mayor:global' AND subject_entity = 'owner' AND predicate = 'uses_printer' AND invalidated_at IS NOT NULL",
+    );
+    expect(retired.rows).toHaveLength(1);
+    expect(String(retired.rows[0]!['object_entity'])).toBe('A 型号');
+  });
 });

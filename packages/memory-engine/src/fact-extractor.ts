@@ -40,11 +40,28 @@ export const FactOperationSchema = z
     }
   });
 
+/**
+ * One bi-temporal relationship the conversation established.
+ *
+ * `predicate` is the relationship name (`owns`, `works_on`, `prefers`); the
+ * triple is what makes a later contradiction detectable — a new edge for the
+ * same (subject, predicate) invalidates the old one in the same transaction.
+ * Kept optional in the response so a model that emits only operations still
+ * parses; the writer simply records nothing.
+ */
+export const EntityEdgeSchema = z.object({
+  subjectEntity: z.string().min(1).max(128),
+  predicate: z.string().min(1).max(64),
+  objectEntity: z.string().min(1).max(512),
+});
+
 export const FactExtractionResultSchema = z.object({
   operations: z.array(FactOperationSchema),
+  entityEdges: z.array(EntityEdgeSchema).max(20).optional(),
 });
 
 export type FactOperation = z.infer<typeof FactOperationSchema>;
+export type ExtractedEntityEdge = z.infer<typeof EntityEdgeSchema>;
 export type FactExtractionResult = z.infer<typeof FactExtractionResultSchema>;
 
 function stripMarkdownJsonFence(raw: string): string {
@@ -81,7 +98,14 @@ export interface ExtractAndApplyInput {
 
 export interface ExtractAndApplyResult {
   readonly operations: readonly FactOperation[];
-  readonly applied: { added: number; updated: number; deleted: number; noop: number };
+  readonly applied: {
+    added: number;
+    updated: number;
+    deleted: number;
+    noop: number;
+    /** Relationship edges written, after invalidating any superseded edge. */
+    edgesUpserted: number;
+  };
 }
 
 /**
@@ -117,7 +141,8 @@ export class NativeFactExtractor {
       .join('\n');
 
     const systemPrompt =
-      'Extract durable facts as strict JSON matching {"operations":[{"op":"ADD|UPDATE|DELETE|NOOP","targetMemoryId":"optional-uuid","category":"string","content":"string"}]}. Return JSON only.';
+      'Extract durable facts as strict JSON matching {"operations":[{"op":"ADD|UPDATE|DELETE|NOOP","targetMemoryId":"optional-uuid","category":"string","content":"string"}],"entityEdges":[{"subjectEntity":"string","predicate":"string","objectEntity":"string"}]}. ' +
+      'entityEdges captures durable relationships stated in the excerpt (who owns/uses/prefers what), one row per relationship; omit when none. Return JSON only.';
     const userPrompt = [
       `Namespace: ${input.namespace}`,
       existingList ? `Existing memories:\n${existingList}` : 'Existing memories: (none)',
@@ -127,7 +152,7 @@ export class NativeFactExtractor {
     const llmRes = await this.llm.callStructured({ systemPrompt, userPrompt });
     const validated = this.parseResponse(llmRes.rawText);
 
-    const applied = { added: 0, updated: 0, deleted: 0, noop: 0 };
+    const applied = { added: 0, updated: 0, deleted: 0, noop: 0, edgesUpserted: 0 };
     const client = await this.pool.connect();
 
     try {
@@ -220,6 +245,40 @@ export class NativeFactExtractor {
           );
           if ((res.rowCount ?? 0) > 0) applied.deleted += 1;
         }
+      }
+
+      /*
+       * Relationship edges, in the same transaction as the facts.
+       *
+       * Table 21 existed with no writer: `TemporalEntityEdgeService` was
+       * complete and nothing ever called it, so `memory_entity_edges` stayed at
+       * zero rows and the town had no way to notice that a new statement
+       * contradicted an old one. The spec's rule is that a new edge for the same
+       * (namespace, subject, predicate) marks the old one invalidated in the
+       * same breath — otherwise retrieval returns both truths at once.
+       */
+      for (const edge of validated.entityEdges ?? []) {
+        await client.query(
+          `UPDATE memory_entity_edges
+           SET invalidated_at = NOW()
+           WHERE namespace = $1 AND subject_entity = $2 AND predicate = $3
+             AND invalidated_at IS NULL`,
+          [input.namespace, edge.subjectEntity, edge.predicate],
+        );
+        await client.query(
+          `INSERT INTO memory_entity_edges (namespace, subject_entity, predicate, object_entity, source_ref)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [
+            input.namespace,
+            edge.subjectEntity,
+            edge.predicate,
+            edge.objectEntity,
+            typeof input.metadata?.['sourceRef'] === 'string'
+              ? String(input.metadata['sourceRef'])
+              : null,
+          ],
+        );
+        applied.edgesUpserted += 1;
       }
 
       await client.query('COMMIT');

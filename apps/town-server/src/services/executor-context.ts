@@ -168,9 +168,20 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
   }
 
   const memories = await recallMemories(input);
+  const edges = await recallEntityEdges(input);
   const messages = [...assembled.systemPromptMessages];
   if (memories.length > 0) {
     messages.push(['[LONG_TERM_MEMORY]', ...memories].join('\n'));
+  }
+  /*
+   * Established relationships, stated as active facts.
+   *
+   * Without this block table 21 was write-only: the extractor recorded that
+   * "owner — prefers → concise reports" and no later hop could ever see it, so
+   * the town kept re-deriving preferences it already knew.
+   */
+  if (edges.length > 0) {
+    messages.push(['[KNOWN_RELATIONSHIPS]', ...edges.map((e) => `- ${e}`)].join('\n'));
   }
 
   return {
@@ -217,6 +228,26 @@ async function recallMemories(input: ContextInput): Promise<string[]> {
   }
 
   return lines.slice(0, MEMORY_RECALL_LIMIT * 2);
+}
+
+/**
+ * Pulls the agent's own active relationship edges, newest first.
+ *
+ * These are the durable "who owns / uses / prefers what" statements extracted
+ * when a task settled. They go into slot 6 as a compact list: a future step
+ * needs them to avoid contradicting an established fact, and until now nothing
+ * read table 21 at all.
+ */
+async function recallEntityEdges(input: ContextInput): Promise<string[]> {
+  const namespace = memoryNamespaceFor(input.agentId, input.role, input.zoneId);
+  const res = await input.pool
+    .query<{ subject_entity: string; predicate: string; object_entity: string }>(
+      'SELECT subject_entity, predicate, object_entity FROM memory_entity_edges WHERE namespace = $1 AND invalidated_at IS NULL ORDER BY valid_from DESC LIMIT 12',
+      [namespace],
+    )
+    .catch(() => null);
+  if (!res) return [];
+  return res.rows.map((r) => `${r.subject_entity} — ${r.predicate} → ${r.object_entity}`);
 }
 
 /** Reads the role master prompt from the templates table, with a fallback. */
