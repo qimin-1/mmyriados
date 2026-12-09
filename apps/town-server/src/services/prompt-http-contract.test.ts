@@ -17,7 +17,8 @@ import { describe, expect, it } from 'vitest';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../../..');
 const SERVER_ROUTES = path.join(REPO_ROOT, 'apps/town-server/src/routes/agents-chat.routes.ts');
-const CONSOLE_CLIENT = path.join(REPO_ROOT, 'apps/town-web/src/api/client.ts');
+/** The prompt calls live in their own module so `client.ts` stays under 800 lines. */
+const CONSOLE_PROMPT_API = path.join(REPO_ROOT, 'apps/town-web/src/api/prompt-api.ts');
 const CONSOLE_MODAL = path.join(REPO_ROOT, 'apps/town-web/src/inspector/AgentChatModal.tsx');
 
 /** Drops comments so the prose that explains the old bug is not scanned. */
@@ -41,8 +42,10 @@ describe('prompt template HTTP contract', () => {
   });
 
   it('the console client declares the same envelope', async () => {
-    const source = stripComments(await readFile(CONSOLE_CLIENT, 'utf8'));
-    expect(source).toContain('requestJson<{\n      prompt: {');
+    const source = stripComments(await readFile(CONSOLE_PROMPT_API, 'utf8'));
+    // GET and PUT both declare `{ prompt: ... }`.
+    expect(source).toContain('requestJson<{ prompt: PromptRow }>');
+    expect(source).toContain('requestJson<{ prompt:');
     expect(source).not.toMatch(/requestJson<\{ template_key: string;/);
   });
 

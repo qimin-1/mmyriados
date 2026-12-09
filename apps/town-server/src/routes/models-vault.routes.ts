@@ -10,6 +10,34 @@ import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
 import { clearModelBindings } from '../services/model-fallback.js';
 import { registerModelNode, trySyncEndpointCascade } from '../services/vault-nexus-cascade.js';
+import { reindexEmbeddingsAfterModelChange } from '../services/embedding-reindex.js';
+
+/**
+ * Re-indexes embeddings after a model write, without failing the request.
+ *
+ * Every write that can change which EMBEDDING model is active has to reach this:
+ * the halfvec index is built for one width, and a change that is not followed by
+ * a rebuild leaves retrieval on a sequential scan with no error anywhere.
+ */
+async function reindexQuietly(ctx: TownServerContext): Promise<void> {
+  try {
+    await reindexEmbeddingsAfterModelChange({
+      pool: ctx.pool,
+      embed: async (texts) => {
+        const out: Array<readonly number[] | null> = [];
+        for (const text of texts) {
+          out.push(await ctx.embedQuery(text).catch(() => null));
+        }
+        return out;
+      },
+      ...(ctx.wsHub ? { publishAlert: (kind: string, frame: Record<string, unknown>) => ctx.wsHub.publishAlert(kind, frame) } : {}),
+      systemConfigs: ctx.configStore,
+    });
+  } catch {
+    // Reported through the alert stream inside the service; a model write that
+    // already committed must not be turned into a failure here.
+  }
+}
 
 const CreateEndpointSchema = z.object({
   endpoint_id: z.string().min(1).max(64),
@@ -415,6 +443,8 @@ export function registerModelsVaultRoutes(
         { pool: ctx.pool, nexus: ctx.nexus },
         { endpointId: model.endpoint_id, modelId: model.model_id },
       ).catch(() => undefined);
+      // A new EMBEDDING model can change the active width.
+      await reindexQuietly(ctx);
       return reply.code(201).send({ model });
     } catch (err) {
       if (isUniqueViolation(err)) {
@@ -444,6 +474,9 @@ export function registerModelsVaultRoutes(
     if (!model) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: `Model ${id} not found` });
     }
+    // Enabling/disabling or changing the declared dimension moves the active
+    // width, so the index and the vectors follow in the same request.
+    await reindexQuietly(ctx);
     return fallback ? { model, fallback } : { model };
   });
 
@@ -456,6 +489,9 @@ export function registerModelsVaultRoutes(
     if (!deleted) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: `Model ${id} not found` });
     }
+    // Deleting the active EMBEDDING model leaves no model at the old width; the
+    // index is rebuilt for whatever is left (or reported as having none).
+    await reindexQuietly(ctx);
     return { ok: true, modelId: id, fallback };
   });
 

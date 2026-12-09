@@ -19,69 +19,10 @@ import type {
   TownZone,
 } from '../types/town';
 import type { WeatherReport } from '../world/worldTypes';
+import { requestJson } from './request';
+import { promptApi } from './prompt-api';
 
-export class ApiError extends Error {
-  readonly status: number;
-  readonly healActionId?: string;
-  /**
-   * Seconds the caller must wait, taken from the `Retry-After` header.
-   *
-   * Both rate-limiting layers send it (nginx's 429 and the application's), and
-   * without it the login screen can only say "too many attempts" with no
-   * indication of when trying again will work.
-   */
-  readonly retryAfterSec?: number;
-
-  constructor(status: number, message: string, healActionId?: string, retryAfterSec?: number) {
-    super(message);
-    this.name = 'ApiError';
-    this.status = status;
-    this.healActionId = healActionId;
-    this.retryAfterSec = retryAfterSec;
-  }
-}
-
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers ?? {});
-  if (init?.body !== undefined && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  const response = await fetch(path, {
-    credentials: 'include',
-    ...init,
-    headers,
-  });
-
-  const text = await response.text();
-  let parsed: Record<string, unknown> = {};
-  if (text.trim().length > 0) {
-    try {
-      parsed = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      parsed = { message: text };
-    }
-  }
-
-  if (!response.ok) {
-    const msg =
-      (typeof parsed.message === 'string' && parsed.message) ||
-      (typeof parsed.error === 'string' && parsed.error) ||
-      `请求失败 (${response.status})`;
-    const healId = typeof parsed.healActionId === 'string' ? parsed.healActionId : undefined;
-    // `Retry-After` is either delta-seconds or an HTTP date; only the numeric
-    // form is produced by either limiter here, and anything else is ignored
-    // rather than guessed at.
-    const retryHeader = response.headers.get('retry-after');
-    const retrySeconds = retryHeader === null ? undefined : Number(retryHeader);
-    const retryAfterSec =
-      retrySeconds !== undefined && Number.isFinite(retrySeconds) && retrySeconds > 0
-        ? Math.ceil(retrySeconds)
-        : undefined;
-    throw new ApiError(response.status, msg, healId, retryAfterSec);
-  }
-
-  return parsed as unknown as T;
-}
+export { ApiError, requestJson } from './request';
 
 export const townApi = {
   health: () => requestJson<{ ok: boolean }>('/api/health'),
@@ -288,35 +229,9 @@ export const townApi = {
   abortAgent: (agentId: string) =>
     requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/abort`, { method: 'POST' }),
 
-  /*
-   * GET and PUT both answer `{ prompt: row }`; the row is what carries
-   * `active_prompt_text` / `factory_default_text`. The declaration here used to
-   * be the flat row, so the inspector read `res.active_prompt_text` off the
-   * envelope and always got `undefined` — the prompt tab rendered an empty
-   * textarea and a save of that empty text would have wiped the template.
-   */
-  getPrompt: (key: string) =>
-    requestJson<{
-      prompt: {
-        template_key: string;
-        active_prompt_text: string;
-        factory_default_text: string;
-        version_num: number;
-      };
-    }>(`/api/prompts/${encodeURIComponent(key)}`),
-  updatePrompt: (key: string, activePromptText: string) =>
-    requestJson<{ prompt: { active_prompt_text: string } }>(
-      `/api/prompts/${encodeURIComponent(key)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ activePromptText }),
-      },
-    ),
-  resetPrompt: (key: string) =>
-    requestJson<{ ok: boolean; prompt: { active_prompt_text: string } }>(
-      `/api/prompts/${encodeURIComponent(key)}/reset`,
-      { method: 'POST' },
-    ),
+  getPrompt: promptApi.getPrompt,
+  updatePrompt: promptApi.updatePrompt,
+  resetPrompt: promptApi.resetPrompt,
 
   getEndpoints: () => requestJson<{ endpoints: ApiEndpointRecord[] }>('/api/endpoints'),
   createEndpoint: async (body: {
