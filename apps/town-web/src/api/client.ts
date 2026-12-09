@@ -295,6 +295,39 @@ export const townApi = {
     }),
   unbanEndpoint: (endpointId: string) =>
     requestJson<{ ok: boolean }>(`/api/endpoints/${encodeURIComponent(endpointId)}/unban`, { method: 'POST' }),
+  /** Edits the knobs the vault panel exposes; the route existed with no caller. */
+  updateEndpoint: (
+    endpointId: string,
+    body: {
+      display_name?: string;
+      base_url?: string;
+      max_concurrency?: number;
+      stagger_jitter_ms?: number;
+      daily_virtual_quota?: number;
+      enabled?: boolean;
+    },
+  ) =>
+    requestJson<{ endpoint: ApiEndpointRecord }>(
+      `/api/endpoints/${encodeURIComponent(endpointId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
+  /**
+   * Imports several models in one call; per-model outcomes come back so the
+   * dialog can show which ones already existed.
+   */
+  batchCreateModels: (
+    endpointId: string,
+    models: ReadonlyArray<{ modelName: string; displayName?: string; contextLimit?: number }>,
+  ) =>
+    requestJson<{
+      results: Array<{ modelName: string; modelId: string; ok: boolean; error?: string }>;
+    }>('/api/models/batch', {
+      method: 'POST',
+      body: JSON.stringify({ endpointId, models }),
+    }),
   deleteEndpoint: (endpointId: string) =>
     requestJson<{ ok: boolean }>(`/api/endpoints/${encodeURIComponent(endpointId)}`, { method: 'DELETE' }),
   cloneEndpoint: (sourceId: string, body: { endpointId: string; displayName: string }) =>
@@ -332,11 +365,23 @@ export const townApi = {
       `/api/models/${encodeURIComponent(modelId)}/probe`,
       { method: 'POST' },
     ),
+  /**
+   * One live call through the router, for the inline test bubble.
+   *
+   * The route answers the router's own `ChatCompletionResponse` — `message.content`
+   * plus `latencyMs` and `usage.totalTokens` — not a `{reply}` envelope. Declaring
+   * the envelope made the bubble render "(空响应)" against a model that had
+   * actually replied.
+   */
   testChatModel: (modelId: string, prompt?: string) =>
-    requestJson<{ ok: boolean; reply?: string; latencyMs?: number }>(
-      `/api/models/${encodeURIComponent(modelId)}/test-chat`,
-      { method: 'POST', body: JSON.stringify({ prompt: prompt ?? '你好，请回复 OK' }) },
-    ),
+    requestJson<{
+      message?: { content?: string | null };
+      latencyMs?: number;
+      usage?: { totalTokens?: number };
+    }>(`/api/models/${encodeURIComponent(modelId)}/test-chat`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt: prompt ?? '你好，请回复 OK' }),
+    }),
 
   getQuotaLedgers: () => requestJson<{ ledgers: QuotaLedgerRecord[] }>('/api/quota/ledgers'),
   topupQuota: (body: { scopeType: string; scopeId: string; tokens: number }) =>

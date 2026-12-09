@@ -3,6 +3,9 @@ import * as echarts from 'echarts';
 import type { ProtocolType, ThinkingGear } from '@ai-town/shared-types';
 import { Copy, Cpu, Gauge, Plus, RefreshCw, Zap } from 'lucide-react';
 import { townApi } from '../api/client';
+import { EndpointControls } from './EndpointControls';
+import { ModelImportDialog } from './ModelImportDialog';
+import { ModelTestBubble } from './ModelTestBubble';
 import { useTownStore } from '../store/townStore';
 import type { ApiEndpointRecord, ApiModelRecord } from '../types/town';
 
@@ -30,6 +33,14 @@ export function VaultReactorView() {
   const [newModelName, setNewModelName] = useState('');
   const [newModelKind, setNewModelKind] = useState<'CHAT' | 'EMBEDDING'>('CHAT');
   const [busyId, setBusyId] = useState<string | null>(null);
+  /** Set when a fetch returned models: drives the import dialog. */
+  const [importTarget, setImportTarget] = useState<{
+    endpointId: string;
+    endpointName: string;
+    models: Array<{ id: string; displayName?: string; contextLimit?: number }>;
+  } | null>(null);
+  /** Model id whose test bubble is open. */
+  const [testModelId, setTestModelId] = useState<string | null>(null);
 
   const sankeyRef = useRef<HTMLDivElement>(null);
 
@@ -50,43 +61,94 @@ export function VaultReactorView() {
     void loadData();
   }, []);
 
+  /*
+   * Sankey from the real ledger, not a shape drawn by hand.
+   *
+   * The previous chart fed the prompt total into two fixed branches at 35% and
+   * 65% — numbers that were invented, not measured — so a healthy town and a
+   * nearly exhausted one drew the same picture. The four scopes the ledger
+   * actually has are the branches: endpoint quota, zone quota, the mayor's
+   * reserve and system overhead. A scope with no spend is omitted rather than
+   * drawn as a zero-width band, and when the ledger is empty the panel says so
+   * instead of falling back to placeholder figures.
+   */
   useEffect(() => {
     if (!sankeyRef.current) return;
     const chart = echarts.init(sankeyRef.current);
-    const totalPrompt = quotaLedgers.reduce((s, l) => s + Number(l.prompt_tokens_sum || 0), 0) || 42000;
-    const totalThink = quotaLedgers.reduce((s, l) => s + Number(l.thinking_tokens_sum || 0), 0) || 18000;
-    const totalOut = quotaLedgers.reduce((s, l) => s + Number(l.output_tokens_sum || 0), 0) || 12000;
 
-    chart.setOption({
-      backgroundColor: 'transparent',
-      tooltip: { trigger: 'item' },
-      series: [
-        {
-          type: 'sankey',
-          layout: 'none',
-          emphasis: { focus: 'adjacency' },
-          lineStyle: { color: 'gradient', curveness: 0.5 },
-          label: { color: '#e2e8f0', fontSize: 11 },
-          data: [
-            { name: '算力金库总池' },
-            { name: '前缀输入 Prompt' },
-            { name: '深度思考 Reasoning' },
-            { name: '执行输出 Output' },
-            { name: '镇长战略统筹' },
-            { name: '区域工具执行' },
-          ],
-          links: [
-            { source: '算力金库总池', target: '前缀输入 Prompt', value: Math.max(100, totalPrompt) },
-            { source: '算力金库总池', target: '深度思考 Reasoning', value: Math.max(100, totalThink) },
-            { source: '算力金库总池', target: '执行输出 Output', value: Math.max(100, totalOut) },
-            { source: '前缀输入 Prompt', target: '镇长战略统筹', value: Math.max(50, Math.round(totalPrompt * 0.35)) },
-            { source: '前缀输入 Prompt', target: '区域工具执行', value: Math.max(50, Math.round(totalPrompt * 0.65)) },
-            { source: '深度思考 Reasoning', target: '镇长战略统筹', value: Math.max(50, totalThink) },
-            { source: '执行输出 Output', target: '区域工具执行', value: Math.max(50, totalOut) },
-          ],
+    const byScope = new Map<string, { prompt: number; think: number; output: number }>();
+    for (const ledger of quotaLedgers) {
+      const entry = byScope.get(ledger.scope_type) ?? { prompt: 0, think: 0, output: 0 };
+      entry.prompt += Number(ledger.prompt_tokens_sum ?? 0);
+      entry.think += Number(ledger.thinking_tokens_sum ?? 0);
+      entry.output += Number(ledger.output_tokens_sum ?? 0);
+      byScope.set(ledger.scope_type, entry);
+    }
+
+    const scopeLabels: Record<string, string> = {
+      ENDPOINT: '渠道日额度',
+      ZONE: '区域日额度',
+      MAYOR_RESERVE_POOL: '镇长备用金',
+      SYSTEM_OVERHEAD: '系统开销',
+    };
+
+    const nodes: Array<{ name: string }> = [];
+    const links: Array<{ source: string; target: string; value: number }> = [];
+    let anyFlow = false;
+
+    // The pool is what the scopes draw from; its height is their real sum.
+    nodes.push({ name: '算力总池' });
+
+    for (const [scope, sums] of byScope) {
+      const label = scopeLabels[scope] ?? scope;
+      for (const [kind, value] of [
+        ['前缀输入', sums.prompt],
+        ['思考', sums.think],
+        ['输出', sums.output],
+      ] as const) {
+        if (value <= 0) continue;
+        anyFlow = true;
+        const sink = `${label} · ${kind}`;
+        if (!nodes.some((n) => n.name === sink)) nodes.push({ name: sink });
+        links.push({ source: label, target: sink, value });
+      }
+      const scopeTotal = sums.prompt + sums.think + sums.output;
+      if (scopeTotal > 0) {
+        if (!nodes.some((n) => n.name === label)) nodes.push({ name: label });
+        links.push({ source: '算力总池', target: label, value: scopeTotal });
+      }
+    }
+
+    if (!anyFlow) {
+      // Drawing a placeholder would be the same lie in a different shape.
+      chart.setOption({
+        backgroundColor: 'transparent',
+        title: {
+          text: '今日尚无真实消耗记录',
+          left: 'center',
+          top: 'middle',
+          textStyle: { color: '#94a3b8', fontSize: 12, fontWeight: 'normal' },
         },
-      ],
-    });
+        series: [],
+      });
+    } else {
+      chart.setOption({
+        backgroundColor: 'transparent',
+        tooltip: { trigger: 'item' },
+        series: [
+          {
+            type: 'sankey',
+            layout: 'none',
+            emphasis: { focus: 'adjacency' },
+            lineStyle: { color: 'gradient', curveness: 0.5 },
+            label: { color: '#e2e8f0', fontSize: 11 },
+            data: nodes,
+            links,
+          },
+        ],
+      });
+    }
+
     const onResize = () => chart.resize();
     window.addEventListener('resize', onResize);
     return () => {
@@ -118,12 +180,28 @@ export function VaultReactorView() {
     }
   };
 
+  /*
+   * Fetching models opens the import dialog.
+   *
+   * It used to refresh a cache and raise a toast — "found 24 models" with no way
+   * to put any of them into `api_models`, which is the only thing the operator
+   * wanted. The batch endpoint existed for exactly this screen.
+   */
   const handleFetchModels = async (epId: string) => {
     setBusyId(`fetch-${epId}`);
     try {
       const res = await townApi.fetchEndpointModels(epId);
-      await loadData();
-      addToast({ title: '模型清单已刷新', message: `共发现 ${res.models.length} 个模型`, level: 'info' });
+      const endpointName =
+        endpoints.find((ep) => ep.endpoint_id === epId)?.display_name ?? epId;
+      if (res.models.length === 0) {
+        addToast({
+          title: '上游未返回模型',
+          message: `${endpointName}：可在下方手填模型名`,
+          level: 'error',
+        });
+      } else {
+        setImportTarget({ endpointId: epId, endpointName, models: res.models });
+      }
     } catch (err) {
       addToast({ title: '拉取失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
     } finally {
@@ -376,33 +454,42 @@ export function VaultReactorView() {
 
           <div className="space-y-1.5 max-h-40 overflow-y-auto holo-scroll">
             {endpoints.map((ep) => (
-              <div key={ep.endpoint_id} className="p-2 rounded-xl bg-slate-950/75 border border-slate-800 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-slate-100 font-medium truncate">{ep.display_name}</div>
-                  <div className="text-[10px] font-mono text-slate-400 truncate">
-                    {ep.protocol_type} · {ep.base_url}
+              <div key={ep.endpoint_id} className="p-2 rounded-xl bg-slate-950/75 border border-slate-800 space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-slate-100 font-medium truncate">{ep.display_name}</div>
+                    <div className="text-[10px] font-mono text-slate-400 truncate">
+                      {ep.protocol_type} · {ep.base_url}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      并发 {ep.max_concurrency ?? 5} · 日额度 {Number(ep.daily_virtual_quota ?? 0).toLocaleString()}
+                      {ep.enabled === false ? ' · 已停用' : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busyId === `clone-ep-${ep.endpoint_id}`}
+                      onClick={() => void handleCloneEndpoint(ep)}
+                      className="px-2 py-1 rounded-lg bg-violet-500/20 border border-violet-400/35 text-violet-200 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>克隆</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === `fetch-${ep.endpoint_id}`}
+                      onClick={() => void handleFetchModels(ep.endpoint_id)}
+                      className="px-2 py-1 rounded-lg bg-cyan-500/20 border border-cyan-400/35 text-cyan-200 flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>拉模型</span>
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    disabled={busyId === `clone-ep-${ep.endpoint_id}`}
-                    onClick={() => void handleCloneEndpoint(ep)}
-                    className="px-2 py-1 rounded-lg bg-violet-500/20 border border-violet-400/35 text-violet-200 flex items-center gap-1 cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>克隆</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busyId === `fetch-${ep.endpoint_id}`}
-                    onClick={() => void handleFetchModels(ep.endpoint_id)}
-                    className="px-2 py-1 rounded-lg bg-cyan-500/20 border border-cyan-400/35 text-cyan-200 flex items-center gap-1 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>拉模型</span>
-                  </button>
-                </div>
+                {/* Cooldown / edit / enable / delete live here, next to the row
+                    they act on; every one of them had a route and no button. */}
+                <EndpointControls endpoint={ep} onChanged={() => void loadData()} />
               </div>
             ))}
           </div>
@@ -477,6 +564,15 @@ export function VaultReactorView() {
                         would renumber the whole list, changing routing order for
                         models the owner never touched.
                       */}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTestModelId((current) => (current === m.model_id ? null : m.model_id))
+                        }
+                        className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 text-[10px] cursor-pointer"
+                      >
+                        试聊
+                      </button>
                       <select
                         value=""
                         disabled={peers.length === 0 || busyId === `prio-${m.model_id}`}
@@ -494,6 +590,13 @@ export function VaultReactorView() {
                           </option>
                         ))}
                       </select>
+                      {testModelId === m.model_id && (
+                        <ModelTestBubble
+                          modelId={m.model_id}
+                          modelName={m.model_name}
+                          onClose={() => setTestModelId(null)}
+                        />
+                      )}
                       <select
                         value=""
                         disabled={endpoints.length < 2 || busyId === `clone-model-${m.model_id}`}
@@ -553,6 +656,15 @@ export function VaultReactorView() {
           </div>
         </div>
       </div>
+      {importTarget && (
+        <ModelImportDialog
+          endpointId={importTarget.endpointId}
+          endpointName={importTarget.endpointName}
+          models={importTarget.models}
+          onClose={() => setImportTarget(null)}
+          onImported={() => void loadData()}
+        />
+      )}
     </div>
   );
 }
