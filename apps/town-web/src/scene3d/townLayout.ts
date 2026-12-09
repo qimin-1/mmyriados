@@ -110,12 +110,43 @@ export function evalQuadraticBezier(
   ];
 }
 
+/**
+ * World-space scale applied to the logical grid.
+ *
+ * The database stores logical grid cells, and the town has grown past the point where one cell is
+ * big enough to hold a building: adjacent zones sit 2-4 cells apart while a plot is 340 units
+ * across, so every block overlaps its neighbours. Spreading the cells out is a presentation
+ * decision, so it belongs here and never in the database — layout saves stay in logical units.
+ *
+ * The value has to keep two things true at once: neighbouring plots must not overlap, and the
+ * whole town must stay on the lawn. The real grid extent is 12 x 14 cells, so at 1.0 one cell is
+ * 400 units (plot 340, leaving a 60-unit gap) and the town spans 4,800 x 5,600. The board is
+ * sized from that extent in `TownActors3D`, so the two can never drift apart again.
+ */
+export const GRID_SPREAD = 1.0;
+
+/**
+ * Rendered world position of a zone.
+ *
+ * `grid_x`/`grid_z` are whatever the database says, including values the zone author picked by
+ * hand; a non-finite or absurd coordinate would otherwise put a building at infinity and take the
+ * whole camera frustum with it.
+ */
 export function getZoneWorldPos(zone: Pick<TownZone, 'grid_x' | 'grid_z'>): [number, number, number] {
-  return [zone.grid_x, 0, zone.grid_z];
+  const x = Number.isFinite(zone.grid_x) ? zone.grid_x : 0;
+  const z = Number.isFinite(zone.grid_z) ? zone.grid_z : 0;
+  return [x * GRID_SPREAD, 0, z * GRID_SPREAD];
 }
 
+/**
+ * Where an agent stands around its zone's plinth.
+ *
+ * Agents fan out on a ring outside the building footprint instead of a fixed 2-unit circle that
+ * sits inside the walls: the old radius hid every agent behind its own building.
+ */
 export function getAgentOffsetInZone(indexInZone: number): [number, number, number] {
-  const angle = (indexInZone * 2.2) % (Math.PI * 2);
-  const radius = 2.0 + Math.floor(indexInZone / 6) * 0.85;
+  const ring = Math.floor(indexInZone / 6);
+  const angle = (indexInZone % 6) * ((Math.PI * 2) / 6) + ring * 0.52;
+  const radius = 3.1 + ring * 1.05;
   return [Math.cos(angle) * radius, 0, Math.sin(angle) * radius];
 }

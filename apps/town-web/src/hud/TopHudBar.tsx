@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
+import { SEASON_NAMES, SEASON_ORDER, WEATHER_NAMES, WEATHER_ORDER } from '../world/worldTypes';
 
 const AUTONOMY_LABELS: Record<AutonomyMode, string> = {
   FULL_OPEN_SANDBOX: '全开沙盒',
@@ -35,6 +36,13 @@ export function TopHudBar() {
   const emergencyStopped = useTownStore((s) => s.emergencyStopped);
   const wsConnected = useTownStore((s) => s.wsConnected);
   const pulseMode = useTownStore((s) => s.pulseMode);
+  const hour = useTownStore((s) => s.hour);
+  const followClock = useTownStore((s) => s.followClock);
+  const weather = useTownStore((s) => s.weather);
+  const season = useTownStore((s) => s.season);
+  const windOverride = useTownStore((s) => s.windOverride);
+  const followWeather = useTownStore((s) => s.followWeather);
+  const weatherReport = useTownStore((s) => s.weatherReport);
   const matrixOpen = useTownStore((s) => s.matrixOpen);
   const cyberpulseLines = useTownStore((s) => s.cyberpulseLines);
   const toasts = useTownStore((s) => s.toasts);
@@ -42,6 +50,12 @@ export function TopHudBar() {
   const toggleAutonomyMode = useTownStore((s) => s.toggleAutonomyMode);
   const toggleEmergencyStop = useTownStore((s) => s.toggleEmergencyStop);
   const setPulseMode = useTownStore((s) => s.setPulseMode);
+  const setHour = useTownStore((s) => s.setHour);
+  const setFollowClock = useTownStore((s) => s.setFollowClock);
+  const setWeather = useTownStore((s) => s.setWeather);
+  const setSeason = useTownStore((s) => s.setSeason);
+  const setWindOverride = useTownStore((s) => s.setWindOverride);
+  const setFollowWeather = useTownStore((s) => s.setFollowWeather);
   const setMatrixOpen = useTownStore((s) => s.setMatrixOpen);
   const setHudPanel = useTownStore((s) => s.setHudPanel);
   const setInspectorTarget = useTownStore((s) => s.setInspectorTarget);
@@ -79,16 +93,16 @@ export function TopHudBar() {
     <>
       {/* Floating Game HUD Top Bar — Strictly 8 core buttons */}
       <header className="pointer-events-none fixed top-3 inset-x-0 z-30 flex justify-center px-3">
-        <div className="pointer-events-auto holo-glass rounded-2xl px-3 py-2 flex flex-wrap items-center gap-1.5 text-xs">
+        <div className="pointer-events-auto relative holo-glass rounded-2xl px-2.5 py-1.5 flex flex-wrap items-center gap-1 text-xs">
           {/* 1. 算力水表 */}
           <button
             type="button"
             onClick={() => setInspectorTarget({ kind: 'zone', zoneId: 'zone.vault' })}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/75 hover:bg-amber-950/60 border border-amber-400/30 text-amber-200 transition cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 hover:bg-amber-950/60 border border-amber-400/30 text-amber-200 transition cursor-pointer"
             title="打开能源金库水表反应堆"
           >
             <Zap className="w-3.5 h-3.5 text-amber-400" />
-            <span>⚡ 算力水表</span>
+            <span>算力水表</span>
             <span className="font-mono text-[11px] text-amber-300">{quotaPct}%</span>
           </button>
 
@@ -100,10 +114,10 @@ export function TopHudBar() {
                 setAgentMenuOpen((v) => !v);
                 setAutonomyMenuOpen(false);
               }}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/75 hover:bg-sky-950/60 border border-sky-400/30 text-sky-100 transition cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 hover:bg-sky-950/60 border border-sky-400/30 text-sky-100 transition cursor-pointer"
             >
               <Bot className="w-3.5 h-3.5 text-sky-400" />
-              <span>🤖 在岗人数</span>
+              <span>在岗人数</span>
               <span className="font-mono text-[11px] text-cyan-300">
                 {activeAgentsCount}/{agents.length}
               </span>
@@ -137,11 +151,11 @@ export function TopHudBar() {
           <button
             type="button"
             onClick={() => setMatrixOpen(!matrixOpen)}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/75 hover:bg-cyan-950/60 border border-cyan-400/30 text-cyan-100 transition cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 hover:bg-cyan-950/60 border border-cyan-400/30 text-cyan-100 transition cursor-pointer"
             title="展开/折叠神经矩阵脉冲瀑布流"
           >
             <Clock className="w-3.5 h-3.5 text-cyan-400" />
-            <span>⏰ 下次脉搏</span>
+            <span>下次脉搏</span>
             <span className="font-mono text-[11px] text-cyan-300">
               {bootstrapStatus?.nextPulseAt ? bootstrapStatus.nextPulseAt.slice(11, 16) : '14:30'}
             </span>
@@ -151,10 +165,10 @@ export function TopHudBar() {
           <button
             type="button"
             onClick={() => setHudPanel('telemetry')}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/75 hover:bg-indigo-950/60 border border-indigo-400/30 text-indigo-100 transition cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 hover:bg-indigo-950/60 border border-indigo-400/30 text-indigo-100 transition cursor-pointer"
           >
             <BarChart3 className="w-3.5 h-3.5 text-indigo-400" />
-            <span>📊 数据战报</span>
+            <span>数据战报</span>
           </button>
 
           {/* 5. 自治模式▾ */}
@@ -165,10 +179,10 @@ export function TopHudBar() {
                 setAutonomyMenuOpen((v) => !v);
                 setAgentMenuOpen(false);
               }}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/75 hover:bg-emerald-950/60 border border-emerald-400/30 text-emerald-100 transition cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 hover:bg-emerald-950/60 border border-emerald-400/30 text-emerald-100 transition cursor-pointer"
             >
               <Shield className="w-3.5 h-3.5 text-emerald-400" />
-              <span>🛡 自治模式▾</span>
+              <span>自治模式▾</span>
               <span className="text-[11px] text-emerald-300">{AUTONOMY_LABELS[autonomyMode]}</span>
             </button>
             {autonomyMenuOpen && (
@@ -196,10 +210,10 @@ export function TopHudBar() {
           <button
             type="button"
             onClick={() => setHudPanel('minimap')}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/75 hover:bg-purple-950/60 border border-purple-400/30 text-purple-100 transition cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 hover:bg-purple-950/60 border border-purple-400/30 text-purple-100 transition cursor-pointer"
           >
             <Compass className="w-3.5 h-3.5 text-purple-400" />
-            <span>🔍 小地图寻路</span>
+            <span>小地图寻路</span>
           </button>
 
           {/* 7. 全镇急停 */}
@@ -217,17 +231,17 @@ export function TopHudBar() {
             ) : (
               <PauseCircle className="w-3.5 h-3.5 text-rose-400" />
             )}
-            <span>{emergencyStopped ? '▶ 解除急停' : '⏸ 全镇急停'}</span>
+            <span>{emergencyStopped ? '解除急停' : '全镇急停'}</span>
           </button>
 
           {/* 8. 系统设置 */}
           <button
             type="button"
             onClick={() => setHudPanel('settings')}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/75 hover:bg-slate-800 border border-slate-500/40 text-slate-100 transition cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/60 hover:bg-slate-800 border border-slate-500/40 text-slate-100 transition cursor-pointer"
           >
             <Settings className="w-3.5 h-3.5 text-slate-300" />
-            <span>⚙ 系统设置</span>
+            <span>系统设置</span>
             <span
               className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-amber-400'}`}
               title={wsConnected ? 'WS 实时脉冲已连接' : 'WS 离线/重连中'}
@@ -257,6 +271,125 @@ export function TopHudBar() {
             <Sparkles className="w-3.5 h-3.5 text-sky-400" />
             <span>{pulseMode === 'full' ? '满血脉冲' : '清爽极简'}</span>
           </button>
+        </div>
+
+        {/* The world: hour, weather, season, wind. Labels only, no explanation. */}
+        <div className="holo-glass rounded-xl p-1.5 flex flex-col gap-1 text-xs w-72 max-w-[92vw]">
+          <div className="flex items-center gap-1.5 px-1">
+            <span className="text-slate-400 w-8 shrink-0">时刻</span>
+            <input
+              type="range"
+              min={0}
+              max={23.95}
+              step={0.05}
+              value={hour}
+              onChange={(e) => {
+                setFollowClock(false);
+                setHour(Number(e.target.value));
+              }}
+              className="flex-1 accent-sky-400 cursor-pointer"
+              aria-label="时刻"
+            />
+            <span className="font-mono text-[11px] text-sky-200 w-11 text-right">
+              {String(Math.floor(hour)).padStart(2, '0')}:
+              {String(Math.floor((hour % 1) * 60)).padStart(2, '0')}
+            </span>
+            <button
+              type="button"
+              onClick={() => setFollowClock(!followClock)}
+              className={`px-2 py-0.5 rounded-lg text-[11px] transition cursor-pointer border ${
+                followClock
+                  ? 'chip-on'
+                  : 'text-slate-300 hover:bg-slate-800/70 border-transparent'
+              }`}
+            >
+              实时
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 px-1">
+            <span className="text-slate-400 w-8 shrink-0">天气</span>
+            <div className="flex flex-wrap gap-0.5">
+              {WEATHER_ORDER.map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setFollowWeather(false);
+                    setWeather(key);
+                  }}
+                  className={`px-1.5 py-0.5 rounded-lg text-[11px] transition cursor-pointer border ${
+                    weather === key
+                      ? 'chip-on'
+                      : 'text-slate-300 hover:bg-slate-800/70 border-transparent'
+                  }`}
+                >
+                  {WEATHER_NAMES[key]}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 px-1">
+            <span className="text-slate-400 w-8 shrink-0">季节</span>
+            <div className="flex gap-0.5">
+              {SEASON_ORDER.map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setSeason(key)}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] transition cursor-pointer border ${
+                    season === key
+                      ? 'chip-on'
+                      : 'text-slate-300 hover:bg-slate-800/70 border-transparent'
+                  }`}
+                >
+                  {SEASON_NAMES[key]}
+                </button>
+              ))}
+            </div>
+            <span className="text-slate-400 ml-auto">风</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={windOverride ?? 0.3}
+              onChange={(e) => setWindOverride(Number(e.target.value))}
+              className="w-16 accent-sky-400 cursor-pointer"
+              aria-label="风"
+            />
+            {windOverride !== null && (
+              <button
+                type="button"
+                onClick={() => setWindOverride(null)}
+                className="px-1.5 py-0.5 rounded-lg text-[10px] text-slate-300 hover:bg-slate-800/70 transition cursor-pointer"
+              >
+                自动
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 px-1">
+            <span className="text-slate-400 w-8 shrink-0">实况</span>
+            <button
+              type="button"
+              onClick={() => setFollowWeather(!followWeather)}
+              className={`px-2 py-0.5 rounded-lg text-[11px] transition cursor-pointer border ${
+                followWeather
+                  ? 'bg-emerald-400 text-slate-950 border-emerald-500'
+                  : 'text-slate-300 hover:bg-slate-800/70 border-transparent'
+              }`}
+            >
+              {followWeather ? '跟随' : '手动'}
+            </button>
+            {weatherReport && (
+              <span className="font-mono text-[10px] text-slate-400 truncate">
+                {weatherReport.source}
+                {weatherReport.temperatureC !== null ? ` ${weatherReport.temperatureC.toFixed(1)}℃` : ''}
+              </span>
+            )}
+          </div>
         </div>
 
         {matrixOpen && (
