@@ -95,7 +95,25 @@ export async function verifySessionToken(
  * decide approvals, and mint a socket ticket. Everything else stays closed, so a
  * lost phone cannot rewrite configuration.
  */
-const DEVICE_ALLOWED_PREFIXES = ['/api/approvals', '/api/ws-ticket'];
+const DEVICE_ALLOWED_PREFIXES = [
+  '/api/approvals',
+  '/api/ws-ticket',
+  /*
+   * Read-only projection of the town: the same zones and agents the socket
+   * pushes. The phone's socket ticket is single-use and never made it into the
+   * mobile client, so a reconnecting screen had no way to redraw itself. This
+   * path exposes nothing that a paired phone could not already see over the
+   * socket, and it is GET-only at the route.
+   */
+  '/api/world',
+  /*
+   * Renewing its own credential. A paired secret was permanent: if a phone was
+   * lost the credential could only be killed by un-pairing the device, which
+   * also stopped it reporting anything. Rotating gives the owner a way to cut
+   * off a copy without losing the device.
+   */
+  '/api/edge/device',
+];
 
 function deviceMayReach(pathname: string): boolean {
   return DEVICE_ALLOWED_PREFIXES.some(

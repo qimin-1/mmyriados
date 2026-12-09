@@ -157,6 +157,43 @@ export function registerEdgePairingRoutes(
     }
   });
 
+  /**
+   * Renews a paired device's client secret.
+   *
+   * The old secret is replaced in the same statement that writes the new one, so
+   * a rotation is all-or-nothing. The caller proves possession of the current
+   * credential by reaching this route at all (the auth hook verified it), and the
+   * response carries the new secret exactly once.
+   */
+  app.post('/api/edge/device/rotate', async (request, reply) => {
+    const user = request.townUser;
+    if (!user?.isPairedDevice) {
+      return reply.code(403).send({ error: 'NOT_A_DEVICE' });
+    }
+    // `device:<id>` is how the hook names a device identity; the id is what the
+    // pairing row is keyed by.
+    const deviceId = user.username;
+    const clientSecret = randomBytes(SECRET_BYTES).toString('hex');
+    const res = await ctx.pool.query(
+      `UPDATE edge_pairing_tokens
+          SET client_secret_hash = $2
+        WHERE device_id = $1 AND status = 'PAIRED'
+        RETURNING device_id, device_type`,
+      [deviceId, sha256Hex(clientSecret)],
+    );
+    if (res.rowCount === 0) {
+      return reply.code(404).send({ error: 'DEVICE_NOT_PAIRED' });
+    }
+    const row = res.rows[0] as { device_id: string; device_type: string };
+    return {
+      ok: true,
+      deviceId: row.device_id,
+      deviceType: row.device_type,
+      clientSecret,
+      credential: `${row.device_id}:${clientSecret}`,
+    };
+  });
+
   app.get('/api/edge/devices', async () => {
     // Pairing rows say a device *was* entrusted; hot state says whether it is
     // still reachable. The console needs both, and an absent hot row must read as

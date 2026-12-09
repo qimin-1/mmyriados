@@ -53,6 +53,20 @@ android {
             isMinifyEnabled = false
         }
     }
+
+    testOptions {
+        unitTests.all {
+            /*
+             * JBR 21 on Windows fails to start Gradle's test worker with
+             * `ClassNotFoundException: GradleWorkerMain` when the worker is
+             * launched from an exploded module path. Opening java.lang and
+             * pinning IPv4 is the smallest change that makes
+             * `testDebugUnitTest` run on this JDK.
+             */
+            it.jvmArgs("-Dfile.encoding=UTF-8", "--add-opens=java.base/java.lang=ALL-UNNAMED")
+            it.systemProperty("java.net.preferIPv4Stack", "true")
+        }
+    }
 }
 
 dependencies {
@@ -70,6 +84,16 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // QR pairing: CameraX for the preview/analysis pipeline, ZXing core for the
+    // decoder. `zxing-android-embedded` is deliberately not used — it brings an
+    // Activity and a theme, and this app's scanner is one Compose panel.
+    val cameraX = "1.4.1"
+    implementation("androidx.camera:camera-core:$cameraX")
+    implementation("androidx.camera:camera-camera2:$cameraX")
+    implementation("androidx.camera:camera-lifecycle:$cameraX")
+    implementation("androidx.camera:camera-view:$cameraX")
+    implementation("com.google.zxing:core:3.5.3")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     // Explicit coroutines: the sensors and the uploader service both launch work
     // from non-composable scopes.

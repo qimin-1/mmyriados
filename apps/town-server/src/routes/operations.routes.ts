@@ -4,6 +4,32 @@ import { withTransaction } from '@ai-town/kernel-core';
 import { recordPlaybookOutcome } from '@ai-town/municipal-zones';
 import { approveOrRejectTaskTx, recordInspectionProbeTx } from '@ai-town/zone-gateway';
 import type { TownServerContext } from '../context.js';
+
+/**
+ * The most recent screen frame per zone, held in memory only.
+ *
+ * One frame, 30 seconds, read-and-keep: enough for a phone opening the relay
+ * panel after the desktop pushed a frame, and short enough that a stale screen
+ * is never mistaken for a live one. Nothing here is persisted — the relay stays
+ * a relay.
+ */
+const LATEST_FRAME_TTL_MS = 30_000;
+const latestFrames = new Map<string, { mime: string; data: string; at: number }>();
+
+function storeFrame(zoneId: string, mime: string, data: string): void {
+  latestFrames.set(zoneId, { mime, data, at: Date.now() });
+}
+
+function readFrame(zoneId: string): { mime: string; data: string; ageMs: number } | null {
+  const entry = latestFrames.get(zoneId);
+  if (!entry) return null;
+  const age = Date.now() - entry.at;
+  if (age > LATEST_FRAME_TTL_MS) {
+    latestFrames.delete(zoneId);
+    return null;
+  }
+  return { mime: entry.mime, data: entry.data, ageMs: age };
+}
 import { decideApprovalTx } from '../services/approval-decision.js';
 import { readInjectedPlaybooks } from '../services/tool-repo-memory.js';
 
@@ -404,6 +430,7 @@ export function registerOperationsRoutes(
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
 
+    storeFrame(zoneId, parsed.data.mime, parsed.data.data);
     ctx.wsHub.publishScreen('SCREEN_FRAME', {
       zoneId,
       mime: parsed.data.mime,
@@ -413,6 +440,20 @@ export function registerOperationsRoutes(
     });
 
     return { ok: true, zoneId, bytes: parsed.data.data.length };
+  });
+
+  /**
+   * The current frame, for a device that was not connected when it was pushed.
+   *
+   * Answers `{ frame: null }` rather than 404 when there is nothing recent: an
+   * empty relay is a normal state the panel renders, not an error.
+   */
+  app.get('/api/screen/:zoneId/latest', async (request) => {
+    const { zoneId } = request.params as { zoneId: string };
+    const frame = readFrame(zoneId);
+    return frame === null
+      ? { frame: null }
+      : { frame: { mime: frame.mime, data: frame.data, ageMs: frame.ageMs } };
   });
 
   app.post('/api/tasks/:id/screen-handoff-done', async (request, reply) => {
