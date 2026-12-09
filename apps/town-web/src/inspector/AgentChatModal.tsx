@@ -21,23 +21,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { townApi } from '../api/client';
-import type { ChatContextPreview } from '../store/chat-context-preview.js';
 import { useTownStore } from '../store/townStore';
-import type { AgentChatMessage } from '../types/town';
+import type { AgentChatMessage, ApiModelRecord } from '../types/town';
+import { rolePromptKey } from './role-prompt-key';
 
-/**
- * The prompt_templates key for a role's master prompt.
- *
- * The server stores these as `role:` + the raw role enum (`role:MAYOR`), which
- * is what `rolePromptKey` in the executor does and what the seed data writes.
- * This file used to build the key itself as `role.` + lowercased role
- * (`role.mayor`), so the editor's read always came back empty and saving
- * inserted a second, never-read row under the wrong key. One function, one
- * convention, matching the server.
- */
-function rolePromptKey(role: string): string {
-  return `role:${role}`;
-}
+export { rolePromptKey };
 
 /**
  * Safe Markdown renderer that never injects raw HTML and strictly blocks
@@ -133,13 +121,13 @@ export function AgentChatModal() {
   const [tab, setTab] = useState<'chat' | 'prompt'>('chat');
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
-  /** Prompt digest from the last SIDEBAND turn on this agent, for the "回答依据" panel. */
-  const [contextPreview, setContextPreview] = useState<ChatContextPreview | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<
     Array<{ name: string; mime: string; dataBase64: string }>
   >([]);
   const [promptText, setPromptText] = useState('');
   const [promptLoadedFor, setPromptLoadedFor] = useState<string | null>(null);
+  /** Chat models the owner can pin this agent to; empty means "not loaded yet". */
+  const [chatModels, setChatModels] = useState<ApiModelRecord[]>([]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -153,9 +141,6 @@ export function AgentChatModal() {
     autoFollowRef.current = true;
     setShowJumpLatest(false);
     setTab('chat');
-    // The digest describes one agent's last turn; carrying it across would
-    // attribute one agent's prompt to another.
-    setContextPreview(null);
   }, [agentId]);
 
   // Rule 1 & Rule 2: Frame-0 jump to bottom (or top of oversized last message) & scrollHeight compensation
@@ -190,11 +175,21 @@ export function AgentChatModal() {
   // Load prompt template on prompt tab
   useEffect(() => {
     if (tab !== 'prompt' || !agent || promptLoadedFor === agent.agent_id) return;
+    /*
+     * The key is `role:MAYOR`: a colon and the role exactly as stored.
+     *
+     * This used to build `role.${role.toLowerCase()}` — a dot and a lowercase
+     * name — which matches no row: the read 404'd and silently fell back to the
+     * persona card, and every save wrote to a dead key the backend never reads.
+     * The prompt tab looked functional and changed nothing.
+     */
     const key = rolePromptKey(agent.role);
     void townApi
       .getPrompt(key)
       .then((res) => {
-        setPromptText(res.active_prompt_text);
+        // The response is `{ prompt: row }`; reading the row off the envelope is
+        // what made the textarea render empty on every open.
+        setPromptText(res.prompt.active_prompt_text);
         setPromptLoadedFor(agent.agent_id);
       })
       .catch(() => {
@@ -202,6 +197,17 @@ export function AgentChatModal() {
         setPromptLoadedFor(agent.agent_id);
       });
   }, [tab, agent, promptLoadedFor]);
+
+  // Chat models for the pin dropdown, loaded once when the prompt tab opens.
+  useEffect(() => {
+    if (tab !== 'prompt' || chatModels.length > 0) return;
+    void townApi
+      .getModels()
+      .then((res) => {
+        setChatModels(res.models.filter((m) => m.model_kind === 'CHAT' && m.enabled));
+      })
+      .catch(() => setChatModels([]));
+  }, [tab, chatModels.length]);
 
   if (!agentId || !agent || !bucket) return null;
 
@@ -265,12 +271,7 @@ export function AgentChatModal() {
     setPendingAttachments([]);
     autoFollowRef.current = true;
     setShowJumpLatest(false);
-    // Keep the prompt digest for this conversation so the "回答依据" panel can
-    // explain the reply. Held here rather than in the store: townStore is at the
-    // 800-line architecture rail, and this is view state for one panel.
-    void sendChatMessage(agentId, trimmed || '（附带文件）', attach).then((preview) => {
-      if (preview) setContextPreview(preview);
-    });
+    void sendChatMessage(agentId, trimmed || '（附带文件）', attach);
   };
 
   const handleCopy = (msg: AgentChatMessage) => {
@@ -293,15 +294,66 @@ export function AgentChatModal() {
     }
   };
 
+  /**
+   * Restores the role master prompt to its factory text.
+   *
+   * The backend route has existed all along (`POST /api/prompts/:key/reset`) and
+   * the client method with it; nothing called either, so an over-tuned template
+   * could only be repaired by hand in the database.
+   */
+  const handleResetPrompt = async () => {
+    const key = rolePromptKey(agent.role);
+    try {
+      const res = await townApi.resetPrompt(key);
+      setPromptText(res.prompt.active_prompt_text);
+      addToast({ title: '已恢复出厂母版', message: key, level: 'info' });
+    } catch (err) {
+      addToast({
+        title: '恢复失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  };
+
+  /** Pins this agent to one model, or clears the pin back to the routing pool. */
+  const handlePinModel = async (modelId: string) => {
+    try {
+      await townApi.patchAgent(agent.agent_id, {
+        preferred_model_id: modelId.length > 0 ? modelId : null,
+      });
+      addToast({
+        title: modelId.length > 0 ? '已绑定模型' : '已回到默认路由池',
+        message: modelId || 'routing_tag 决定',
+        level: 'info',
+      });
+    } catch (err) {
+      addToast({
+        title: '绑定失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  };
+
   return (
     <div
-      className="fixed inset-0 z-40 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+      className="fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
+      /*
+       * A click outside the card closes the conversation. The card stops the event itself, so a
+       * drag that starts inside it — a file being dropped, text being selected — never closes it,
+       * and a click on the backdrop still passes the drop through to `onDrop`.
+       */
+      onClick={() => setInspectorTarget(null)}
     >
-      <div className="holo-glass rounded-3xl w-full max-w-3xl h-[84vh] flex flex-col overflow-hidden">
+      <div
+        className="holo-glass rounded-3xl w-full max-w-3xl h-[84vh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
-        <div className="px-5 py-3 border-b border-slate-800/90 flex items-center justify-between gap-2">
+        <div className="px-5 py-3 border-b border-slate-700/70 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-xl bg-sky-500/20 border border-sky-400/40 flex items-center justify-center shrink-0">
               <Bot className="w-4 h-4 text-sky-300" />
@@ -347,21 +399,42 @@ export function AgentChatModal() {
           <div className="flex-1 p-5 flex flex-col gap-3 text-xs">
             <div className="text-slate-300 flex items-center gap-1.5">
               <FileText className="w-4 h-4 text-amber-300" />
-              <span>弹性提示词母版（三七法则：30% 宪法硬锁 + 70% 动态演化）</span>
+              <span className="font-mono">{rolePromptKey(agent.role)}</span>
             </div>
             <textarea
               value={promptText}
               onChange={(e) => setPromptText(e.target.value)}
               className="flex-1 rounded-2xl bg-slate-950/85 border border-slate-700 p-3 font-mono text-slate-100 holo-scroll resize-none"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => void handleSavePrompt()}
-                className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold cursor-pointer"
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={agent.preferred_model_id ?? ''}
+                onChange={(e) => void handlePinModel(e.target.value)}
+                className="px-2.5 py-2 rounded-xl bg-slate-950/85 border border-slate-700 text-slate-200 font-mono cursor-pointer"
               >
-                保存并热更新
-              </button>
+                <option value="">跟随默认路由池（{agent.routing_tag}）</option>
+                {chatModels.map((model) => (
+                  <option key={model.model_id} value={model.model_id}>
+                    {model.model_name}
+                  </option>
+                ))}
+              </select>
+              <div className="ml-auto flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleResetPrompt()}
+                  className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 cursor-pointer"
+                >
+                  恢复出厂母版
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSavePrompt()}
+                  className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 on-accent font-semibold cursor-pointer"
+                >
+                  保存并热更新
+                </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -386,57 +459,6 @@ export function AgentChatModal() {
                 onScroll={handleScroll}
                 className="h-full overflow-y-auto holo-scroll p-4 space-y-3 text-xs"
               >
-                {/*
-                  Context preview: what the last SIDEBAND turn actually fed the
-                  model. Collapsed by default so it never competes with the
-                  conversation, but one click shows whether the persona was
-                  present, which memory blocks had content, and how many turns of
-                  history were replayed — the facts needed to judge why an answer
-                  came out the way it did.
-                */}
-                {contextPreview && (
-                  <details className="rounded-xl bg-slate-950/70 border border-slate-800">
-                    <summary className="px-3 py-2 cursor-pointer text-[11px] text-slate-400 select-none">
-                      回答依据 · 人设{contextPreview.persona.present ? '✓' : '✗'} · 记忆块{' '}
-                      {contextPreview.memoryBlocks.filter((b) => b.hasContent).length}/
-                      {contextPreview.memoryBlocks.length} · 历史 {contextPreview.historyTurns} 轮
-                    </summary>
-                    <div className="px-3 pb-2.5 space-y-1.5 text-[11px] font-mono text-slate-400">
-                      <div className="flex flex-wrap gap-x-3 gap-y-1">
-                        <span>
-                          人设{' '}
-                          <span className={contextPreview.persona.present ? 'text-emerald-300' : 'text-amber-300'}>
-                            {contextPreview.persona.present ? '已注入' : '缺失'}
-                          </span>{' '}
-                          {contextPreview.persona.chars} 字符
-                        </span>
-                        <span>提示词 {contextPreview.promptChars} 字符</span>
-                        <span>上限 {contextPreview.maxTokens} tok</span>
-                      </div>
-                      <div className="flex flex-wrap gap-x-3 gap-y-1">
-                        {contextPreview.memoryBlocks.map((block) => (
-                          <span key={block.label}>
-                            {block.label}{' '}
-                            <span className={block.hasContent ? 'text-emerald-300' : 'text-slate-600'}>
-                              {block.hasContent ? `${block.chars} 字` : '空'}
-                            </span>
-                          </span>
-                        ))}
-                      </div>
-                      <div className="text-slate-500">
-                        {contextPreview.snapshot.currentZoneId}
-                        {contextPreview.snapshot.currentZoneName
-                          ? `（${contextPreview.snapshot.currentZoneName}）`
-                          : ''}{' '}
-                        · {contextPreview.snapshot.lifecycleState}
-                        {contextPreview.snapshot.activeTaskId
-                          ? ` · 工单 ${contextPreview.snapshot.taskStatus ?? 'UNKNOWN'}`
-                          : ' · 无在跑工单'}
-                      </div>
-                    </div>
-                  </details>
-                )}
-
                 {/* Rule 2: Load older 20 messages button */}
                 {bucket.hasMore && (
                   <div className="flex justify-center">
@@ -535,7 +557,7 @@ export function AgentChatModal() {
                 <button
                   type="button"
                   onClick={handleJumpLatest}
-                  className="absolute bottom-3 right-4 px-3 py-1.5 rounded-full bg-cyan-500 text-slate-950 font-semibold text-xs shadow-lg flex items-center gap-1 cursor-pointer"
+                  className="absolute bottom-3 right-4 px-3 py-1.5 rounded-full bg-cyan-500 on-accent font-semibold text-xs shadow-lg flex items-center gap-1 cursor-pointer"
                 >
                   <ArrowDown className="w-3.5 h-3.5" />
                   <span>↓ 回到最新</span>
@@ -639,7 +661,7 @@ export function AgentChatModal() {
                   type="button"
                   disabled={bucket.sending && !draft.trim()}
                   onClick={handleSend}
-                  className="px-4 py-2.5 rounded-2xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-4 py-2.5 rounded-2xl bg-sky-500 hover:bg-sky-400 on-accent font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>发送</span>

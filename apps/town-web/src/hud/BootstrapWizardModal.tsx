@@ -30,7 +30,17 @@ export function BootstrapWizardModal() {
   const [baseUrl, setBaseUrl] = useState('https://api.deepseek.com/v1');
   const [apiKey, setApiKey] = useState('');
   const [createdEndpointId, setCreatedEndpointId] = useState<string | null>(null);
-  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  /**
+   * Models the endpoint reported, as objects.
+   *
+   * `fetch-models` grew from `string[]` to `{id, displayName?, contextLimit?}[]`
+   * when the vault panel needed the context window; this consumer kept the old
+   * shape, so the wizard no longer compiled. The select picks `m.id` and shows
+   * `m.displayName` when the provider supplies one.
+   */
+  const [fetchedModels, setFetchedModels] = useState<
+    Array<{ id: string; displayName?: string; contextLimit?: number }>
+  >([]);
   const [selectedModel, setSelectedModel] = useState('');
 
   /*
@@ -166,7 +176,8 @@ export function BootstrapWizardModal() {
       setCreatedEndpointId(endpoint.endpoint_id);
       const { models } = await townApi.fetchEndpointModels(endpoint.endpoint_id);
       setFetchedModels(models);
-      if (models[0]) setSelectedModel(models[0]);
+      // `models` are objects now, so the pre-selected value is the id.
+      if (models[0]) setSelectedModel(models[0].id);
       addToast({ title: '已连接并拉取模型', message: `发现 ${models.length} 个可用模型`, level: 'info' });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '拉取模型失败，请检查地址与密钥');
@@ -199,11 +210,17 @@ export function BootstrapWizardModal() {
 
   if (isLoginOnly) {
     return (
-      <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
-        <form onSubmit={(e) => void handleLogin(e)} className="holo-glass rounded-3xl w-full max-w-md p-6 space-y-4">
-          <div className="flex items-center gap-2 text-sky-300 font-semibold text-base">
-            <KeyRound className="w-5 h-5" />
-            <span>AI Town OS · 镇长登录验证</span>
+      <div className="fixed inset-0 z-50 login-backdrop flex items-center justify-center p-4">
+        <div className="absolute inset-0 login-grid pointer-events-none" />
+        <form onSubmit={(e) => void handleLogin(e)} className="relative holo-glass rounded-3xl w-full max-w-md p-6 space-y-4">
+          <div className="flex items-center gap-2.5 text-sky-300 font-semibold text-base">
+            <span className="grid place-items-center w-8 h-8 rounded-xl bg-sky-500/15 border border-sky-400/30">
+              <KeyRound className="w-4 h-4" />
+            </span>
+            <div>
+              <div>AI Town OS</div>
+              <div className="text-[11px] font-normal text-slate-400">镇长登录验证</div>
+            </div>
           </div>
           {errorMsg && (
             <div className="text-xs text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-xl p-2.5">
@@ -227,7 +244,7 @@ export function BootstrapWizardModal() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 required
-                className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+                className="mt-1 w-full rounded-xl bg-slate-900/70 border border-slate-700/80 focus:border-sky-400/70 focus:outline-none px-3 py-2 text-slate-100 transition"
               />
             </label>
             <label className="block">
@@ -237,14 +254,14 @@ export function BootstrapWizardModal() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
-                className="mt-1 w-full rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 text-slate-100"
+                className="mt-1 w-full rounded-xl bg-slate-900/70 border border-slate-700/80 focus:border-sky-400/70 focus:outline-none px-3 py-2 text-slate-100 transition"
               />
             </label>
           </div>
           <button
             type="submit"
             disabled={busy || locked}
-            className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer disabled:opacity-60"
+            className="w-full py-2.5 rounded-xl bg-gradient-to-b from-sky-400 to-sky-500 hover:from-sky-300 hover:to-sky-400 on-accent font-semibold text-xs shadow-lg shadow-sky-500/25 transition cursor-pointer disabled:opacity-60"
           >
             {locked ? `锁定中 ${remainingSec}s` : busy ? '验证中…' : '进入 3D 全息城镇'}
           </button>
@@ -343,7 +360,7 @@ export function BootstrapWizardModal() {
               <button
                 type="button"
                 onClick={() => setStep(bootstrapStatus?.hasUsers ? 3 : 2)}
-                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 on-accent font-semibold cursor-pointer"
               >
                 下一步 →
               </button>
@@ -394,7 +411,7 @@ export function BootstrapWizardModal() {
               <button
                 type="submit"
                 disabled={busy}
-                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 on-accent font-semibold cursor-pointer"
               >
                 {busy ? '创建中…' : '创建并进入第 3 步'}
               </button>
@@ -469,8 +486,8 @@ export function BootstrapWizardModal() {
                     className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
                   >
                     {fetchedModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
+                      <option key={m.id} value={m.id}>
+                        {m.displayName && m.displayName !== m.id ? `${m.displayName} (${m.id})` : m.id}
                       </option>
                     ))}
                   </select>
@@ -485,7 +502,7 @@ export function BootstrapWizardModal() {
                   type="button"
                   disabled={busy || !selectedModel.trim()}
                   onClick={() => void handleRegisterAndFinish()}
-                  className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold cursor-pointer"
+                  className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 on-accent font-semibold cursor-pointer"
                 >
                   挂载模型并点亮城镇
                 </button>

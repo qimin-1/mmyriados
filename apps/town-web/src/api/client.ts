@@ -219,6 +219,21 @@ export const townApi = {
     }),
 
   getAgents: () => requestJson<{ agents: TownAgent[] }>('/api/agents'),
+  /** Edits one agent's routing knobs; `null` clears a pin back to the pool. */
+  patchAgent: (
+    agentId: string,
+    body: {
+      display_name?: string;
+      routing_tag?: string;
+      preferred_model_id?: string | null;
+      pinned_zone_id?: string | null;
+      persona_card?: string;
+    },
+  ) =>
+    requestJson<{ agent: TownAgent }>(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   recallAgent: (agentId: string) =>
     requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/recall`, { method: 'POST' }),
   getAgentMessages: (agentId: string, limit = 15, beforeSeq?: number) => {
@@ -273,19 +288,35 @@ export const townApi = {
   abortAgent: (agentId: string) =>
     requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/abort`, { method: 'POST' }),
 
+  /*
+   * GET and PUT both answer `{ prompt: row }`; the row is what carries
+   * `active_prompt_text` / `factory_default_text`. The declaration here used to
+   * be the flat row, so the inspector read `res.active_prompt_text` off the
+   * envelope and always got `undefined` — the prompt tab rendered an empty
+   * textarea and a save of that empty text would have wiped the template.
+   */
   getPrompt: (key: string) =>
-    requestJson<{ template_key: string; active_prompt_text: string; factory_default_text: string; version_num: number }>(
-      `/api/prompts/${encodeURIComponent(key)}`,
-    ),
+    requestJson<{
+      prompt: {
+        template_key: string;
+        active_prompt_text: string;
+        factory_default_text: string;
+        version_num: number;
+      };
+    }>(`/api/prompts/${encodeURIComponent(key)}`),
   updatePrompt: (key: string, activePromptText: string) =>
-    requestJson<{ ok: boolean }>(`/api/prompts/${encodeURIComponent(key)}`, {
-      method: 'PUT',
-      body: JSON.stringify({ activePromptText }),
-    }),
+    requestJson<{ prompt: { active_prompt_text: string } }>(
+      `/api/prompts/${encodeURIComponent(key)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ activePromptText }),
+      },
+    ),
   resetPrompt: (key: string) =>
-    requestJson<{ ok: boolean; active_prompt_text?: string }>(`/api/prompts/${encodeURIComponent(key)}/reset`, {
-      method: 'POST',
-    }),
+    requestJson<{ ok: boolean; prompt: { active_prompt_text: string } }>(
+      `/api/prompts/${encodeURIComponent(key)}/reset`,
+      { method: 'POST' },
+    ),
 
   getEndpoints: () => requestJson<{ endpoints: ApiEndpointRecord[] }>('/api/endpoints'),
   createEndpoint: async (body: {
