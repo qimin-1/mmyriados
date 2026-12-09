@@ -30,6 +30,9 @@ declare module 'fastify' {
   }
 }
 
+/** Inbound IM callbacks; authenticated by provider HMAC, not by session. */
+const IM_CALLBACK_PREFIX = '/api/im/callback/';
+
 const EXEMPT_EXACT_PATHS = new Set<string>([
   '/api/health',
   '/api/auth/setup',
@@ -142,6 +145,19 @@ export function registerAuthHook(app: FastifyInstance, ctx: TownServerContext): 
     }
 
     if (EXEMPT_EXACT_PATHS.has(pathname)) {
+      return;
+    }
+
+    /*
+     * IM callbacks are exempt from the session gate.
+     *
+     * A chat platform cannot hold the owner's session cookie: it POSTs on its own
+     * behalf when a button is tapped. The endpoint is not open though — it
+     * verifies the provider's HMAC over the raw body against that channel's own
+     * vault secret, and an unconfigured provider is refused outright. Without
+     * this exemption the route could never be reached at all.
+     */
+    if (pathname.startsWith(IM_CALLBACK_PREFIX)) {
       return;
     }
 

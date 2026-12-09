@@ -23,6 +23,7 @@ import {
   VaultCipher,
   VaultSecretService,
 } from '@ai-town/vault-security';
+import type { ImChannel } from '@ai-town/zone-gateway';
 import { DepotService, ZoneGatewayService } from '@ai-town/zone-gateway';
 import { ProcessSupervisor } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
@@ -61,6 +62,8 @@ export interface TownServerContext {
   readonly factExtractor: NativeFactExtractor;
   readonly proxyTokenRegistry: InternalProxyTokenRegistry;
   readonly imNotifier: ImNotifier;
+  /** Rebuilds IM channels from config + vault; used by the save route. */
+  readonly buildImChannels: () => Promise<ImChannel[]>;
   /** Assigned once the WS hub exists (declared late in this factory). */
   selfHealing: SelfHealingService;
   /** Populated by the entrypoint once the hunt scheduler is constructed. */
@@ -208,20 +211,26 @@ export async function createTownServerContext(
 
   // IM channels (spec 8.2). Each entry names a vault alias; the plaintext
   // webhook/token is resolved here and never leaves this scope.
-  const imChannelConfigs = (await configStore
-    .getValue('im.channels')
-    .catch(() => [])) as ImChannelConfig[] | [] | unknown;
+  /**
+   * Builds the live IM channels from `im.channels` and the vault.
+   *
+   * A channel whose secret does not resolve is skipped: a half-configured
+   * provider must not break startup, and it must not pretend to be loadable in
+   * the console either. Called at boot and again whenever the owner saves the
+   * form, so the two paths resolve secrets identically.
+   */
+  const buildImChannels = async (): Promise<ImChannel[]> => {
+    const configured = (await configStore.getValue('im.channels').catch(() => [])) as unknown;
+    if (!Array.isArray(configured)) return [];
+    return configured.flatMap((entry) => {
+      const cfg = entry as ImChannelConfig;
+      const resolved = vaultCipher.readAll()[cfg.secretAlias];
+      if (!resolved) return [];
+      return [buildChannel({ ...cfg, options: { ...cfg.options, webhookUrl: resolved } }, fetch)];
+    });
+  };
 
-  const imChannels = Array.isArray(imChannelConfigs)
-    ? imChannelConfigs.flatMap((entry) => {
-        const cfg = entry as ImChannelConfig;
-        // Only build a channel when its secret actually resolves; a half
-        // configured provider must not break startup.
-        const resolved = vaultCipher.readAll()[cfg.secretAlias];
-        if (!resolved) return [];
-        return [buildChannel({ ...cfg, options: { ...cfg.options, webhookUrl: resolved } }, fetch)];
-      })
-    : [];
+  const imChannels = await buildImChannels();
 
   const imNotifier = new ImNotifier({
     channels: imChannels,
@@ -379,6 +388,7 @@ export async function createTownServerContext(
     factExtractor,
     proxyTokenRegistry,
     imNotifier,
+    buildImChannels,
     selfHealing: undefined as unknown as SelfHealingService,
     wsHub: null as unknown as TownWebSocketHub,
     internalProxy,

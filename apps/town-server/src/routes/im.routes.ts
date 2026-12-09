@@ -15,6 +15,8 @@ import type { FastifyInstance } from 'fastify';
 import type { ApprovalCardInput } from '@ai-town/zone-gateway';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
+import { parseImIntent, verifyImSignature } from '../services/im-callback.js';
+import { decideApprovalTx } from '../services/approval-decision.js';
 
 const ChannelKindSchema = z.enum(['FEISHU', 'WECOM', 'DINGTALK', 'TELEGRAM', 'BARK']);
 
@@ -89,11 +91,25 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
       await ctx.configStore.patchConfig('im.digest_enabled', parsed.data.digestEnabled, 'OWNER');
     }
 
+    /*
+     * Apply the change now.
+     *
+     * The notifier used to be built once at boot, so this answered
+     * "appliesAfterRestart: true" and an operator who had just configured a bot
+     * could not send a test card without restarting the server. Rebuilding the
+     * channel objects here is cheap and makes the screen honest.
+     */
+    const liveChannels = await ctx.buildImChannels().catch(() => []);
+    ctx.imNotifier.reload({
+      channels: liveChannels,
+      ...(parsed.data.quietHours !== undefined ? { quietHoursSpec: parsed.data.quietHours } : {}),
+    });
+
     return {
       ok: true,
       channels: parsed.data.channels.length,
-      // The notifier is built at boot, so say when the change takes effect.
-      appliesAfterRestart: true,
+      appliesAfterRestart: false,
+      loadedKinds: ctx.imNotifier.loadedKinds(),
     };
   });
 
@@ -103,6 +119,94 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
    * Reports honestly: a channel that is configured but not loaded yet, a channel
    * whose send fails, and a successful send are three distinct answers.
    */
+  /*
+   * Inbound callback from a chat app.
+   *
+   * An approval card sent to Feishu/WeCom/DingTalk/Telegram used to be a dead
+   * end: the platforms POST back when a button is tapped and nothing listened,
+   * so the owner had to open the console anyway. This accepts the callback,
+   * verifies the provider's HMAC over the raw body, and applies the same
+   * decision the HTTP route does.
+   *
+   * The signing secret is the channel's own vault secret, so a callback is only
+   * trusted if that channel is configured — an unconfigured provider cannot be
+   * forged into an approval.
+   */
+  app.post('/api/im/callback/:provider', async (request, reply) => {
+    const { provider } = request.params as { provider: string };
+    const known = ['FEISHU', 'WECOM', 'DINGTALK', 'TELEGRAM'] as const;
+    const typed = known.find((row) => row === provider.toUpperCase());
+    if (!typed) {
+      return reply.code(404).send({ error: 'UNKNOWN_PROVIDER', provider });
+    }
+
+    const rawBody =
+      typeof request.body === 'string' ? request.body : JSON.stringify(request.body ?? {});
+    const channels = await ctx.configStore
+      .getValue('im.channels')
+      .then((value) => (Array.isArray(value) ? value : []))
+      .catch(() => []);
+    const channel = channels.find(
+      (row) => (row as { kind?: string }).kind === typed,
+    ) as { secretAlias?: string } | undefined;
+    if (!channel?.secretAlias) {
+      return reply.code(404).send({ error: 'CHANNEL_NOT_CONFIGURED', provider: typed });
+    }
+
+    const secret = ctx.vaultCipher.readAll()[channel.secretAlias];
+    if (!secret) {
+      return reply.code(503).send({ error: 'SIGNING_SECRET_UNAVAILABLE', provider: typed });
+    }
+
+    const signature =
+      (request.headers['x-town-signature'] as string | undefined) ??
+      (request.headers['x-signature'] as string | undefined);
+    const verified = verifyImSignature({ rawBody, signatureHeader: signature, secret });
+    if (!verified.ok) {
+      ctx.wsHub.publishAlert('TOAST_WARNING', {
+        reason: `IM ${typed} callback rejected: ${verified.reason ?? 'bad signature'}`,
+      });
+      return reply.code(401).send({ error: 'BAD_SIGNATURE', reason: verified.reason });
+    }
+
+    const intent = parseImIntent(typed, request.body);
+    if (!intent) {
+      return reply.code(400).send({ error: 'UNHANDLED_CALLBACK' });
+    }
+
+    if (intent.kind === 'CHAT') {
+      const text = ctx.scrubber.scrub(intent.text).slice(0, 2000);
+      await ctx.eventQueue.enqueueEvent(ctx.pool, {
+        eventType: 'USER_DIRECTIVE',
+        targetAgentId: 'mayor',
+        priority: 100,
+        payload: { directiveText: text, fromIm: typed },
+      });
+      return { ok: true, handled: 'CHAT', queuedFor: 'mayor' };
+    }
+
+    const result = await decideApprovalTx({
+      pool: ctx.pool,
+      approvalId: intent.approvalId,
+      decision: intent.kind === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+      decidedBy: `IM:${typed}`,
+      stopZone: (zoneId, reason) => ctx.supervisor.stopZone(zoneId, reason),
+      enqueueDispatch: async ({ taskId, agentId, approvalId }) => {
+        await ctx.eventQueue.enqueueEvent(ctx.pool, {
+          eventType: 'TASK_DISPATCH',
+          targetAgentId: agentId,
+          urgent: true,
+          priority: 100,
+          payload: { taskId, resumedFromApproval: approvalId },
+        });
+      },
+    });
+
+    return result.ok
+      ? { ok: true, handled: intent.kind, effects: result.effects }
+      : { ok: false, handled: intent.kind, reason: result.reason };
+  });
+
   app.post('/api/im/test', async (request, reply) => {
     const parsed = TestSchema.safeParse(request.body ?? {});
     if (!parsed.success) {

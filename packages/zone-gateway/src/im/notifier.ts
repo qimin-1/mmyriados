@@ -25,10 +25,32 @@ export interface SendResult {
 }
 
 export class ImNotifier {
-  private readonly window: QuietWindow | null;
+  private window: QuietWindow | null;
+  private channels: readonly ImChannel[];
 
   constructor(private readonly deps: NotifierDeps) {
     this.window = parseQuietHours(deps.quietHoursSpec);
+    this.channels = [...deps.channels];
+  }
+
+  /**
+   * Replaces the live channel set without a restart.
+   *
+   * The notifier was built once at boot, so saving channels in the console
+   * answered "applies after restart" and an operator who had just configured a
+   * bot could not send a test card from the same screen. The quiet-hours window
+   * is re-parsed here too, because it is edited on the same form.
+   */
+  reload(input: { channels?: ImChannel[]; quietHoursSpec?: string }): void {
+    if (input.channels) this.channels = [...input.channels];
+    if (input.quietHoursSpec !== undefined) {
+      this.window = parseQuietHours(input.quietHoursSpec);
+    }
+  }
+
+  /** Channel kinds currently loaded; lets the console show what is actually live. */
+  loadedKinds(): string[] {
+    return this.channels.map((channel) => channel.kind);
   }
 
   /** True when a non-urgent message would currently be suppressed. */
@@ -39,13 +61,13 @@ export class ImNotifier {
   }
 
   async send(message: ImMessage): Promise<SendResult> {
-    if (this.deps.channels.length === 0) {
+    if (this.channels.length === 0) {
       return { delivered: 0, suppressed: 0, failed: 0, reason: 'NO_CHANNELS' };
     }
     if (!message.urgent && this.inQuietHours()) {
       return {
         delivered: 0,
-        suppressed: this.deps.channels.length,
+        suppressed: this.channels.length,
         failed: 0,
         reason: 'QUIET_HOURS',
       };
@@ -53,7 +75,7 @@ export class ImNotifier {
 
     let delivered = 0;
     let failed = 0;
-    for (const channel of this.deps.channels) {
+    for (const channel of this.channels) {
       const result = await channel.send(message);
       if (result.ok) {
         delivered += 1;

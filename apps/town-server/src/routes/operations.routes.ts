@@ -4,6 +4,7 @@ import { withTransaction } from '@ai-town/kernel-core';
 import { recordPlaybookOutcome } from '@ai-town/municipal-zones';
 import { approveOrRejectTaskTx, recordInspectionProbeTx } from '@ai-town/zone-gateway';
 import type { TownServerContext } from '../context.js';
+import { decideApprovalTx } from '../services/approval-decision.js';
 import { readInjectedPlaybooks } from '../services/tool-repo-memory.js';
 
 const DecideApprovalSchema = z.object({
@@ -223,51 +224,34 @@ export function registerOperationsRoutes(
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
 
-    const res = await ctx.pool.query<Record<string, unknown>>(
-      `UPDATE approval_requests
-       SET status = $2, decided_by = $3, decided_at = NOW()
-       WHERE approval_id = $1 AND status = 'PENDING'
-       RETURNING *`,
-      [id, parsed.data.decision, request.townUser?.username ?? 'OWNER'],
-    );
-    const approval = res.rows[0];
-    if (!approval) {
-      return reply.code(404).send({ error: 'NOT_FOUND', message: 'Pending approval not found' });
-    }
+    /*
+     * One decision path for every entry point.
+     *
+     * An IM card, the phone, and this route all have to mean the same thing by
+     * "approve": mark the row, then resume the parked task and wake its agent.
+     * Keeping the logic here made a second caller a copy of it.
+     */
+    const result = await decideApprovalTx({
+      pool: ctx.pool,
+      approvalId: id,
+      decision: parsed.data.decision,
+      decidedBy: request.townUser?.username ?? 'OWNER',
+      stopZone: (zoneId, reason) => ctx.supervisor.stopZone(zoneId, reason),
+      enqueueDispatch: async ({ taskId, agentId, approvalId }) => {
+        await ctx.eventQueue.enqueueEvent(ctx.pool, {
+          eventType: 'TASK_DISPATCH',
+          targetAgentId: agentId,
+          urgent: true,
+          priority: 100,
+          payload: { taskId, resumedFromApproval: approvalId },
+        });
+      },
+    });
 
-    const frozen = (approval['frozen_call_args'] as Record<string, unknown>) ?? {};
-    if (parsed.data.decision === 'APPROVED') {
-      if (frozen['action'] === 'DELETE_ZONE' && typeof frozen['zoneId'] === 'string') {
-        await ctx.supervisor.stopZone(frozen['zoneId'], 'STOPPED');
-        await ctx.pool.query(`DELETE FROM zones WHERE zone_id = $1`, [frozen['zoneId']]);
-      }
-      if (approval['task_id']) {
-        const taskId = String(approval['task_id']);
-        const tRes = await ctx.pool.query<{ assigned_agent_id: string | null }>(
-          `UPDATE tasks SET status = 'QUEUED', priority = 100
-           WHERE task_id = $1 AND status = 'SUSPENDED_APPROVAL'
-           RETURNING assigned_agent_id`,
-          [taskId],
-        );
-        const assignedAgentId = tRes.rows[0]?.assigned_agent_id;
-        if (assignedAgentId) {
-          await ctx.pool.query(
-            `UPDATE agents SET lifecycle_state = 'DISPATCHED', wait_priority = 100, queued_since = NOW()
-             WHERE agent_id = $1 AND lifecycle_state = 'SUSPENDED_APPROVAL'`,
-            [assignedAgentId],
-          );
-          await ctx.eventQueue.enqueueEvent(ctx.pool, {
-            eventType: 'TASK_DISPATCH',
-            targetAgentId: assignedAgentId,
-            urgent: true,
-            priority: 100,
-            payload: { taskId, resumedFromApproval: id },
-          });
-        }
-      }
+    if (!result.ok) {
+      return reply.code(404).send({ error: 'NOT_FOUND', message: result.reason });
     }
-
-    return { ok: true, approval };
+    return { ok: true, approval: result.approval, effects: result.effects };
   });
 
   // ---- Inspection / approval plane -------------------------------------
