@@ -19,6 +19,10 @@ import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
 import { buildWorldDigest } from './services/world-digest.js';
 import { decideZoneAdmission } from './services/zone-admission-policy.js';
+import {
+  decideSecretPark,
+  findMissingSecrets,
+} from './services/zone-secret-requirement.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { FoundryAuthor } from './services/foundry-author.js';
 import { cloneUpstreamRepo } from './services/foundry-clone.js';
@@ -154,6 +158,72 @@ async function main(): Promise<void> {
         actionSummary: decision.request.actionSummary,
       });
       return { requiresApproval: true, approvalId, reason: decision.reason };
+    },
+    /**
+     * Spec §7.2 step 4: a manifest that names secrets the vault lacks parks the
+     * build. The manifest is read from the staged package, not from `zones`,
+     * because nothing is registered yet.
+     */
+    parkForMissingSecrets: async (input: {
+      zoneId: string;
+      displayName: string;
+      stagedDir: string;
+    }) => {
+      // `node:fs` here is the synchronous API; the manifest is small and this
+      // runs once per published zone.
+      let manifestRaw: string;
+      try {
+        manifestRaw = fs.readFileSync(path.join(input.stagedDir, 'zone.manifest.json'), 'utf8');
+      } catch {
+        return { requiresOwner: false, reason: 'no manifest to inspect' };
+      }
+
+      let declared: string[] = [];
+      try {
+        const parsed = JSON.parse(manifestRaw) as { allowed_secret_aliases?: unknown };
+        declared = Array.isArray(parsed.allowed_secret_aliases)
+          ? parsed.allowed_secret_aliases.filter((a): a is string => typeof a === 'string')
+          : [];
+      } catch {
+        return { requiresOwner: false, reason: 'manifest is not valid JSON' };
+      }
+      if (declared.length === 0) return { requiresOwner: false, reason: 'zone declares no secrets' };
+
+      const report = findMissingSecrets({
+        declaredAliases: declared,
+        configured: (alias) => ctx.vaultCipher.hasSecret(alias),
+      });
+      const park = decideSecretPark({
+        zoneId: input.zoneId,
+        displayName: input.displayName,
+        report,
+      });
+      if (!park.requiresApproval || !park.request) {
+        return { requiresOwner: false, reason: park.reason };
+      }
+
+      const res = await pool.query<{ approval_id: string }>(
+        `INSERT INTO approval_requests
+           (agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
+         VALUES ($1, $2, $3, $4, $5::jsonb, 'PENDING')
+         RETURNING approval_id`,
+        [
+          park.request.agentId,
+          park.request.zoneId,
+          park.request.riskCategory,
+          park.request.actionSummary,
+          JSON.stringify(park.request.frozenCallArgs),
+        ],
+      );
+      const approvalId = res.rows[0]!.approval_id;
+      // The console turns this into the vault intake card; the phone shows a card.
+      ctx.wsHub.publishAlert('VAULT_SECRET_REQUIRED', {
+        approvalId,
+        zoneId: input.zoneId,
+        aliases: park.request.frozenCallArgs['vaultIntakeAliases'],
+        summary: park.request.actionSummary,
+      });
+      return { requiresOwner: true, approvalId, reason: park.reason };
     },
     author: new FoundryAuthor({
       piCliPath: foundryPiCliPath,

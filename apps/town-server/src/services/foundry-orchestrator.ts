@@ -61,6 +61,16 @@ export interface FoundryDeps {
     displayName: string;
     stagedDir: string;
   }) => Promise<{ requiresApproval: boolean; approvalId?: string; reason: string }>;
+  /**
+   * Parks a build whose manifest names secrets the vault does not have
+   * (spec §7.2 step 4). Absent means "assume every secret is present", which is
+   * right for a host with no vault configured.
+   */
+  parkForMissingSecrets?: (input: {
+    zoneId: string;
+    displayName: string;
+    stagedDir: string;
+  }) => Promise<{ requiresOwner: boolean; approvalId?: string; reason: string }>;
 }
 
 export interface FoundryResult {
@@ -314,6 +324,30 @@ export class FoundryOrchestrator {
               ? `package staged; waiting for approval ${gate.approvalId}`
               : gate.reason,
           ...(gate.approvalId !== undefined ? { pendingApprovalId: gate.approvalId } : {}),
+        };
+      }
+    }
+
+    /*
+     * Spec §7.2 step 4: a zone that needs an owner credential parks until the
+     * vault has it. Runs before any slot allocation or file copy, for the same
+     * reason the admission gate does; the manifest is read from the staged
+     * package, where the author wrote it.
+     */
+    if (this.deps.parkForMissingSecrets) {
+      const park = await this.deps.parkForMissingSecrets({
+        zoneId,
+        displayName: title,
+        stagedDir: zoneDir,
+      });
+      if (park.requiresOwner) {
+        this.pulse('', `new zone ${zoneId} waits for vault secrets: ${park.reason}`);
+        return {
+          ok: false,
+          reason: park.approvalId
+            ? `package staged; waiting for vault secrets (approval ${park.approvalId})`
+            : `waiting for vault secrets: ${park.reason}`,
+          ...(park.approvalId ? { pendingApprovalId: park.approvalId } : {}),
         };
       }
     }
