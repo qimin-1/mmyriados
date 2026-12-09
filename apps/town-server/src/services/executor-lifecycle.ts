@@ -119,7 +119,14 @@ export interface TaskExecutorDeps {
       wishText: string;
       kind: string;
       repoUrl?: string;
-    }): Promise<{ ok: boolean; zoneId?: string; reason?: string; rounds: number }>;
+    }): Promise<{
+      ok: boolean;
+      zoneId?: string;
+      reason?: string;
+      rounds: number;
+      /** Set when the registration waits on a NEW_ZONE_INSTALL approval. */
+      pendingApprovalId?: string;
+    }>;
   };
   /** Abort controllers keyed by agent, so the abort route can cancel a live call. */
   activeAbortControllers: Map<string, AbortController>;
@@ -432,6 +439,26 @@ export class TaskExecutor {
           zoneId: task.target_zone_id,
           taskId: task.task_id,
           zoneId2: result.zoneId,
+        });
+        return;
+      }
+
+      /*
+       * A parked registration is an outcome, not a failure: the package is
+       * built and staged and an owner decision finishes it. Feeding it to the
+       * heal ladder would rebuild the same zone and file a second request.
+       */
+      if (result.pendingApprovalId) {
+        await this.deps.pool
+          .query("UPDATE tasks SET status = 'SUSPENDED_APPROVAL' WHERE task_id = $1", [
+            task.task_id,
+          ])
+          .catch(() => undefined);
+        this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+          agentId: agent.agent_id,
+          lifecycleState: 'SUSPENDED_APPROVAL',
+          taskId: task.task_id,
+          approvalId: result.pendingApprovalId,
         });
         return;
       }

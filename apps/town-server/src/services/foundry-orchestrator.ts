@@ -50,6 +50,17 @@ export interface FoundryDeps {
   ) => Promise<{ commitSha: string; files: string[]; license?: string }>;
   /** Host binaries the generated adapter may rely on. */
   probeHostTools?: () => Promise<string[]>;
+  /**
+   * Admission gate for a new zone (spec §1.3, `NEW_ZONE_INSTALL`).
+   *
+   * Absent means "register immediately", which is what a host without an
+   * autonomy setting wants; the entrypoint supplies the real gate.
+   */
+  gateZoneRegister?: (input: {
+    zoneId: string;
+    displayName: string;
+    stagedDir: string;
+  }) => Promise<{ requiresApproval: boolean; approvalId?: string; reason: string }>;
 }
 
 export interface FoundryResult {
@@ -57,6 +68,12 @@ export interface FoundryResult {
   zoneId?: string;
   reason?: string;
   rounds: number;
+  /**
+   * Set when the registration is parked on an approval request. The build is not
+   * a failure: the package is staged and an owner decision finishes it, so the
+   * caller must not treat this like a failed round.
+   */
+  pendingApprovalId?: string;
 }
 
 const SCAFFOLD_BY_KIND: Record<string, string> = {
@@ -191,9 +208,26 @@ export class FoundryOrchestrator {
         // ---- 5. publish ------------------------------------------------
         const published = await this.publishZone(task.zoneSlug, zoneDir, task.title);
         if (!published.ok) {
+          // A parked registration is not a failed round: the caller keeps the task
+          // waiting on the approval instead of feeding it to the heal ladder.
+          if (published.pendingApprovalId) {
+            return {
+              ok: false,
+              reason: published.reason,
+              rounds: round,
+              pendingApprovalId: published.pendingApprovalId,
+            };
+          }
           return { ok: false, reason: published.reason, rounds: round };
         }
-        return { ok: true, zoneId: published.zoneId, rounds: round };
+        return {
+          ok: true,
+          zoneId: published.zoneId,
+          rounds: round,
+          ...(published.pendingApprovalId
+            ? { pendingApprovalId: published.pendingApprovalId }
+            : {}),
+        };
       }
 
       return {
@@ -251,12 +285,37 @@ export class FoundryOrchestrator {
     zoneSlug: string,
     zoneDir: string,
     title: string,
-  ): Promise<{ ok: boolean; zoneId?: string; reason?: string }> {
+  ): Promise<{ ok: boolean; zoneId?: string; reason?: string; pendingApprovalId?: string }> {
     const zoneId = `zone-ext-${zoneSlug}`;
     const zonesRoot = path.join(this.deps.dataDir, 'zones');
     const target = safeJoin(zonesRoot, zoneId);
     if (!target) {
       return { ok: false, reason: 'resolved publish path escapes the zones root' };
+    }
+
+    /*
+     * The admission gate runs before any slot allocation or file copy:
+     * allocating a slot for a zone that may be rejected would leave a hole in
+     * the grid, and copying the package would put it where the runtime could
+     * already load it.
+     */
+    if (this.deps.gateZoneRegister) {
+      const gate = await this.deps.gateZoneRegister({
+        zoneId,
+        displayName: title,
+        stagedDir: zoneDir,
+      });
+      if (gate.requiresApproval) {
+        this.pulse('', `new zone ${zoneId} parked for approval ${gate.approvalId ?? '?'}`);
+        return {
+          ok: false,
+          reason:
+            gate.approvalId !== undefined
+              ? `package staged; waiting for approval ${gate.approvalId}`
+              : gate.reason,
+          ...(gate.approvalId !== undefined ? { pendingApprovalId: gate.approvalId } : {}),
+        };
+      }
     }
 
     const occupied = await listOccupiedSlots(this.deps.pool);
@@ -291,7 +350,11 @@ export class FoundryOrchestrator {
         typeof manifest['display_name'] === 'string' ? manifest['display_name'] : title,
       category: typeof manifest['category'] === 'string' ? manifest['category'] : 'MUNICIPAL',
       adapterType:
-        typeof manifest['adapter_type'] === 'string' ? manifest['adapter_type'] : 'LOCAL_CLI',
+        typeof manifest['adapter_type'] === 'string'
+          ? manifest['adapter_type']
+          // `LOCAL_CLI` is not in the adapter enum; a manifest that omits the
+          // field used to register a zone no reader recognises.
+          : 'LOCAL_CLI_PTY',
       lifecycleMode:
         typeof manifest['lifecycle_mode'] === 'string'
           ? manifest['lifecycle_mode']

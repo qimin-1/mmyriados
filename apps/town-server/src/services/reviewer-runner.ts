@@ -17,6 +17,8 @@
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
+import { readZoneProbeDeclarations } from './zone-probe-declarations.js';
+
 export interface ReviewerRunnerDeps {
   pool: Pool;
   hmacSecret: string;
@@ -76,6 +78,8 @@ export interface ReviewerRunnerDeps {
    * runs unchanged.
    */
   promoteHorizon?: (taskId: string) => Promise<unknown>;
+  /** Zone packages root, so a zone's own inspection probes can be read. */
+  readonly dataDir?: string;
 }
 
 interface ReviewTaskRow {
@@ -225,9 +229,25 @@ export class ReviewerRunner {
 
     const summary = checkpoint.rows[0]?.compacted_summary ?? '';
     const objective = JSON.stringify(task.objective_spec).slice(0, 800);
+
+    /*
+     * A zone built by the foundry declares its own read-only probes. They were
+     * never read, so every review used a generic workspace diff and the author's
+     * "this is how you check my zone" intent was lost.
+     */
+    const declared = this.deps.dataDir
+      ? await readZoneProbeDeclarations(this.deps.dataDir, task.target_zone_id).catch(() => ({
+          probes: [],
+        }))
+      : { probes: [] };
+    const probeLine =
+      declared.probes.length > 0
+        ? `\nzoneProbes=${declared.probes.map((probe) => `${probe.name}(${probe.kind})`).join(',')}`
+        : '';
+
     return this.deps.scrubber.scrub(
       `objective=${objective}\nsummary=${summary || '(workers produced no summary)'}\n` +
-        `tokens=${task.tokens_consumed}\nrework=${task.rework_count}`,
+        `tokens=${task.tokens_consumed}\nrework=${task.rework_count}${probeLine}`,
     );
   }
 

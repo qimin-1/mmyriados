@@ -18,6 +18,7 @@ import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
 import { buildWorldDigest } from './services/world-digest.js';
+import { decideZoneAdmission } from './services/zone-admission-policy.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { FoundryAuthor } from './services/foundry-author.js';
 import { cloneUpstreamRepo } from './services/foundry-clone.js';
@@ -105,6 +106,55 @@ async function main(): Promise<void> {
     wsHub: ctx.wsHub,
     scrubber: ctx.scrubber,
     dataDir: ctx.dataDir,
+    /**
+     * Spec §1.3: a new zone registration is an approval in the two guarded
+     * modes. The mode is read per publish, so switching it in the console
+     * applies to the next build without a restart.
+     */
+    gateZoneRegister: async (input: {
+      zoneId: string;
+      displayName: string;
+      stagedDir: string;
+    }) => {
+      const mode = await ctx.configStore
+        .getValue('global.autonomy_mode')
+        .then((value) => (typeof value === 'string' ? value : 'FULL_OPEN_SANDBOX'))
+        .catch(() => 'FULL_OPEN_SANDBOX');
+
+      const decision = decideZoneAdmission({
+        zoneId: input.zoneId,
+        displayName: input.displayName,
+        stagedDir: input.stagedDir,
+        autonomyMode: mode as 'FULL_OPEN_SANDBOX' | 'BALANCED_GUARDED' | 'STRICT_SUPERVISED',
+      });
+      if (!decision.requiresApproval || !decision.request) {
+        return { requiresApproval: false, reason: decision.reason };
+      }
+
+      // Recording the request lives here, next to the other approval writers, so
+      // the policy module stays free of statements.
+      const res = await pool.query<{ approval_id: string }>(
+        `INSERT INTO approval_requests
+           (agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
+         VALUES ($1, $2, $3, $4, $5::jsonb, 'PENDING')
+         RETURNING approval_id`,
+        [
+          decision.request.agentId,
+          decision.request.zoneId,
+          decision.request.riskCategory,
+          decision.request.actionSummary,
+          JSON.stringify(decision.request.frozenCallArgs),
+        ],
+      );
+      const approvalId = res.rows[0]!.approval_id;
+      ctx.wsHub.publishAlert('APPROVAL_REQUIRED', {
+        approvalId,
+        riskCategory: 'NEW_ZONE_INSTALL',
+        zoneId: input.zoneId,
+        actionSummary: decision.request.actionSummary,
+      });
+      return { requiresApproval: true, approvalId, reason: decision.reason };
+    },
     author: new FoundryAuthor({
       piCliPath: foundryPiCliPath,
       agentDir: path.join(ctx.dataDir, 'zones', 'zone.foundry', 'runtime', '.pi-agent'),
@@ -480,6 +530,8 @@ async function main(): Promise<void> {
     pool,
     hmacSecret: ctx.hmacSecret,
     maxManagerReworks: 3,
+    /** A foundry-built zone declares its own read-only inspection probes. */
+    dataDir: ctx.dataDir,
     gateway: ctx.gateway as never,
     modelRouter: ctx.modelRouter as never,
     scrubber: ctx.scrubber,
