@@ -7,6 +7,15 @@ export let MAX_HOP_DEPTH = cfg('wakeup.max_hop_depth');
 export let COALESCE_WINDOW_MS = cfg('wakeup.coalesce_window_ms');
 export const TOWN_EVENTS_CHANNEL = 'town_events';
 
+/**
+ * Delivery attempts before an event that keeps failing is dead-lettered.
+ *
+ * Small on purpose: each attempt already backs off exponentially, so five tries
+ * span roughly half a minute of transient trouble. Beyond that the failure is
+ * structural and retrying only delays the alert an operator needs.
+ */
+export const MAX_DELIVERY_ATTEMPTS = 5;
+
 export type EventQueueStatus = 'PENDING' | 'PROCESSING' | 'DONE' | 'DEAD_LETTER';
 
 export interface EnqueueEventInput {
@@ -60,6 +69,7 @@ export interface EventQueueSchedulerOptions {
   readonly maxHopDepth?: number;
   readonly coalesceWindowMs?: number;
   readonly pollIntervalMs?: number;
+  readonly maxDeliveryAttempts?: number;
   readonly onDeadLetterAlert?: (alert: DeadLetterAlert) => void | Promise<void>;
 }
 

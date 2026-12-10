@@ -16,7 +16,8 @@ import { AgentToolDispatcher } from './services/agent-tool-dispatcher.js';
 import { EventDispatcher } from './services/event-dispatcher.js';
 import { bootTelegramFromTown } from './services/telegram-intake.js';
 import { decideApprovalTx } from './services/approval-decision.js';
-import { recoverStrandedReviews } from './services/review-recovery.js';
+import { runBootRecovery } from './services/boot-recovery.js';
+import { drainEventBatch } from './services/event-drain.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
@@ -726,22 +727,18 @@ async function main(): Promise<void> {
     },
   });
 
-  // Spec 2.3 + WP-02 #5: re-dispatch every task left in VERIFY_PENDING so the
-  // backlog reaches zero instead of ageing forever.
-  try {
-    const recovered = await recoverStrandedReviews(pool, ctx.eventQueue);
-    if (recovered > 0) {
-      console.log(`[recovery] re-dispatched ${recovered} stranded review(s)`);
-    }
-  } catch (err) {
-    console.error('[recovery] stranded review recovery failed', err);
-  }
+  // Spec 2.3: nothing a crash left behind may stay stranded.
+  await runBootRecovery(pool, ctx.eventQueue);
 
+  /*
+   * A failed event must not be marked done: `dispatchOne` reports `handled:false`
+   * instead of throwing, so marking the whole batch unconditionally would record
+   * success for work that never ran and lose it for good. Failures go back to
+   * PENDING with a counted attempt, and the queue's own breaker dead-letters them
+   * once the retries are spent.
+   */
   await ctx.eventQueue.start(pool, async (events) => {
-    await eventDispatcher.dispatchBatch(events as never);
-    for (const ev of events) {
-      await ctx.eventQueue.markDone(pool, ev.eventId);
-    }
+    await drainEventBatch(pool, ctx.eventQueue, eventDispatcher, events);
   });
 
   const app = await buildTownApp(ctx, { logger: true });

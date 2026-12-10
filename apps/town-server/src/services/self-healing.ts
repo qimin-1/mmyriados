@@ -5,6 +5,13 @@
  * is derived from the counters already present in the schema (`l1_retry_count`,
  * `rework_count`). That keeps the ladder inspectable after the fact instead of
  * hiding it in control flow.
+ *
+ * The ladder is strictly exclusive. The previous implementation dispatched an L2
+ * restart before deciding whether the task had already exhausted its reworks, so a
+ * task that reached L4 still emitted `HEAL_L2_RESTART` — and the dispatcher, seeing
+ * a finished job, put the task back to QUEUED. The task revived forever: measured
+ * on the live database as ten `TASK_DISPATCH {fromL2Restart}` events for tasks
+ * already marked FAILED_ESCALATED with both counters at their maximum.
  */
 import type { Pool } from 'pg';
 import { nextCronRunAfter } from '@ai-town/kernel-core';
@@ -53,7 +60,19 @@ export class SelfHealingService {
     return this.deps.now ? this.deps.now() : new Date();
   }
 
-  /** Decide and apply the next healing step for a failed task. */
+  /**
+   * Decide and apply the next healing step for a failed task.
+   *
+   * Exactly one branch runs. The order encodes the ladder:
+   *
+   *   L1  worker retries with its playbook, while attempts remain
+   *   L2  the zone process is restarted and this task's workspace cleared
+   *   L3  foundry is asked to repair the format, while reworks remain
+   *   L4  the task is isolated into the exception mailbox — nothing is dispatched
+   *
+   * A task already marked FAILED_ESCALATED is refused outright: healing it again
+   * is what produced the revive loop.
+   */
   async heal(taskId: string): Promise<HealingOutcome> {
     const res = await this.deps.pool.query<FailedTaskRow>(
       `SELECT task_id, title, status, l1_retry_count, rework_count,
@@ -66,10 +85,26 @@ export class SelfHealingService {
       return { taskId, level: 'L4_ISOLATE', escalated: false, reason: 'task not found' };
     }
 
+    /*
+     * Isolation is terminal. Without this guard every boot would re-heal the same
+     * escalated tasks, because the caller does not remember that it already did.
+     */
+    if (task.status === 'FAILED_ESCALATED') {
+      return {
+        taskId,
+        level: 'L4_ISOLATE',
+        escalated: false,
+        reason: 'already isolated; no further healing',
+      };
+    }
+    if (task.status === 'COMPLETED') {
+      return { taskId, level: 'L4_ISOLATE', escalated: false, reason: 'already completed' };
+    }
+
     const l1Max = this.deps.l1MaxRetries ?? DEFAULT_L1_MAX;
     const maxReworks = this.deps.maxManagerReworks ?? DEFAULT_MAX_REWORKS;
 
-    // L1: let the worker try again with its playbook.
+    // L1: the worker tries again with its playbook.
     if (task.l1_retry_count < l1Max) {
       await this.deps.pool.query(
         `UPDATE tasks
@@ -78,9 +113,8 @@ export class SelfHealingService {
           WHERE task_id = $1`,
         [taskId],
       );
-      // The retry has to be dispatched. Setting the row back to QUEUED without an
-      // event left the task waiting on a consumer that never comes; four foundry
-      // wishes were parked this way for thirteen hours.
+      // Setting the row back to QUEUED without an event left the task waiting on
+      // a consumer that never comes; the dispatch is part of the retry.
       await this.deps.pool.query(
         `INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
          VALUES ('TASK_DISPATCH', $1, 100, $2::jsonb)`,
@@ -102,8 +136,14 @@ export class SelfHealingService {
       };
     }
 
-    // L2: mechanic-level intervention (restart the zone process, clear temp).
-    // Modelled as an event so the runtime owns the actual kill/restart.
+    /*
+     * L2: restart the zone and clear this task's workspace.
+     *
+     * The workspace is cleared first because a poisoned temp directory survives a
+     * restart: the new process reads the same half-written files and fails the
+     * same way, which reads as "the restart did nothing".
+     */
+    await this.clearTaskWorkspace(task.target_zone_id, taskId);
     await this.deps.pool.query(
       `INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
        VALUES ('ZONE_JOB_FINISHED', $1, 70, $2::jsonb)`,
@@ -113,21 +153,22 @@ export class SelfHealingService {
       ],
     );
 
-    // L3: manager asks foundry for a micro-fix script.
+    // L3: foundry writes a micro-fix, while reworks remain. This branch returns;
+    // control does not fall through to L4 in the same call.
     if (task.rework_count < maxReworks) {
-      await this.deps.pool.query(
-        `UPDATE tasks SET rework_count = rework_count + 1 WHERE task_id = $1`,
-        [taskId],
-      );
+      const rework = await this.createFoundryRepair(taskId, task);
       return {
         taskId,
         level: 'L3_FOUNDRY_FIX',
         escalated: false,
-        reason: `restart dispatched; foundry fix ${task.rework_count + 1}/${maxReworks}`,
+        reason: `zone restart dispatched; foundry repair ${task.rework_count + 1}/${maxReworks}${
+          rework ? '' : ' (repair task could not be created)'
+        }`,
       };
     }
 
-    // L4: isolate. One bad task must never cascade into a town-wide outage.
+    // L4: isolate. One bad task must never cascade into a town-wide outage, and
+    // nothing is dispatched from here — that is what ended the revive loop.
     await this.deps.pool.query(
       `UPDATE tasks
           SET status = 'FAILED_ESCALATED',
@@ -146,13 +187,100 @@ export class SelfHealingService {
         JSON.stringify({ title: task.title, zoneId: task.target_zone_id }),
       ],
     );
+    // The agent holding this task would otherwise sit in ACTIVE_STEP forever.
+    if (task.assigned_agent_id) {
+      await this.deps.pool.query(
+        `UPDATE agents
+            SET lifecycle_state = 'IDLE',
+                active_task_id = NULL,
+                waiting_for_zone_id = NULL,
+                queued_since = NULL,
+                pinned_zone_id = NULL
+          WHERE agent_id = $1 AND active_task_id = $2`,
+        [task.assigned_agent_id, taskId],
+      );
+    }
     this.deps.wsHub.publishAlert('TOAST_ERROR', {
       reason: this.deps.scrubber.scrub(`task ${taskId} isolated into exception mailbox`),
-      taskId,
     });
-    return { taskId, level: 'L4_ISOLATE', escalated: true, reason: 'isolated' };
+
+    return {
+      taskId,
+      level: 'L4_ISOLATE',
+      escalated: true,
+      reason: `isolated after ${l1Max} retries and ${maxReworks} reworks`,
+    };
   }
 
+  /**
+   * Removes a task's scratch directory before the zone restarts.
+   *
+   * Best-effort by design: a missing directory is the normal case for a task that
+   * never wrote one, and a deletion failure must not block the restart that the
+   * healing ladder has already decided on.
+   */
+  private async clearTaskWorkspace(zoneId: string, taskId: string): Promise<void> {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const dataDir = process.env['TOWN_DATA_DIR'] ?? 'data';
+    const target = path.resolve(
+      dataDir,
+      'zones-workspaces',
+      zoneId.replace(/[^a-zA-Z0-9._-]/g, '_'),
+      'tasks',
+      taskId,
+    );
+    try {
+      await fs.rm(target, { recursive: true, force: true });
+    } catch {
+      // A workspace that cannot be removed is reported by the restart result, not
+      // here: there is no useful recovery action at this layer.
+    }
+  }
+
+  /**
+   * Asks foundry to repair the task's output format.
+   *
+   * The repair is a normal task in `zone.foundry` with the failed task as its
+   * parent, so it inherits the same review and settlement path as any other work
+   * instead of being a special case the dispatcher has to know about.
+   */
+  private async createFoundryRepair(taskId: string, task: FailedTaskRow): Promise<boolean> {
+    try {
+      const inserted = await this.deps.pool.query<{ task_id: string }>(
+        `INSERT INTO tasks (
+           parent_task_id, target_zone_id, title, objective_spec, priority, status, virtual_token_limit
+         ) VALUES (
+           $1, 'zone.foundry', $2, $3::jsonb, 80, 'QUEUED', 200000
+         ) RETURNING task_id`,
+        [
+          taskId,
+          `Heal repair for: ${task.title}`.slice(0, 250),
+          JSON.stringify({
+            kind: 'HEAL_L3_REPAIR',
+            parentTaskId: taskId,
+            failedTitle: task.title,
+            failedZoneId: task.target_zone_id,
+            instruction:
+              'The parent task failed repeatedly on its output format. Inspect its checkpoint and ' +
+              'rewrite the adapter output so the smoke round passes, then publish the fix.',
+          }),
+        ],
+      );
+      const repairId = inserted.rows[0]?.task_id;
+      if (!repairId) return false;
+      await this.deps.pool.query(
+        `INSERT INTO event_queue (event_type, priority, payload_json)
+         VALUES ('TASK_DISPATCH', 80, $1::jsonb)`,
+        [JSON.stringify({ taskId: repairId, fromHealL3: true, parentTaskId: taskId })],
+      );
+      return true;
+    } catch {
+      // The counters were already advanced; the next heal attempt retries the
+      // repair. Reporting false keeps the caller's reason honest.
+      return false;
+    }
+  }
   /**
    * Daily audit sweep (spec: 04:00 owner-local).
    *

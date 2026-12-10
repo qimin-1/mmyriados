@@ -9,6 +9,7 @@ import {
   COALESCE_WINDOW_MS,
   isHopDepthBreakerTripped,
   isUrgentBypass,
+  MAX_DELIVERY_ATTEMPTS,
   MAX_HOP_DEPTH,
   TOWN_EVENTS_CHANNEL,
   type DeadLetterAlert,
@@ -65,6 +66,8 @@ export class EventQueueScheduler {
   private readonly maxHopDepth: number;
   private readonly coalesceWindowMs: number;
   private readonly pollIntervalMs: number;
+  /** Delivery attempts before an unhandleable event is dead-lettered. */
+  private readonly maxDeliveryAttempts: number;
   private readonly onDeadLetterAlert?: (alert: DeadLetterAlert) => void | Promise<void>;
 
   private listenClient: PoolClient | null = null;
@@ -77,6 +80,7 @@ export class EventQueueScheduler {
     this.maxHopDepth = options.maxHopDepth ?? MAX_HOP_DEPTH;
     this.coalesceWindowMs = options.coalesceWindowMs ?? COALESCE_WINDOW_MS;
     this.pollIntervalMs = options.pollIntervalMs ?? 1000;
+    this.maxDeliveryAttempts = options.maxDeliveryAttempts ?? MAX_DELIVERY_ATTEMPTS;
     this.onDeadLetterAlert = options.onDeadLetterAlert;
   }
 
@@ -317,6 +321,67 @@ export class EventQueueScheduler {
        WHERE event_id = $1`,
       [eventId, reason ?? null],
     );
+  }
+
+  /**
+   * Returns a failed event to the queue, or dead-letters it once it has failed
+   * `maxAttempts` times.
+   *
+   * The handler reports failure by returning `handled: false` rather than by
+   * throwing, so the drain loop needs an explicit step here — marking the batch
+   * done unconditionally would record success for work that never ran. The
+   * attempt count lives in the payload because the table has no column for it and
+   * a migration is not worth one counter.
+   *
+   * Returns `true` when the event was re-queued, `false` when it was dead-lettered.
+   */
+  async retryOrDeadLetter(
+    client: PgQueryable,
+    eventId: number,
+    reason: string,
+    maxAttempts: number = this.maxDeliveryAttempts,
+  ): Promise<boolean> {
+    const current = await client.query<{ attempts: number }>(
+      `SELECT COALESCE((payload_json->>'attempts')::int, 0) AS attempts
+         FROM event_queue WHERE event_id = $1`,
+      [eventId],
+    );
+    const attempts = Number(current.rows[0]?.attempts ?? 0) + 1;
+
+    if (attempts >= maxAttempts) {
+      await client.query(
+        `UPDATE event_queue
+            SET status = 'DEAD_LETTER',
+                processed_at = NOW(),
+                payload_json = payload_json || jsonb_build_object(
+                  'deadLetterReason', $2::text,
+                  'attempts', $3::int
+                )
+          WHERE event_id = $1`,
+        [eventId, `retry exhausted after ${String(attempts)}: ${reason}`.slice(0, 400), attempts],
+      );
+      return false;
+    }
+
+    /*
+     * A short, growing backoff instead of an immediate retry: the failure is
+     * usually a downstream service that needs a moment (a model that just rate
+     * limited, a zone still starting), and retrying in the same millisecond would
+     * burn all the attempts before that moment arrives.
+     */
+    const backoffSec = Math.min(60, Math.pow(2, attempts - 1));
+    await client.query(
+      `UPDATE event_queue
+          SET status = 'PENDING',
+              available_at = clock_timestamp() + ($3 * INTERVAL '1 second'),
+              payload_json = payload_json || jsonb_build_object(
+                'attempts', $4::int,
+                'lastFailure', $2::text
+              )
+        WHERE event_id = $1`,
+      [eventId, reason.slice(0, 400), backoffSec, attempts],
+    );
+    return true;
   }
 
   /**

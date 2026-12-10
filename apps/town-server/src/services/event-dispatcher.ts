@@ -211,25 +211,86 @@ export class EventDispatcher {
       return `restarted zone ${zoneId}`;
     }
 
-    // A background job finished: append its output and wake the owner task.
-    const taskId = String(event.payload['taskId'] ?? '');
-    const output = this.deps.scrubber.scrub(String(event.payload['output'] ?? ''));
-    if (taskId && output) {
-      await this.deps.pool.query(
-        `UPDATE task_checkpoints SET compacted_summary = COALESCE(compacted_summary, '') || $2
-          WHERE task_id = $1 AND step_seq = (
-            SELECT MAX(step_seq) FROM task_checkpoints WHERE task_id = $1
-          )`,
-        [taskId, `\n[async job output]\n${output.slice(0, 2000)}`],
+    /*
+     * A background job finished. The sender is `context.onAsyncJobExit`, which
+     * emits `{ zoneId, jobId, exitCode, resultPreview }` — there is no taskId and
+     * no `output` field. Reading those two names meant every real completion fell
+     * through to "no actionable payload" and the task sat in WAITING_ASYNC until
+     * the TTL expired: the callback was 100% dead.
+     *
+     * The task is found through the checkpoint's job reference instead, which is
+     * what `register_async_job` wrote when the agent parked on it.
+     */
+    const jobId = String(event.payload['jobId'] ?? '');
+    const output = this.deps.scrubber.scrub(
+      String(event.payload['output'] ?? event.payload['resultPreview'] ?? ''),
+    );
+    const explicitTaskId = String(event.payload['taskId'] ?? '');
+
+    let taskId = explicitTaskId;
+    if (!taskId && jobId) {
+      const found = await this.deps.pool.query<{ task_id: string }>(
+        `SELECT tc.task_id
+           FROM task_checkpoints tc
+           JOIN tasks t ON t.task_id = tc.task_id
+          WHERE tc.pending_async_job_ref = $1
+            AND t.status = 'WAITING_ASYNC'
+          ORDER BY tc.updated_at DESC
+          LIMIT 1`,
+        [jobId],
       );
+      taskId = found.rows[0]?.task_id ?? '';
+    }
+
+    if (taskId) {
+      if (output) {
+        await this.deps.pool.query(
+          `UPDATE task_checkpoints SET compacted_summary = COALESCE(compacted_summary, '') || $2
+            WHERE task_id = $1 AND step_seq = (
+              SELECT MAX(step_seq) FROM task_checkpoints WHERE task_id = $1
+            )`,
+          [taskId, `\n[async job output]\n${output.slice(0, 2000)}`],
+        );
+      }
+
+      /*
+       * The status has to move before the dispatch is enqueued: `runTask` only
+       * accepts QUEUED and DISPATCHED, so a task still marked WAITING_ASYNC would
+       * be skipped by the very event meant to wake it.
+       */
+      const resumed = await this.deps.pool.query<{ assigned_agent_id: string | null }>(
+        `UPDATE tasks SET status = 'QUEUED'
+          WHERE task_id = $1 AND status = 'WAITING_ASYNC'
+          RETURNING assigned_agent_id`,
+        [taskId],
+      );
+      await this.deps.pool.query(
+        `UPDATE task_checkpoints SET pending_async_job_ref = NULL WHERE task_id = $1`,
+        [taskId],
+      );
+
+      const agentId = resumed.rows[0]?.assigned_agent_id ?? event.targetAgentId ?? undefined;
+      if (agentId) {
+        await this.deps.pool.query(
+          `UPDATE agents
+              SET lifecycle_state = 'DISPATCHED',
+                  waiting_for_zone_id = NULL,
+                  queued_since = NULL
+            WHERE agent_id = $1 AND active_task_id = $2`,
+          [agentId, taskId],
+        );
+      }
+
       await this.deps.eventQueue.enqueueEvent(this.deps.pool, {
         eventType: 'TASK_DISPATCH',
-        priority: 70,
-        payload: { taskId, fromAsyncJob: true },
+        priority: 100,
+        ...(agentId ? { targetAgentId: agentId } : {}),
+        payload: { taskId, fromAsyncJob: true, jobId, exitCode: event.payload['exitCode'] },
       });
-      return `appended async output to ${taskId}`;
+      return `resumed ${taskId} after async job ${jobId}`;
     }
-    return 'no actionable payload';
+
+    return jobId ? `async job ${jobId} finished but no task is waiting on it` : 'no actionable payload';
   }
 
   private async onUserDirective(event: QueuedEvent): Promise<string> {
