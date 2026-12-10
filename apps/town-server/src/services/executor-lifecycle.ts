@@ -490,6 +490,18 @@ export class TaskExecutor {
       // dispatches it), and if the ladder is exhausted the task is already
       // isolated as FAILED_ESCALATED. What it must never do is leave the task in
       // QUEUED with nothing coming to fetch it.
+      //
+      // The reason is also written to the log: the alert only lives on the
+      // socket, so a failed build used to leave nothing an operator could read
+      // after the fact.
+      console.log(
+        '[foundry]',
+        task.task_id,
+        'failed after',
+        String(result.rounds),
+        'round(s):',
+        this.deps.scrubber.scrub(result.reason ?? 'unknown').slice(0, 1500),
+      );
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: this.deps.scrubber
           .scrub('foundry failed: ' + (result.reason ?? 'unknown'))

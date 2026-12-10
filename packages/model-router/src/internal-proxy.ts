@@ -210,6 +210,11 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
           });
 
           let finished = false;
+          /**
+           * True once any delta reached the client. A failure after that cannot
+           * be replayed as a whole turn without duplicating text.
+           */
+          let emitted = false;
           const writeChunk = (payload: Record<string, unknown>): void => {
             res.write(`data: ${JSON.stringify(payload)}\n\n`);
           };
@@ -217,6 +222,7 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
           try {
             await options.router.chatCompletionStream({
               modelId: explicitModel?.model_id,
+              routingTag: claims.routingTag,
               messages: Array.isArray(body.messages) ? (body.messages as ChatMessage[]) : [],
               tools: Array.isArray(body.tools) ? body.tools : undefined,
               toolChoice: body.tool_choice as ToolChoice | undefined,
@@ -226,6 +232,7 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
               onDelta: (delta) => {
                 const hasToolCalls = delta.toolCalls.length > 0;
                 if (delta.text || delta.reasoning || hasToolCalls) {
+                  emitted = true;
                   writeChunk({
                     id: 'chatcmpl-proxy',
                     object: 'chat.completion.chunk',
@@ -268,8 +275,90 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
             });
             res.write('data: [DONE]\n\n');
           } catch (err) {
-            const message = scrub(err instanceof Error ? err.message : 'stream failed');
-            writeChunk({ error: { code: 'UPSTREAM_PROXY_ERROR', message } });
+            /*
+             * Some providers serve blocking completions but reject streaming
+             * for the same key: measured live, this endpoint answers
+             * `4011 rate limit` on every stream while the blocking call
+             * returns tool_calls normally. pi only speaks streaming, so
+             * without this fallback the foundry agent settles with no tool
+             * runs and every build fails with "no files written".
+             *
+             * The turn is replayed blocking only when nothing reached the
+             * client yet — a partial stream cannot be completed without
+             * duplicating the text the caller already saw.
+             */
+            if (!emitted) {
+              try {
+                const completion = await options.router.chatCompletion({
+                  modelId: explicitModel?.model_id,
+                  routingTag: claims.routingTag,
+                  messages: Array.isArray(body.messages)
+                    ? (body.messages as ChatMessage[])
+                    : [],
+                  tools: Array.isArray(body.tools)
+                    ? (body.tools as ToolDefinition[])
+                    : undefined,
+                  toolChoice: body.tool_choice as ToolChoice | undefined,
+                  maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : undefined,
+                  temperature:
+                    typeof body.temperature === 'number' ? body.temperature : undefined,
+                  thinkingGear: mapReasoningEffortToGear(body.reasoning_effort),
+                  quotaContext,
+                });
+                const reply = completion.message;
+                const toolCalls = reply.tool_calls ?? [];
+                writeChunk({
+                  id: 'chatcmpl-proxy',
+                  object: 'chat.completion.chunk',
+                  model: completion.modelId,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: {
+                        ...(reply.content ? { content: scrub(reply.content) } : {}),
+                        ...(reply.reasoning_content
+                          ? { reasoning_content: reply.reasoning_content }
+                          : {}),
+                        ...(toolCalls.length > 0
+                          ? {
+                              tool_calls: toolCalls.map((call, index) => ({
+                                index,
+                                id: call.id,
+                                type: 'function',
+                                function: {
+                                  name: call.function.name,
+                                  arguments: call.function.arguments,
+                                },
+                              })),
+                            }
+                          : {}),
+                      },
+                      finish_reason: null,
+                    },
+                  ],
+                });
+                writeChunk({
+                  id: 'chatcmpl-proxy',
+                  object: 'chat.completion.chunk',
+                  model: completion.modelId,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: {},
+                      finish_reason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+                    },
+                  ],
+                });
+              } catch (fallbackErr) {
+                const message = scrub(
+                  fallbackErr instanceof Error ? fallbackErr.message : 'stream failed',
+                );
+                writeChunk({ error: { code: 'UPSTREAM_PROXY_ERROR', message } });
+              }
+            } else {
+              const message = scrub(err instanceof Error ? err.message : 'stream failed');
+              writeChunk({ error: { code: 'UPSTREAM_PROXY_ERROR', message } });
+            }
             res.write('data: [DONE]\n\n');
           } finally {
             // Always close: an unclosed stream is exactly what made pi retry.

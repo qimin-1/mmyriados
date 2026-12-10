@@ -66,6 +66,31 @@ export interface AuthorDeps {
   }>;
 }
 
+/**
+ * Rejects when `promise` takes longer than `ms`.
+ *
+ * `client.prompt()` resolves only when pi acknowledges the message; if the
+ * child dies first, that promise can stay pending forever and the round —
+ * and with it the task — hangs in RUNNING with no process behind it. The round
+ * budget has to bound the whole round, not only the settle wait after it.
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 /** Adapts the pi RPC client to the round contract the orchestrator uses. */
 export class FoundryAuthor {
   private lastDisposition: string | null = null;
@@ -146,8 +171,15 @@ export class FoundryAuthor {
     });
 
     try {
+      const startedAt = Date.now();
       await client.start();
-      const disposition = await client.prompt(input.prompt);
+      const disposition = await withTimeout(
+        client.prompt(input.prompt),
+        Math.max(1_000, input.timeoutMs - (Date.now() - startedAt)),
+        'agent did not acknowledge the prompt within ' +
+          String(input.timeoutMs) +
+          'ms (no process behind the round)',
+      );
       this.lastDisposition = String(disposition);
 
       if (disposition === 'handled') {
@@ -159,7 +191,7 @@ export class FoundryAuthor {
         };
       }
 
-      const deadline = Date.now() + input.timeoutMs;
+      const deadline = startedAt + input.timeoutMs;
       while (!settled && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
@@ -181,9 +213,16 @@ export class FoundryAuthor {
 
       if (toolRuns === 0) {
         // A settled run that executed no tool cannot have written any file.
+        // The model's own last words are the only way to tell a refusal from a
+        // missing tool-call channel, so they travel with the failure.
         return {
           ok: false,
-          reason: 'agent settled without executing a single tool (no files written)',
+          reason:
+            'agent settled without executing a single tool (no files written)' +
+            ' | last=' +
+            lastText.slice(-400) +
+            ' | stderr=' +
+            client.getStderr().slice(-400),
           toolRuns,
         };
       }

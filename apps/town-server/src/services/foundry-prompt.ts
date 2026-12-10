@@ -88,18 +88,37 @@ export function authoringPrompt(task: PromptTask): string {
     // Spec 7.2.1: SCOUT searches before ARCHITECT writes. The rules are here
     // because this agent is the scout: it has the network, the shell and the
     // repository checkout, so the comparison has to happen in its own run.
-    lines.push(
-      '',
-      '造区前先寻源（SCOUT），不要默认从零手写：',
-      '1. 用可用的网络代理/镜像（环境变量 HTTPS_PROXY/HTTP_PROXY，若已配置）搜索 GitHub 或 npm，',
-      '   找能直接当命令行/后台进程调用的现成实现。',
-      '2. 最多比较 3 个候选，按维护活跃度（最近提交）、开源协议、无头可调用度、本地体量排序；',
-      '   遇到 AGPL 必须在 README.zone.md 里明确标警告。',
-      '3. 选定后把仓库地址与 commit_sha 写进 README.zone.md 的「来源」一节，再按剥壳封装 /',
-      '   轻量复刻 / 契约桥接三档之一收编。',
-      '4. 找不到合适现成实现时才完全自写，并在 README 注明「已寻源，无合适现成实现」。',
-      '5. 网络不可用时直接写「寻源不可用（无网络）」，严禁编造不存在的仓库或 commit。',
-    );
+    //
+    // A host binary named by the wish settles the search: it is the ready
+    // implementation. Without this branch the agent spent its whole round
+    // trying to reach GitHub from a host with no egress, and the build never
+    // got to writing the adapter.
+    if (task.hostTools && task.hostTools.length > 0) {
+      lines.push(
+        '',
+        '寻源（SCOUT）先看宿主机：',
+        `宿主机已有可执行工具：${task.hostTools.join(', ')}。`,
+        '需求点名了其中某个工具时，直接按上面的命令行契约封装它；不要联网搜索，也不要另写一个复刻。',
+        '封装即调用该二进制（例如子进程执行），在 README.zone.md 的「来源」一节写明工具名与版本。',
+        '只有需求所需的能力完全不在这份清单里，才按下面的顺序联网寻源：',
+        '1. 用可用的网络代理/镜像（环境变量 HTTPS_PROXY/HTTP_PROXY，若已配置）搜索 GitHub 或 npm。',
+        '2. 最多比较 3 个候选，按维护活跃度、开源协议、无头可调用度、本地体量排序；AGPL 必须在 README 里标警告。',
+        '3. 网络与时延不允许搜索时，直接写「寻源不可用（无网络）」并基于标准库实现；严禁编造仓库或 commit。',
+      );
+    } else {
+      lines.push(
+        '',
+        '造区前先寻源（SCOUT），不要默认从零手写：',
+        '1. 用可用的网络代理/镜像（环境变量 HTTPS_PROXY/HTTP_PROXY，若已配置）搜索 GitHub 或 npm，',
+        '   找能直接当命令行/后台进程调用的现成实现。',
+        '2. 最多比较 3 个候选，按维护活跃度（最近提交）、开源协议、无头可调用度、本地体量排序；',
+        '   遇到 AGPL 必须在 README.zone.md 里明确标警告。',
+        '3. 选定后把仓库地址与 commit_sha 写进 README.zone.md 的「来源」一节，再按剥壳封装 /',
+        '   轻量复刻 / 契约桥接三档之一收编。',
+        '4. 找不到合适现成实现时才完全自写，并在 README 注明「已寻源，无合适现成实现」。',
+        '5. 网络不可用时直接写「寻源不可用（无网络）」，严禁编造不存在的仓库或 commit。',
+      );
+    }
   }
 
   lines.push(

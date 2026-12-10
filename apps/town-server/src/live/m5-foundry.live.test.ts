@@ -75,11 +75,15 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 /** Smallest arguments a tool's schema will accept, chosen for jq-like inputs. */
 function argsForSchema(schema: Record<string, unknown>): Record<string, unknown> {
   const properties = (schema['properties'] as Record<string, unknown> | undefined) ?? {};
-  const required = Array.isArray(schema['required'])
-    ? (schema['required'] as string[])
-    : Object.keys(properties);
+  /*
+   * An empty `required` still declares parameters worth sending: the jq tool
+   * defaults both to `{}` / `.`, and a call with no arguments only exercises
+   * the defaults, not the wrapped binary's real behaviour.
+   */
+  const declared = Array.isArray(schema['required']) ? (schema['required'] as string[]) : [];
+  const keys = declared.length > 0 ? declared : Object.keys(properties);
   const args: Record<string, unknown> = {};
-  for (const key of required) {
+  for (const key of keys) {
     const spec = (properties[key] as Record<string, unknown> | undefined) ?? {};
     const type = String(spec['type'] ?? 'string');
     if (/filter|query|expr/i.test(key)) args[key] = '.';

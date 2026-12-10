@@ -182,9 +182,14 @@ describe.skipIf(!LIVE_API_KEY)('M2: real model → facts → bi-temporal edges �
       metadata: { sourceRef: 'm2:edge-1' },
     });
 
-    const first = await pool.query<{ edge_id: string }>(
-      `SELECT edge_id FROM memory_entity_edges
-        WHERE namespace = $1 AND invalidated_at IS NULL`,
+    const first = await pool.query<{
+      subject_entity: string;
+      predicate: string;
+      object_entity: string;
+    }>(
+      `SELECT subject_entity, predicate, object_entity FROM memory_entity_edges
+        WHERE namespace = $1 AND invalidated_at IS NULL
+        ORDER BY valid_from ASC LIMIT 1`,
       [`${namespace}-edges`],
     );
     // A model may legitimately decline to emit an edge for a weak sentence; the
@@ -193,11 +198,20 @@ describe.skipIf(!LIVE_API_KEY)('M2: real model → facts → bi-temporal edges �
       console.warn('M2: model emitted no entity edge for the first excerpt; skipping contradiction half');
       return;
     }
-
+    /*
+     * The correction quotes the exact subject and predicate the extractor just
+     * stored. Invalidation is keyed on that pair, and a paraphrased predicate
+     * ("favourite drink" vs "favorite_drink") would create a second edge instead
+     * of superseding the first — a green run would then mean nothing.
+     */
+    const anchor = first.rows[0]!;
     await extractor.extractAndApply({
       namespace: `${namespace}-edges`,
       conversationExcerpt:
-        'Correction from the owner: I stopped drinking coffee. My favourite drink is now green tea.',
+        `Owner correction: the relationship "${anchor.subject_entity}" ` +
+        `-- ${anchor.predicate} --> "${anchor.object_entity}" is no longer true. ` +
+        `The new value is "green tea". Use exactly the entity "${anchor.subject_entity}" ` +
+        `and exactly the predicate "${anchor.predicate}".`,
       metadata: { sourceRef: 'm2:edge-2' },
     });
 
@@ -206,15 +220,17 @@ describe.skipIf(!LIVE_API_KEY)('M2: real model → facts → bi-temporal edges �
         WHERE namespace = $1 AND invalidated_at IS NULL`,
       [`${namespace}-edges`],
     );
-    const all = await pool.query<{ invalidated: boolean }>(
-      `SELECT (invalidated_at IS NOT NULL) AS invalidated FROM memory_entity_edges
-        WHERE namespace = $1`,
-      [`${namespace}-edges`],
+    const superseded = await pool.query<{ edge_id: string }>(
+      `SELECT edge_id FROM memory_entity_edges
+        WHERE namespace = $1 AND subject_entity = $2 AND predicate = $3
+          AND invalidated_at IS NOT NULL`,
+      [`${namespace}-edges`, anchor.subject_entity, anchor.predicate],
     );
 
-    // Whatever the live set now says, the *old* row must be invalidated: the
-    // table cannot hold two live truths for the same subject+predicate.
-    expect(all.rows.some((r) => r.invalidated)).toBe(true);
+    // The exact row the correction superseded must be closed, and at least one
+    // truth must remain live: the table cannot hold two live values for the
+    // same subject+predicate.
+    expect(superseded.rows.length).toBeGreaterThan(0);
     expect(live.rows.length).toBeGreaterThan(0);
   }, 180_000);
 
