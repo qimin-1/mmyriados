@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
@@ -29,16 +30,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.aitown.pixel.net.ApprovalDto
 import com.aitown.pixel.net.ApprovalsApi
+import com.aitown.pixel.net.ChatHistoryApi
+import com.aitown.pixel.net.ChatMessageDto
+import com.aitown.pixel.net.ChatMode
 import com.aitown.pixel.net.DirectiveApi
 import com.aitown.pixel.net.TownClient
 import com.aitown.pixel.net.WorldApi
@@ -76,6 +82,18 @@ fun PixelTownScreen() {
     var openZone by remember { mutableStateOf<ZoneDto?>(null) }
     var openAgent by remember { mutableStateOf<AgentDto?>(null) }
 
+    /*
+     * Pulse stream state. These are the frames the canvas needs to show motion:
+     * the orbs currently in flight, the bridges currently lit, and the matrix tail.
+     * They are kept here rather than inside the canvas because a rebuild of the
+     * canvas must not lose them.
+     */
+    var orbs by remember { mutableStateOf(emptyList<TownClient.State.OrbFired>()) }
+    var bridges by remember { mutableStateOf(emptyMap<String, TownClient.State.SessionChanged>()) }
+    var matrixLines by remember { mutableStateOf(emptyList<String>()) }
+    var drawerOpen by remember { mutableStateOf(false) }
+    var screenAssist by remember { mutableStateOf<TownClient.State.HumanScreenAssist?>(null) }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _source, event ->
@@ -104,12 +122,19 @@ fun PixelTownScreen() {
     }
 
     val credential = store.credential
-    LaunchedEffect(credential, paired) {
+    /*
+     * `drawerOpen` is part of the key on purpose: the pulse rate rides in the
+     * websocket URL, so switching from 500ms to 150ms is a reconnect. The effect
+     * cancels the old socket and opens the new one; without the key the drawer
+     * would keep the idle cadence and the 150ms control would be a no-op.
+     */
+    LaunchedEffect(credential, paired, drawerOpen) {
         if (!paired || credential.isNullOrBlank()) {
             connLabel = "未配对"
             return@LaunchedEffect
         }
-        TownClient(context).stream(credential, pulseMs = 500).collect { state ->
+        val rate = if (drawerOpen) TownClient.PulseRate.DRAWER else TownClient.PulseRate.MOBILE
+        TownClient(context).stream(credential, rate).collect { state ->
             when (state) {
                 is TownClient.State.Live -> {
                     zones = state.snapshot.zones
@@ -126,6 +151,37 @@ fun PixelTownScreen() {
                     val updated = state.agent
                     agents = agents.map { if (it.agentId == updated.agentId) updated else it }
                         .ifEmpty { listOf(updated) }
+                }
+                is TownClient.State.ZoneRegistered -> {
+                    // The nested row is the one the canvas draws; a frame without
+                    // it still refreshes the list so the count stays honest.
+                    val zone = state.zone
+                    zones = if (zone == null) {
+                        zones
+                    } else {
+                        zones.filterNot { it.zoneId == zone.zoneId } + zone
+                    }
+                    if (zone != null) connLabel = "在线 " + zones.size + " 区"
+                }
+                is TownClient.State.OrbFired -> {
+                    // A short tail rather than an unbounded list: an orb is gone
+                    // once it lands, and a phone left on for hours must not grow.
+                    orbs = (orbs + state).takeLast(6)
+                }
+                is TownClient.State.SessionChanged -> {
+                    val key = state.agentId.ifBlank { state.fromZoneId + "->" + state.toZoneId }
+                    bridges = if (state.connected) {
+                        bridges + (key to state)
+                    } else {
+                        bridges - key
+                    }
+                }
+                is TownClient.State.HumanScreenAssist -> {
+                    screenAssist = state
+                    tab = 3
+                }
+                is TownClient.State.CyberPulse -> {
+                    matrixLines = (matrixLines + state.text).takeLast(40)
                 }
             }
         }
@@ -145,18 +201,47 @@ fun PixelTownScreen() {
 
             when (tab) {
                 0 -> Column {
-                    Text(
-                        connLabel,
-                        color = Color(0xFF64748B),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            connLabel,
+                            color = Color(0xFF64748B),
+                            modifier = Modifier.weight(1f),
+                        )
+                        /*
+                         * The matrix drawer: its own cadence, and the only place the
+                         * town's telemetry is visible on a phone. The label carries
+                         * the rate so the toggle's effect is legible without a
+                         * tooltip.
+                         */
+                        TextButton(onClick = { drawerOpen = !drawerOpen }) {
+                            Text(
+                                if (drawerOpen) "矩阵 150ms" else "矩阵 500ms",
+                                color = if (drawerOpen) Color(0xFF67E8F9) else Color(0xFF64748B),
+                            )
+                        }
+                    }
+                    if (drawerOpen) {
+                        MatrixDrawer(lines = matrixLines, modifier = Modifier.weight(0.35f))
+                    }
                     TownCanvas(
                         zones = zones,
                         agents = agents,
-                        modifier = Modifier.fillMaxSize(),
+                        orbs = orbs,
+                        bridges = bridges.values.toList(),
+                        modifier = Modifier.weight(1f),
                         onZoneTapped = { openZone = it },
                         onAgentTapped = { openAgent = it },
                     )
+                    screenAssist?.let { assist ->
+                        Text(
+                            "人工协助：" + (assist.reason.ifBlank { assist.zoneId }),
+                            color = Color(0xFFFCA5A5),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
                 }
                 1 -> ApprovalPanel(store = store, refreshKey = approvalRefresh)
                 2 -> MobileReportPanel(store = store)
@@ -189,6 +274,14 @@ fun PixelTownScreen() {
                 "适配器：" + zone.adapterType,
                 "坐标：(" + zone.gridX + ", " + zone.gridZ + ")",
             ),
+            /*
+             * A zone has no inbox of its own; its manager does. The sentinel is the
+             * role that watches zones and routes a message about one, so a zone tap
+             * is addressed there — but it is still a DIRECTIVE, not a side
+             * conversation, because the owner is asking for something to happen.
+             */
+            recipientId = "sentinel",
+            recipientLabel = "发给感知哨兵",
             store = store,
             onDismiss = { openZone = null },
         )
@@ -201,6 +294,10 @@ fun PixelTownScreen() {
                 "状态：" + agent.lifecycleState,
                 "所在：" + agent.currentZoneId,
             ),
+            // A tapped villager is the recipient. Sending it to the sentinel made
+            // every phone message land on one agent regardless of who was tapped.
+            recipientId = agent.agentId,
+            recipientLabel = "发给" + agent.displayName,
             store = store,
             onDismiss = { openAgent = null },
         )
@@ -210,14 +307,20 @@ fun PixelTownScreen() {
 /**
  * The sheet a tapped entity opens.
  *
- * It can send one line to the sentinel as a directive, which is the only channel
- * the phone has into the town. The message names what was tapped, so the sentinel
+ * It can send one line to one agent as a directive, which is the only channel the
+ * phone has into the town. The message names what was tapped, so the recipient
  * knows whether the owner means a zone or a villager without another round trip.
+ *
+ * It also reads the recipient's own history. A send box with no history is a
+ * channel the owner cannot check: the directive goes out and nothing visible
+ * comes back, so "已发送" was the last thing the phone could ever tell them.
  */
 @Composable
 private fun EntitySheet(
     title: String,
     lines: List<String>,
+    recipientId: String,
+    recipientLabel: String,
     store: CredentialStore,
     onDismiss: () -> Unit,
 ) {
@@ -225,6 +328,18 @@ private fun EntitySheet(
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var outcome by remember { mutableStateOf<String?>(null) }
+    var history by remember { mutableStateOf<List<ChatMessageDto>>(emptyList()) }
+    var historyError by remember { mutableStateOf<String?>(null) }
+    var historyTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(recipientId, historyTick) {
+        runCatching { withContext(Dispatchers.IO) { ChatHistoryApi(store).history(recipientId) } }
+            .onSuccess {
+                history = it
+                historyError = null
+            }
+            .onFailure { historyError = it.message ?: "读取失败" }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -232,10 +347,36 @@ private fun EntitySheet(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 lines.forEach { Text(it, color = Color(0xFFCBD5E1)) }
+                /*
+                 * The tail of the conversation, oldest first. Only the content is
+                 * shown: sender and mode are already implied by the side of the row
+                 * and the colour, and a label above every line would double the
+                 * height of a sheet on a phone.
+                 */
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (history.isEmpty() && historyError == null) {
+                        Text("暂无对话", color = Color(0xFF475569))
+                    }
+                    historyError?.let { Text("历史读取失败：" + it, color = Color(0xFFFCA5A5)) }
+                    history.forEach { row ->
+                        val mine = row.senderType == "OWNER" || row.senderType == "USER"
+                        Text(
+                            row.content,
+                            color = if (mine) Color(0xFF7DD3FC) else Color(0xFFCBD5E1),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = message,
                     onValueChange = { message = it },
-                    label = { Text("发给感知哨兵") },
+                    label = { Text(recipientLabel) },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 outcome?.let { Text(it, color = Color(0xFF94A3B8)) }
@@ -250,11 +391,18 @@ private fun EntitySheet(
                     scope.launch {
                         runCatching {
                             withContext(Dispatchers.IO) {
-                                DirectiveApi(store).send("sentinel", "[UI] " + title + "：" + message)
+                                DirectiveApi(store).send(
+                                    recipientId,
+                                    "[UI] " + title + "：" + message,
+                                    ChatMode.DIRECTIVE,
+                                )
                             }
                         }.onSuccess {
                             outcome = "已发送"
                             message = ""
+                            // Re-read so the directive the owner just sent is
+                            // visible in the sheet it was sent from.
+                            historyTick += 1
                         }.onFailure { outcome = "发送失败：" + (it.message ?: "未知错误") }
                         busy = false
                     }
@@ -265,6 +413,42 @@ private fun EntitySheet(
             TextButton(onClick = onDismiss) { Text("关闭") }
         },
     )
+}
+
+/**
+ * The matrix drawer: the town's own telemetry, newest at the bottom.
+ *
+ * It exists for the 150ms cadence — the same stream the console's waterfall shows.
+ * A phone left on the idle rate keeps its radio quiet; opening this asks the
+ * server for the town's real tempo and shows the lines it sends back.
+ */
+@Composable
+private fun MatrixDrawer(lines: List<String>, modifier: Modifier = Modifier) {
+    val scroll = rememberScrollState()
+    // Follow the tail: a telemetry pane that stays at the top is a frozen picture.
+    LaunchedEffect(lines.size) {
+        scroll.animateScrollTo(scroll.maxValue)
+    }
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .verticalScroll(scroll),
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+    ) {
+        if (lines.isEmpty()) {
+            Text("等待脉冲", color = Color(0xFF475569), fontFamily = FontFamily.Monospace)
+            return@Column
+        }
+        lines.forEach { line ->
+            Text(
+                line,
+                color = Color(0xFF67E8F9),
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
 }
 
 /**

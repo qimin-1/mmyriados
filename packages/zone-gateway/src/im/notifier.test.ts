@@ -107,6 +107,32 @@ describe('ImNotifier', () => {
     expect(seen[0]!.urgent).toBe(true);
   });
 
+  it('an approval card carries two buttons whose data the callback parser reads', async () => {
+    const { channel, seen } = recordingChannel('FEISHU');
+    const notifier = new ImNotifier({
+      channels: [channel],
+      quietHoursSpec: '23:30-08:00',
+      ownerTimezone: TZ,
+      now: () => shanghai(12, 0),
+    });
+
+    await notifier.sendApprovalCard({
+      approvalId: 'ap-9',
+      riskCategory: 'PAYMENT',
+      actionSummary: 'pay invoice',
+      taskId: 't1',
+      zoneId: 'zone.citadel',
+      createdAt: shanghai(12, 0).toISOString(),
+    });
+
+    const actions = seen[0]!.actions ?? [];
+    expect(actions).toHaveLength(2);
+    expect(actions[0]).toMatchObject({ label: '批准', data: 'APPROVE:ap-9', tone: 'approve' });
+    expect(actions[1]).toMatchObject({ label: '驳回', data: 'REJECT:ap-9', tone: 'reject' });
+    // The body no longer asks the owner to paste a URL: the buttons are the action.
+    expect(seen[0]!.body).not.toContain('POST /api/approvals');
+  });
+
   it('reports NO_CHANNELS rather than pretending success', async () => {
     const notifier = new ImNotifier({
       channels: [],

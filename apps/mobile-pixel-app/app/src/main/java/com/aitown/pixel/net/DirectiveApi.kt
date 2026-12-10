@@ -17,17 +17,36 @@ import java.net.URL
  * The endpoint is the same one the console uses, so the message shows up in the
  * agent's history with the right sender rather than in a side channel nobody
  * looks at.
+ *
+ * The field is `mode`, not `chatMode`. The server validates the body with
+ * `PostAgentMessageSchema`, which reads `mode` and defaults it to `SIDEBAND` when
+ * absent — so the previous spelling parsed cleanly and every directive the phone
+ * ever sent was silently handled as a read-only side conversation. The owner saw
+ * "已发送" and the worker never received a directive at all.
  */
 @Serializable
 internal data class DirectiveBody(
     val content: String,
-    val chatMode: String,
+    val mode: String,
 )
+
+/** The two channels the message route accepts. */
+enum class ChatMode {
+    /** Read-only conversation; never touches the running task's context. */
+    SIDEBAND,
+
+    /** Owner instruction; the worker reads it at its next step boundary. */
+    DIRECTIVE,
+}
 
 class DirectiveApi(private val store: CredentialStore) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    fun send(agentId: String, content: String): String {
+    fun send(
+        agentId: String,
+        content: String,
+        mode: ChatMode = ChatMode.DIRECTIVE,
+    ): String {
         val base = PairingApiBase.of(store.serverUrl.orEmpty())
         val credential = store.credential ?: error("未配对")
         val url = URL("$base/api/agents/$agentId/messages")
@@ -42,7 +61,7 @@ class DirectiveApi(private val store: CredentialStore) {
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Authorization", "Bearer $credential")
         }
-        val body = json.encodeToString(DirectiveBody.serializer(), DirectiveBody(content, "DIRECTIVE"))
+        val body = json.encodeToString(DirectiveBody.serializer(), DirectiveBody(content, mode.name))
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         val text = (if (code in 200..299) conn.inputStream else conn.errorStream)

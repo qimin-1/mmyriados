@@ -88,7 +88,14 @@ export class ImNotifier {
   }
 
   async sendApprovalCard(card: ApprovalCardInput): Promise<SendResult> {
-    // Approval cards are urgent: a blocked task must not wait for morning.
+    /*
+     * The buttons are the point of an IM approval card. Without them the owner had
+     * to read a curl command on a phone, open a console, and paste a URL — which is
+     * how an "approval" that could have taken one tap instead waited until morning.
+     *
+     * The data strings match what `parseImIntent` looks for (`APPROVE:`/`REJECT:`);
+     * the curl lines stay as a fallback for channels that render text only.
+     */
     return this.send({
       title: `待审批 · ${card.riskCategory}`,
       body: [
@@ -96,13 +103,14 @@ export class ImNotifier {
         `区域：${card.zoneId}`,
         card.taskId ? `工单：${card.taskId}` : '',
         `提交：${card.createdAt}`,
-        '',
-        `批准：POST /api/approvals/${card.approvalId}/decide {"decision":"APPROVED"}`,
-        `驳回：POST /api/approvals/${card.approvalId}/decide {"decision":"REJECTED"}`,
       ]
         .filter(Boolean)
         .join('\n'),
       urgent: true,
+      actions: [
+        { label: '批准', data: `APPROVE:${card.approvalId}`, tone: 'approve' },
+        { label: '驳回', data: `REJECT:${card.approvalId}`, tone: 'reject' },
+      ],
     });
   }
 

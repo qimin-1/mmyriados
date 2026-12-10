@@ -15,6 +15,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
+import com.aitown.pixel.net.TownClient
 import com.aitown.pixel.protocol.AgentDto
 import com.aitown.pixel.protocol.ZoneDto
 import kotlinx.coroutines.delay
@@ -45,6 +46,10 @@ fun TownCanvas(
     zones: List<ZoneDto>,
     agents: List<AgentDto>,
     modifier: Modifier = Modifier,
+    /** Orbs currently in flight, newest last. Drawn from their own from/to zones. */
+    orbs: List<TownClient.State.OrbFired> = emptyList(),
+    /** Open light bridges. A bridge means an agent is holding a zone right now. */
+    bridges: List<TownClient.State.SessionChanged> = emptyList(),
     /** Called with a zone id when the user taps a building. */
     onZoneTapped: (ZoneDto) -> Unit = {},
     /** Called with an agent id when the user taps a villager. */
@@ -112,6 +117,7 @@ fun TownCanvas(
     ) {
         drawGround()
         val citadel = zones.firstOrNull { it.zoneId == "zone.citadel" }
+        val byId = zones.associateBy { it.zoneId }
 
         zones.forEach { zone ->
             drawBuilding(
@@ -119,6 +125,52 @@ fun TownCanvas(
                 worldZ = zone.gridZ.toFloat(),
                 color = parseColor(zone.buildingStyle?.accentHex),
                 highlighted = false,
+            )
+        }
+
+        /*
+         * Bridges first, under everything: a bridge is a place light passes, not an
+         * object. The arc is the one the agent actually took — its two zones — so a
+         * bridge between the same pair is one bright line rather than a crowd.
+         */
+        bridges.forEach { bridge ->
+            val from = byId[bridge.fromZoneId] ?: return@forEach
+            val to = byId[bridge.toZoneId] ?: return@forEach
+            drawBridge(
+                fromX = from.gridX.toFloat(),
+                fromZ = from.gridZ.toFloat(),
+                toX = to.gridX.toFloat(),
+                toZ = to.gridZ.toFloat(),
+                tone = Color(0xFF38BDF8),
+            )
+        }
+
+        /*
+         * Orbs: each travels along its own from->to arc. The phase is derived from
+         * the shared tick and the frame's identity, so several in-flight orbs do
+         * not line up into one pulse. An orb never sits still in its origin zone —
+         * that was the bug the server used to have, and drawing it anyway would
+         * hide a repeat.
+         */
+        orbs.forEachIndexed { index, orb ->
+            if (orb.fromZoneId == orb.toZoneId) return@forEachIndexed
+            val from = byId[orb.fromZoneId] ?: return@forEachIndexed
+            val to = byId[orb.toZoneId] ?: return@forEachIndexed
+            val seed = (orb.label + orb.orbType).hashCode().mod(20)
+            val phase = ((tick + seed) % 20) / 20f
+            val x0 = from.gridX.toFloat()
+            val z0 = from.gridZ.toFloat()
+            val x1 = to.gridX.toFloat()
+            val z1 = to.gridZ.toFloat()
+            val bx = x0 + (x1 - x0) * phase
+            val bz = z0 + (z1 - z0) * phase
+            val lift = 4f * phase * (1f - phase) * 1.6f
+            drawCircle(
+                // Inspection is cyan, execution amber: a different kind of light for
+                // a different kind of work, readable at a glance on a small screen.
+                color = if (orb.orbType == "INSPECTION") Color(0xFF22D3EE) else Color(0xFFFBBF24),
+                radius = cell() * (0.22f + 0.03f * index.coerceAtMost(3)),
+                center = centerOf(bx, bz - lift),
             )
         }
 
@@ -213,6 +265,35 @@ private fun DrawScope.drawGround() {
 private fun DrawScope.centerOf(worldX: Float, worldZ: Float): Offset {
     val step = cell()
     return Offset(size.width / 2f + worldX * step, size.height / 2f + worldZ * step)
+}
+
+/**
+ * One arched line between two buildings.
+ *
+ * Drawn as segments rather than a path so the arch uses the same lift curve as the
+ * orbs: a bridge and an orb on the same route must trace the same road, otherwise
+ * the orb visibly leaves the bridge it is supposed to be travelling along.
+ */
+private fun DrawScope.drawBridge(fromX: Float, fromZ: Float, toX: Float, toZ: Float, tone: Color) {
+    val segments = 16
+    var previous: Offset? = null
+    for (i in 0..segments) {
+        val t = i.toFloat() / segments
+        val x = fromX + (toX - fromX) * t
+        val z = fromZ + (toZ - fromZ) * t
+        val lift = 4f * t * (1f - t) * 1.6f
+        val point = centerOf(x, z - lift)
+        val last = previous
+        if (last != null) {
+            drawLine(
+                color = tone.copy(alpha = 0.32f),
+                start = last,
+                end = point,
+                strokeWidth = cell() * 0.12f,
+            )
+        }
+        previous = point
+    }
 }
 
 private fun DrawScope.drawBuilding(worldX: Float, worldZ: Float, color: Color, highlighted: Boolean) {

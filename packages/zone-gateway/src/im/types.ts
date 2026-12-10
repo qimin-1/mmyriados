@@ -23,6 +23,20 @@ export interface DigestInput {
   lines: string[];
 }
 
+/**
+ * One tappable action on an approval card.
+ *
+ * `data` is what the provider echoes back when the button is pressed, and it is the
+ * same `APPROVE:<id>` / `REJECT:<id>` string the inbound parser reads. A channel
+ * that cannot carry buttons ignores this rather than rendering a dead control.
+ */
+export interface ImAction {
+  readonly label: string;
+  readonly data: string;
+  /** Providers with built-in button styles (Feishu, DingTalk) use this tone. */
+  readonly tone: 'approve' | 'reject';
+}
+
 export interface ImMessage {
   title: string;
   /** Plain-text body; adapters wrap it in their own card format. */
@@ -32,6 +46,12 @@ export interface ImMessage {
    * (approval cards and screen-assist requests qualify).
    */
   urgent: boolean;
+  /**
+   * Buttons to render, when the message is an approval card and the channel can
+   * carry them. A card that only prints a curl command is a card the owner cannot
+   * act on from the chat app, which is the whole point of sending it there.
+   */
+  actions?: readonly ImAction[];
 }
 
 export interface ImChannel {

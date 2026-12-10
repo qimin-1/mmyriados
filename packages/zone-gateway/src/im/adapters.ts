@@ -42,16 +42,39 @@ async function post(
   }
 }
 
-/** Feishu (Lark) incoming webhook. */
+/**
+ * Feishu (Lark) incoming webhook.
+ *
+ * An approval card carries real buttons. `action` is the interactive element whose
+ * `value` the platform echoes back to the callback URL, so the payload here is the
+ * same `APPROVE:<id>` / `REJECT:<id>` string `parseImIntent` reads — a button that
+ * sent something else would be a dead end dressed as a control.
+ */
 function feishu(config: ImChannelConfig, fetcher: Fetcher): ImChannel {
   return {
     kind: 'FEISHU',
     async send(message: ImMessage) {
+      const actions = message.actions ?? [];
       return post(fetcher, config.options?.['webhookUrl'] ?? '', {}, {
         msg_type: 'interactive',
         card: {
           header: { title: { tag: 'plain_text', content: message.title } },
-          elements: [{ tag: 'div', text: { tag: 'lark_md', content: message.body } }],
+          elements: [
+            { tag: 'div', text: { tag: 'lark_md', content: message.body } },
+            ...(actions.length > 0
+              ? [
+                  {
+                    tag: 'action',
+                    actions: actions.map((action) => ({
+                      tag: 'button',
+                      text: { tag: 'plain_text', content: action.label },
+                      type: action.tone === 'approve' ? 'primary' : 'danger',
+                      value: { action: action.data },
+                    })),
+                  },
+                ]
+              : []),
+          ],
         },
       });
     },
@@ -84,7 +107,12 @@ function dingtalk(config: ImChannelConfig, fetcher: Fetcher): ImChannel {
   };
 }
 
-/** Telegram bot API. */
+/**
+ * Telegram bot API.
+ *
+ * Approval cards carry an inline keyboard. `callback_data` is capped at 64 bytes by
+ * Telegram, and `APPROVE:<uuid>` is 44 of them, so the id travels whole.
+ */
 function telegram(config: ImChannelConfig, fetcher: Fetcher): ImChannel {
   return {
     kind: 'TELEGRAM',
@@ -92,12 +120,26 @@ function telegram(config: ImChannelConfig, fetcher: Fetcher): ImChannel {
       const token = config.options?.['botToken'] ?? '';
       const chatId = config.options?.['chatId'] ?? '';
       if (!token || !chatId) return { ok: false, detail: 'telegram not configured' };
+      const actions = message.actions ?? [];
       // The token is part of the path by Telegram's API design; never logged.
       return post(
         fetcher,
         `https://api.telegram.org/bot${token}/sendMessage`,
         {},
-        { chat_id: chatId, text: `${message.title}\n\n${message.body}`, parse_mode: 'Markdown' },
+        {
+          chat_id: chatId,
+          text: `${message.title}\n\n${message.body}`,
+          parse_mode: 'Markdown',
+          ...(actions.length > 0
+            ? {
+                reply_markup: {
+                  inline_keyboard: [
+                    actions.map((action) => ({ text: action.label, callback_data: action.data })),
+                  ],
+                },
+              }
+            : {}),
+        },
       );
     },
   };

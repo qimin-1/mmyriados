@@ -11,7 +11,6 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -57,9 +56,62 @@ class TownClient(
 
         /** One agent moved; carries just enough to patch the local list. */
         data class AgentChanged(val agent: AgentDto) : State
+
+        /**
+         * A zone was built. The payload carries the whole `zones` row under `zone`,
+         * which is what the 3D scene reads; the flat fields are a readable fallback
+         * for a client that only wants the id and the name.
+         */
+        data class ZoneRegistered(
+            val zoneId: String,
+            val displayName: String,
+            val zone: ZoneDto?,
+        ) : State
+
+        /** Something moved between two zones. The canvas draws the arc. */
+        data class OrbFired(
+            val orbType: String,
+            val fromZoneId: String,
+            val toZoneId: String,
+            val label: String,
+        ) : State
+
+        /**
+         * A light bridge opened or closed between two zones. `connecting` is the
+         * difference between the two frames, so the canvas can draw a dim arc that
+         * brightens rather than two separate paths.
+         */
+        data class SessionChanged(
+            val agentId: String,
+            val fromZoneId: String,
+            val toZoneId: String,
+            val connected: Boolean,
+        ) : State
+
+        /** A person is needed at a screen; the relay tab should refresh. */
+        data class HumanScreenAssist(val taskId: String?, val zoneId: String, val reason: String) : State
+
+        /** One line of the town's own telemetry, for the matrix drawer. */
+        data class CyberPulse(val kind: String, val text: String) : State
     }
 
-    fun stream(token: String, pulseMs: Long = 500): Flow<State> = callbackFlow {
+    /**
+     * The two pulse rates the console offers (spec §13.2).
+     *
+     * The websocket URL carries it, so switching means reconnecting: the server
+     * flushes a mobile client on a fixed 500ms timer and has no frame to change it.
+     */
+    enum class PulseRate(val millis: Long) {
+        /** Idle / power saving. */
+        MOBILE(500),
+
+        /** The matrix drawer is open; the town's own 150ms cadence. */
+        DRAWER(150),
+    }
+
+    fun stream(token: String, rate: PulseRate): Flow<State> = stream(token, rate.millis)
+
+    fun stream(token: String, pulseMs: Long): Flow<State> = callbackFlow {
         if (baseUrl.isBlank()) {
             // No address means pairing never completed. Emitting Reconnecting
             // would imply a retry that can never succeed.
@@ -115,42 +167,13 @@ class TownClient(
         }
     }
 
-    /** Maps one envelope to a state, or null when the frame is not for the UI. */
-    private fun dispatch(envelope: Envelope): State? {
-        val payload: JsonObject = envelope.payload ?: return null
-        return when (envelope.type) {
-            "WORLD_SNAPSHOT" -> runCatching {
-                State.Live(TownJson.decodeFromJsonElement(WorldSnapshot.serializer(), payload))
-            }.getOrNull()
-
-            "APPROVAL_REQUIRED" -> State.ApprovalRequested(
-                taskId = payload.text("taskId"),
-                reason = payload.text("reason") ?: payload.text("message") ?: "等待审批",
-            )
-
-            "AGENT_STATE_CHANGED" -> {
-                val agentId = payload.text("agentId") ?: return null
-                State.AgentChanged(
-                    AgentDto(
-                        agentId = agentId,
-                        displayName = payload.text("displayName") ?: agentId,
-                        role = payload.text("role") ?: "",
-                        currentZoneId = payload.text("currentZoneId") ?: "",
-                        lifecycleState = payload.text("lifecycleState") ?: "IDLE",
-                    ),
-                )
-            }
-
-            else -> null
-        }
-    }
-}
-
-/** Reads a JSON string field without throwing on a number/bool/null. */
-private fun JsonObject.text(key: String): String? {
-    val raw: JsonPrimitive? = this[key] as? JsonPrimitive
-    val value = raw?.content
-    return value?.takeIf { it.isNotBlank() && it != "null" }
+    /**
+     * Maps one envelope to a state, or null when the frame is not for the UI.
+     *
+     * The mapping itself lives in [TownFrameRouter] so it can be exercised without
+     * an Android `Context`; this method is the socket's one-line call into it.
+     */
+    private fun dispatch(envelope: Envelope): State? = TownFrameRouter.route(envelope)
 }
 
 /** Convenience for the UI: zone lookup by id from a decoded snapshot. */
