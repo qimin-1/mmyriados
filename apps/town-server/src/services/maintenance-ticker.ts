@@ -72,6 +72,13 @@ export interface MaintenanceTickerDeps {
    * then went silent. Nothing watched `next_due_at`.
    */
   sweepErrands?: () => Promise<{ reminded: number; advanced: number; dispatched: number }>;
+  /**
+   * Resumes quota-suspended tasks when the owner-local day rolls over (spec 5.3).
+   *
+   * The daily allowance is per owner-local day, so nothing resumed a parked task
+   * until the owner noticed it.
+   */
+  resumeQuotaOnDayRoll?: () => Promise<number>;
 }
 
 interface DigestWindow {
@@ -153,6 +160,7 @@ export class MaintenanceTicker {
       await this.retireClones();
       await this.maybeSendDigest();
       await this.runErrandSweep();
+      await this.resumeQuota();
       await this.maybeRunDailyAudit();
     } finally {
       this.ticking = false;
@@ -198,6 +206,21 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'otp sweep failed',
+      });
+    }
+  }
+
+  /** Spec 5.3: a parked task resumes when the owner's day changes. */
+  private async resumeQuota(): Promise<void> {
+    if (!this.deps.resumeQuotaOnDayRoll) return;
+    try {
+      const resumed = await this.deps.resumeQuotaOnDayRoll();
+      if (resumed > 0) {
+        this.deps.wsHub.publishVisual('QUOTA_RESUMED', { count: resumed });
+      }
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'quota day-roll resume failed',
       });
     }
   }

@@ -30,6 +30,7 @@ import type { Pool } from 'pg';
 import { buildChannel, ImNotifier, type ImChannelConfig } from '@ai-town/zone-gateway';
 import { HomeAssistantService } from './services/home-assistant-service.js';
 import { SelfHealingService } from './services/self-healing.js';
+import { requestSoftStopInspection } from './services/quota-lifecycle.js';
 import { TownWebSocketHub } from './ws/town-hub.js';
 
 export interface InternalProxyHandle {
@@ -202,6 +203,49 @@ export async function createTownServerContext(
         scopeId: ev.ledger.scope_id,
         ratio: ev.ratio,
       });
+      /*
+       * Spec 8.3 #2: an orange soft stop asks a supervisor to inspect and decide
+       * whether to release reserve budget. Publishing the threshold and stopping
+       * there left the decision to the executor, which can only say "no more".
+       */
+      if (ev.taskId && ev.zoneId) {
+        void requestSoftStopInspection(
+          {
+            pool,
+            wsHub: {
+              publishAlert: (kind: string, frame: Record<string, unknown>) =>
+                wsHubRef.current?.publishAlert(kind, frame),
+              publishVisual: (kind: string, frame: Record<string, unknown>) =>
+                wsHubRef.current?.publishVisual(kind, frame),
+            },
+            /*
+             * Enqueued directly rather than through the queue object: this callback
+             * is built before the queue is attached to the context, and a queued row
+             * is the same row either way.
+             */
+            enqueueDispatch: async ({
+              taskId,
+              agentId,
+              reason,
+            }: {
+              taskId: string;
+              agentId: string;
+              reason: string;
+            }) => {
+              await pool.query(
+                `INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
+                 VALUES ('TASK_DISPATCH', $1, 90, $2::jsonb)`,
+                [agentId, JSON.stringify({ taskId, fromQuotaInspection: reason })],
+              );
+            },
+          },
+          {
+            taskId: ev.taskId,
+            zoneId: ev.zoneId,
+            ratio: ev.ratio,
+          },
+        ).catch(() => undefined);
+      }
     },
     onRedLock: (ev) => {
       wsHubRef.current?.publishAlert('QUOTA_THRESHOLD_HIT', {

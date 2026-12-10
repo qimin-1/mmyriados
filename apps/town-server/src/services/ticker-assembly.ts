@@ -11,6 +11,7 @@ import { TidalCloneService } from '@ai-town/kernel-core';
 import { retireIdleClones } from './clone-reaper.js';
 import { MaintenanceTicker } from './maintenance-ticker.js';
 import { createErrandSweep } from './errand-wiring.js';
+import { resumeQuotaOnDayRoll } from './quota-lifecycle.js';
 
 export interface TickerAssemblyDeps {
   readonly pool: Pool;
@@ -25,10 +26,18 @@ export interface TickerAssemblyDeps {
     timersPaused: number;
   }> };
   readonly depot: { pruneTemporaryArtifacts(days: number): Promise<number> };
+  /**
+   * Queues a TASK_DISPATCH for a task this assembly just created.
+   *
+   * Two shapes reach it — an errand carries its ledger item, the quota rollover
+   * carries the reason it resumed — so both fields are optional and the caller
+   * decides what its queue payload needs.
+   */
   readonly enqueueDispatch: (input: {
     readonly taskId: string;
     readonly agentId: string;
-    readonly itemId: string;
+    readonly itemId?: string;
+    readonly reason?: string;
   }) => Promise<unknown>;
 }
 
@@ -48,13 +57,22 @@ export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTi
     // Spec 6.3 / 11: the 04:00 sweep and the depot prune were both manual-only.
     runAuditSweep: () => deps.selfHealing.auditSweep(),
     pruneDepot: () => deps.depot.pruneTemporaryArtifacts(7),
+    // Spec 5.3: the daily allowance is per owner-local day, so a task parked on
+    // budget resumes when the owner's day changes rather than waiting to be noticed.
+    resumeQuotaOnDayRoll: () =>
+      resumeQuotaOnDayRoll(deps.pool, deps.ownerTimezone, ({ taskId, agentId, reason }) =>
+        deps.enqueueDispatch({ taskId, agentId, itemId: '', reason }),
+      ),
     // Spec 7.1.1 / table 32: errand reminders and recurrence roll-forward.
     sweepErrands: createErrandSweep({
       pool: deps.pool,
       ownerTimezone: deps.ownerTimezone,
       wsHub: deps.wsHub as never,
       ...(deps.imNotifier ? { imNotifier: deps.imNotifier } : {}),
-      enqueueDispatch: deps.enqueueDispatch,
+      // The errand dispatcher carries an item id; the quota path carries a reason.
+      // Both end as one TASK_DISPATCH, so the caller's hook is wrapped per shape.
+      enqueueDispatch: ({ taskId, agentId, itemId }) =>
+        deps.enqueueDispatch({ taskId, agentId, itemId }),
     }),
   });
 }
