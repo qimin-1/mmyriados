@@ -16,12 +16,14 @@ import { toBorrowedSkill, toCoreMemoryBlock, toPlaybookCard } from './executor-m
 import type { PersistedTurn } from './task-checkpoint-turns.js';
 import { recordInjectedPlaybooks } from './tool-repo-memory.js';
 import {
+  archiveSummariesForZone,
   borrowedSkillsForTask,
   coreMemoryBlocksFor,
   latestCheckpoint,
   pendingCoreMemOpsFor,
   playbooksForZone,
   rolePrompt,
+  wakeupEventsForTask,
 } from './task-executor-repo.js';
 import {
   defaultRolePrompt,
@@ -106,6 +108,18 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
   const skills = await borrowedSkillsForTask(input.pool, input.taskId).catch(() => []);
   const checkpoint = await latestCheckpoint(input.pool, input.taskId).catch(() => null);
   const pendingOps = await pendingCoreMemOpsFor(input.pool, input.taskId).catch(() => []);
+  /*
+   * The two slot halves that were declared and never fed.
+   *
+   * Slot 3 has a "linked archive summaries" section and slot 6 a
+   * "[WAKEUP_EVENTS]" section; both rendered empty on every step because nothing
+   * queried for them, even though the rows were already in the database. A
+   * failure here must not cost the task its context, so each falls back to [].
+   */
+  const archiveSummaries = await archiveSummariesForZone(input.pool, input.zoneId).catch(() => []);
+  const wakeupEvents = await wakeupEventsForTask(input.pool, input.agentId, input.taskId).catch(
+    () => [],
+  );
 
   const memoryBlocks: CoreMemoryBlock[] = [];
   for (const row of blocks) {
@@ -154,6 +168,8 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
     ...(keyFacts && typeof keyFacts === 'object' && Object.keys(keyFacts).length > 0
       ? { keyFacts: keyFacts as Record<string, unknown> }
       : {}),
+    ...(archiveSummaries.length > 0 ? { archiveSummaries } : {}),
+    ...(wakeupEvents.length > 0 ? { wakeupEvents } : {}),
     ownerTimezone: input.ownerTimezone,
   });
 

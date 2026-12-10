@@ -31,6 +31,7 @@ interface PairingCode {
 
 export function PerceptionRadarView() {
   const screenFrames = useTownStore((s) => s.screenFrames);
+  const zones = useTownStore((s) => s.zones);
   const addToast = useTownStore((s) => s.addToast);
   const radarRef = useRef<HTMLCanvasElement>(null);
 
@@ -39,6 +40,33 @@ export function PerceptionRadarView() {
   const [pairing, setPairing] = useState<PairingCode | null>(null);
   const [deviceType, setDeviceType] = useState<DeviceType>('ANDROID_PIXEL_APP');
   const [handoffTaskId, setHandoffTaskId] = useState('');
+  /*
+   * Which zone's screen the relay window shows.
+   *
+   * The window was hard-wired to `zone.perception`, so a task suspended in any
+   * zone that declares `has_gui_screen` showed no frame at all and its tap was
+   * relayed under the wrong zone. The candidate list is the zones that actually
+   * declare a screen, with the sentinel as the fallback when none does.
+   *
+   * The manifest is consulted as well as the column: zones built before the
+   * foundry started writing `zones.has_gui_screen` carry the flag only inside
+   * `manifest_json`, and filtering on the column alone hid them.
+   */
+  const declaresScreen = (zone: (typeof zones)[number]): boolean =>
+    zone.has_gui_screen === true ||
+    (zone.manifest_json as { has_gui_screen?: unknown } | undefined)?.has_gui_screen === true;
+  /*
+   * The sentinel is always offered: it is the relay owner even when no zone
+   * declares a screen, and dropping it from the list whenever some other zone
+   * did made the selector appear to replace the default rather than extend it.
+   */
+  const screenZones = [
+    'zone.perception',
+    ...zones.filter(declaresScreen).map((zone) => zone.zone_id),
+  ].filter((zoneId, index, all) => all.indexOf(zoneId) === index);
+  const [relayZoneId, setRelayZoneId] = useState('zone.perception');
+  const effectiveRelayZone =
+    screenZones.length === 0 || screenZones.includes(relayZoneId) ? relayZoneId : screenZones[0]!;
 
   const loadDevices = useCallback(async () => {
     setDevicesLoading(true);
@@ -176,9 +204,12 @@ export function PerceptionRadarView() {
    * if it is mid-task.
    */
   const handleScreenTap = async (xPercent: number, yPercent: number): Promise<void> => {
-    // The frame carries no device id; the zone key is what the store uses, and
-    // `zone.perception` is the sentinel that owns screen relays.
-    const zoneKey = 'zone.perception';
+    /*
+     * The zone travels with the tap: a suspended task's screen belongs to its
+     * own zone, and relaying every tap as `zone.perception` told the sentinel
+     * the wrong place to act.
+     */
+    const zoneKey = effectiveRelayZone;
     try {
       await townApi.sendAgentMessage('sentinel', {
         content: `[SCREEN_TAP] zone=${zoneKey} x=${String(xPercent)}% y=${String(yPercent)}%`,
@@ -198,7 +229,7 @@ export function PerceptionRadarView() {
     }
   };
 
-  const latestScreen = screenFrames['zone.perception'];
+  const latestScreen = screenFrames[effectiveRelayZone];
 
   return (
     <div className="space-y-4 text-xs">
@@ -328,6 +359,19 @@ export function PerceptionRadarView() {
             <span>屏幕接力</span>
           </span>
           <div className="flex items-center gap-2">
+            {/* Only zones that actually declare a screen can be relayed. */}
+            <select
+              value={effectiveRelayZone}
+              onChange={(e) => setRelayZoneId(e.target.value)}
+              className="rounded-xl bg-slate-950 border border-slate-700 px-2 py-1 text-[11px] text-cyan-100 cursor-pointer"
+              title="选择要接力的区域"
+            >
+              {screenZones.map((zoneId) => (
+                <option key={zoneId} value={zoneId}>
+                  {zoneId}
+                </option>
+              ))}
+            </select>
             <input
               value={handoffTaskId}
               onChange={(e) => setHandoffTaskId(e.target.value)}

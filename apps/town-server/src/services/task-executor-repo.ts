@@ -468,3 +468,81 @@ export async function markAgentRunning(
     [agentId, 'ACTIVE_STEP', taskId, zoneId],
   );
 }
+
+/**
+ * Recent dossier summaries linked to a zone.
+ *
+ * `assembleAgentContext` has always accepted `archiveSummaries` for slot 3 and
+ * nothing ever supplied it, so the "linked archive summaries" half of slot 3
+ * was permanently empty even though `archive_dossier_nodes` carried the
+ * material. Matched on the hierarchy path (dossiers are filed under a
+ * `ministry:…/<zone_id>/…` path) or on the zone as the subject, and only the
+ * top levels: a level-5 raw voucher is noise in a prompt.
+ */
+export async function archiveSummariesForZone(
+  pool: Pool,
+  zoneId: string,
+): Promise<string[]> {
+  const res = await pool.query<{ title: string; executive_summary: string | null }>(
+    `SELECT title, executive_summary
+       FROM archive_dossier_nodes
+      WHERE (hierarchy_path LIKE '%' || $1 || '%' OR subject_ref_id = $1)
+        AND level_depth <= 3
+        AND executive_summary IS NOT NULL
+        AND length(executive_summary) > 0
+      ORDER BY level_depth ASC, created_at DESC
+      LIMIT 5`,
+    [zoneId],
+  );
+  return res.rows.map((row) =>
+    row.executive_summary ? `${row.title}: ${row.executive_summary}` : row.title,
+  );
+}
+
+/**
+ * The queue events that woke this agent for this task.
+ *
+ * Slot 6 has a `[WAKEUP_EVENTS]` section that was always empty. The reason an
+ * agent ran at all — a schedule firing, an approval resuming, a perception
+ * alert — is exactly the context it otherwise has to guess at, and it is
+ * already recorded in `event_queue`.
+ */
+export async function wakeupEventsForTask(
+  pool: Pool,
+  agentId: string,
+  taskId: string,
+): Promise<Array<{ eventType: string; summary: string }>> {
+  const res = await pool.query<{ event_type: string; payload_json: unknown }>(
+    `SELECT event_type, payload_json
+       FROM event_queue
+      WHERE target_agent_id = $1
+        AND (payload_json->>'taskId' = $2 OR coalesce_key = $2)
+      ORDER BY created_at DESC
+      LIMIT 4`,
+    [agentId, taskId],
+  );
+  return res.rows.map((row) => {
+    const payload = (row.payload_json ?? {}) as Record<string, unknown>;
+    /*
+     * Every wake producer names its reason differently: schedules carry
+     * `wakeReason`, a directive carries `directiveText`, a resumed approval
+     * carries `resumedFromApproval`. Reading only the first key made a
+     * directive's slot read "USER_DIRECTIVE | USER_DIRECTIVE", which tells the
+     * agent nothing it could not already infer.
+     */
+    const detail = [
+      'wakeReason',
+      'directiveText',
+      'reason',
+      'resumedFromApproval',
+      'fromZoneResume',
+      'kind',
+    ]
+      .map((key) => payload[key])
+      .find((value) => typeof value === 'string' && value.length > 0);
+    return {
+      eventType: row.event_type,
+      summary: typeof detail === 'string' ? detail.slice(0, 160) : row.event_type,
+    };
+  });
+}

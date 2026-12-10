@@ -168,6 +168,13 @@ export interface ApiModelRecord {
   supports_tool_calling: boolean;
   physical_context_limit: number;
   override_thinking_level?: ThinkingGear | null;
+  /**
+   * Per-model context window override.
+   *
+   * The column and the PATCH field have existed all along; the record type did
+   * not carry it, so the vault panel had no way to display or edit it.
+   */
+  override_context_window?: number | null;
   last_latency_ms?: number | null;
   last_tokens_per_sec?: number | null;
   enabled: boolean;

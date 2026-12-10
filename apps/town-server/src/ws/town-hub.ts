@@ -268,7 +268,13 @@ export class TownWebSocketHub {
     const [zonesRes, agentsRes, leasesRes] = await Promise.all([
       this.ctx.pool.query(
         `SELECT zone_id, display_name, category, adapter_type, lifecycle_mode,
-                runtime_status, max_action_slots, grid_x, grid_z, ui_schema_json
+                runtime_status, max_action_slots, grid_x, grid_z, ui_schema_json,
+                /*
+                 * Pushed to every client on connect and on change. Without it the
+                 * console replaces its zone list with this snapshot and loses the
+                 * screen-relay flag it had just fetched over HTTP.
+                 */
+                has_gui_screen
          FROM zones ORDER BY zone_id`,
       ),
       this.ctx.pool.query(

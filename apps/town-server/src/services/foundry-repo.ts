@@ -50,8 +50,20 @@ export async function relocateZone(
 
 /** Updates the published zone row; returns false when no row existed. */
 async function updateZone(pool: Pool, input: ZoneUpsertInput): Promise<boolean> {
+  /*
+   * `has_gui_screen` is written alongside the manifest it came from.
+   *
+   * The column and `manifest_json.has_gui_screen` are two representations of one
+   * fact, and the foundry only ever wrote the manifest. Readers that filter on
+   * the column (the perception panel's relay-zone selector, screen ports) saw
+   * every foundry-built zone as screen-less no matter what its manifest said.
+   */
   const res = await pool.query(
-    'UPDATE zones SET display_name = $2, adapter_type = $3, grid_x = $4, grid_z = $5, manifest_json = $6::jsonb, ui_schema_json = $7::jsonb, runtime_status = $8 WHERE zone_id = $1',
+    `UPDATE zones
+        SET display_name = $2, adapter_type = $3, grid_x = $4, grid_z = $5,
+            manifest_json = $6::jsonb, ui_schema_json = $7::jsonb, runtime_status = $8,
+            has_gui_screen = COALESCE(($6::jsonb->>'has_gui_screen')::boolean, has_gui_screen)
+      WHERE zone_id = $1`,
     [
       input.zoneId,
       input.displayName,
@@ -69,7 +81,11 @@ async function updateZone(pool: Pool, input: ZoneUpsertInput): Promise<boolean> 
 /** Inserts a brand-new zone row. */
 async function insertZone(pool: Pool, input: ZoneUpsertInput): Promise<void> {
   await pool.query(
-    'INSERT INTO zones (zone_id, display_name, category, adapter_type, lifecycle_mode, runtime_status, max_action_slots, grid_x, grid_z, manifest_json, ui_schema_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb)',
+    `INSERT INTO zones
+       (zone_id, display_name, category, adapter_type, lifecycle_mode, runtime_status,
+        max_action_slots, grid_x, grid_z, manifest_json, ui_schema_json, has_gui_screen)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb,
+             COALESCE(($10::jsonb->>'has_gui_screen')::boolean, FALSE))`,
     [
       input.zoneId,
       input.displayName,

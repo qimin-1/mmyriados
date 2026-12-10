@@ -377,10 +377,18 @@ export const townApi = {
     });
   },
   patchModel: (modelId: string, body: Record<string, unknown>) =>
-    requestJson<{ model: ApiModelRecord }>(`/api/models/${encodeURIComponent(modelId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
+    requestJson<{ model: ApiModelRecord; fallback?: { affectedAgents?: number } }>(
+      `/api/models/${encodeURIComponent(modelId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+    ),
+  deleteModel: (modelId: string) =>
+    requestJson<{ ok: boolean; modelId: string; fallback?: { affectedAgents?: number } }>(
+      `/api/models/${encodeURIComponent(modelId)}`,
+      { method: 'DELETE' },
+    ),
   cloneModel: (sourceId: string, body: { targetEndpointId: string; modelId: string }) =>
     requestJson<{ model: ApiModelRecord }>(`/api/models/${encodeURIComponent(sourceId)}/clone`, {
       method: 'POST',

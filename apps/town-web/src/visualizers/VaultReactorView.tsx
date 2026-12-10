@@ -6,6 +6,7 @@ import { townApi } from '../api/client';
 import { EndpointControls } from './EndpointControls';
 import { ModelImportDialog } from './ModelImportDialog';
 import { ModelTestBubble } from './ModelTestBubble';
+import { ModelRowActions } from './ModelRowActions';
 import { useTownStore } from '../store/townStore';
 import type { ApiEndpointRecord, ApiModelRecord } from '../types/town';
 
@@ -624,8 +625,7 @@ export function VaultReactorView() {
                         <Gauge className="w-3 h-3" />
                         <span>体检 {m.last_latency_ms ? `${m.last_latency_ms}ms` : ''}</span>
                       </button>
-                    </div>
-                  </div>
+                    </div>                  </div>
                   <div className="flex flex-wrap items-center gap-1">
                     <span className="text-[10px] text-slate-400 mr-1">思考档位:</span>
                     {ALL_GEARS.map((gear) => {
@@ -650,6 +650,14 @@ export function VaultReactorView() {
                       );
                     })}
                   </div>
+                  {/* Enable/disable, context-window override, delete. */}
+                  <ModelRowActions
+                    model={m}
+                    busyId={busyId}
+                    onBusy={setBusyId}
+                    onChanged={() => void loadData()}
+                    onToast={addToast}
+                  />
                 </div>
               );
             })}

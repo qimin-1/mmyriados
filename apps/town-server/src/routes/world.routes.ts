@@ -161,7 +161,14 @@ export function registerWorldRoutes(app: FastifyInstance, ctx: TownServerContext
       ctx.pool.query(
         `SELECT zone_id, display_name, category, adapter_type, grid_x, grid_z,
                 ui_schema_json -> 'building_style' AS building_style,
-                runtime_status, max_action_slots
+                runtime_status, max_action_slots,
+                /*
+                 * The console filters screen-relay candidates on this flag. It
+                 * was absent from this projection, so every zone arrived without
+                 * it and the relay selector could offer nothing but its
+                 * fallback.
+                 */
+                has_gui_screen
          FROM zones
          ORDER BY category, zone_id`,
       ),
