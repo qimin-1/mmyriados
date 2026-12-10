@@ -21,8 +21,10 @@ import {
   Zap,
 } from 'lucide-react';
 import { townApi } from '../api/client';
+import { archiveApi } from '../api/archive-api';
 import { useTownStore } from '../store/townStore';
-import type { AgentChatMessage, ApiModelRecord } from '../types/town';
+import type { AgentChatMessage, ApiModelRecord, ResidentHistoryPayload } from '../types/town';
+import { AgentProgressTabs } from './AgentProgressTabs';
 import { rolePromptKey } from './role-prompt-key';
 
 export { rolePromptKey };
@@ -118,7 +120,7 @@ export function AgentChatModal() {
   const bucket = agentId ? chatByAgent[agentId] : undefined;
   const draft = agentId ? (draftByAgent[agentId] ?? '') : '';
 
-  const [tab, setTab] = useState<'chat' | 'prompt'>('chat');
+  const [tab, setTab] = useState<'chat' | 'prompt' | 'progress' | 'history'>('chat');
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<
@@ -128,6 +130,15 @@ export function AgentChatModal() {
   const [promptLoadedFor, setPromptLoadedFor] = useState<string | null>(null);
   /** Chat models the owner can pin this agent to; empty means "not loaded yet". */
   const [chatModels, setChatModels] = useState<ApiModelRecord[]>([]);
+  /*
+   * Task progress and the resident's own history read the archive endpoint the
+   * roster already uses (`/api/archives/resident/:agentId`): activations, the
+   * dossiers filed under this agent, and its recent tasks. Both tabs are loaded
+   * lazily — opening a chat must not cost two extra queries.
+   */
+  const [progress, setProgress] = useState<ResidentHistoryPayload | null>(null);
+  const [progressLoading, setProgressLoading] = useState(false);
+  const [progressError, setProgressError] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -141,7 +152,30 @@ export function AgentChatModal() {
     autoFollowRef.current = true;
     setShowJumpLatest(false);
     setTab('chat');
+    setProgress(null);
+    setProgressError(null);
   }, [agentId]);
+
+  /*
+   * Loads the two archive-backed tabs on first open.
+   *
+   * Both tabs read one payload, so the fetch is keyed on "one of them is
+   * showing and nothing has been loaded for this agent yet" rather than on the
+   * individual tab: switching progress ↔ history must not refetch.
+   */
+  useEffect(() => {
+    if (tab !== 'progress' && tab !== 'history') return;
+    if (!agentId || progressLoading || progress?.agentId === agentId) return;
+    setProgressLoading(true);
+    setProgressError(null);
+    void archiveApi
+      .getResidentHistory(agentId)
+      .then((payload) => setProgress(payload))
+      .catch((err: unknown) => {
+        setProgressError(err instanceof Error ? err.message : '读取失败');
+      })
+      .finally(() => setProgressLoading(false));
+  }, [tab, agentId, progressLoading, progress?.agentId]);
 
   // Rule 1 & Rule 2: Frame-0 jump to bottom (or top of oversized last message) & scrollHeight compensation
   useLayoutEffect(() => {
@@ -387,6 +421,24 @@ export function AgentChatModal() {
             </button>
             <button
               type="button"
+              onClick={() => setTab('progress')}
+              className={`px-2.5 py-1 rounded-xl text-xs cursor-pointer ${
+                tab === 'progress' ? 'bg-sky-500/25 text-sky-100 border border-sky-400/40' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              任务进度
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('history')}
+              className={`px-2.5 py-1 rounded-xl text-xs cursor-pointer ${
+                tab === 'history' ? 'bg-sky-500/25 text-sky-100 border border-sky-400/40' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              个人履历
+            </button>
+            <button
+              type="button"
               onClick={() => setInspectorTarget(null)}
               className="p-1.5 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
             >
@@ -436,6 +488,15 @@ export function AgentChatModal() {
                 </button>
               </div>
             </div>
+          </div>
+        ) : tab === 'progress' || tab === 'history' ? (
+          <div className="flex-1 overflow-y-auto holo-scroll p-4 flex flex-col gap-3 text-xs">
+            <AgentProgressTabs
+              tab={tab}
+              payload={progress}
+              loading={progressLoading}
+              error={progressError}
+            />
           </div>
         ) : (
           <>
