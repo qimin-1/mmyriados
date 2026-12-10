@@ -12,6 +12,7 @@ import type { Pool } from 'pg';
 
 import type { TaskExecutor } from './executor-lifecycle.js';
 import type { ReviewerRunner } from './reviewer-runner.js';
+import { triagePerceptionAlert } from './perception-triage.js';
 
 /** Payload shapes the handlers read; kept permissive on purpose. */
 type Payload = Record<string, unknown>;
@@ -38,6 +39,17 @@ export interface DispatcherDeps {
   taskExecutor: Pick<TaskExecutor, 'runTask'>;
   reviewerRunner: Pick<ReviewerRunner, 'runReview'>;
   supervisor: { stopZone(zoneId: string, reason: string): Promise<unknown> };
+  /**
+   * Optional model, used only by perception triage.
+   *
+   * Absent means an alert is recorded at NORMAL urgency without a judgement —
+   * degraded, not broken, and the reason is visible in the activation log.
+   */
+  modelRouter?: {
+    chatCompletion(input: Record<string, unknown>): Promise<{
+      message: { content: string | null };
+    }>;
+  };
   nexus: { probeNode?(nodeId: string): Promise<unknown> };
   wsHub: {
     publishVisual(kind: string, frame: Record<string, unknown>): void;
@@ -445,8 +457,23 @@ export class EventDispatcher {
     const deviceId = String(event.payload['deviceId'] ?? '');
     const category = String(event.payload['category'] ?? 'SENSOR');
 
-    // Record the wake so the sentinel's activity is visible, then let the
-    // perception rule engine (already run at ingest) own ledger creation.
+    /*
+     * The rule engine already wrapped the payload; make sure of it here too,
+     * because the handler is also reachable from an event inserted by another
+     * path and an unwrapped payload would reach the model as instructions.
+     */
+    const guarded =
+      wrapped.includes('<UNTRUSTED_SENSOR_DATA>')
+        ? wrapped
+        : `<UNTRUSTED_SENSOR_DATA>\n${wrapped}\n</UNTRUSTED_SENSOR_DATA>`;
+
+    const triage = await triagePerceptionAlert(
+      { pool: this.deps.pool, scrubber: this.deps.scrubber, wsHub: this.deps.wsHub, ...(this.deps.modelRouter ? { modelRouter: this.deps.modelRouter } : {}) },
+      { deviceId, category, wrappedText: guarded, plainText: wrapped },
+    );
+
+    // The activation log records the triage, not just the arrival: a row that says
+    // "COMPLETED" without saying what was decided is the quiet no-op this replaced.
     await this.deps.pool.query(
       `INSERT INTO agent_activation_logs
          (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
@@ -457,13 +484,12 @@ export class EventDispatcher {
         'PERCEPTION_ALERT',
         'zone.perception',
         'ACTION',
-        this.deps.scrubber.scrub(`${deviceId}/${category}: ${wrapped}`).slice(0, 400),
-        'COMPLETED',
+        triage.reason.slice(0, 400),
+        triage.duplicate ? 'SKIPPED_DUPLICATE' : 'COMPLETED',
       ],
     );
 
-    this.deps.wsHub.publishVisual('PERCEPTION_ALERT_HANDLED', { deviceId, category });
-    return `logged perception alert from ${deviceId}`;
+    return triage.reason;
   }
 
   private async onScheduleDue(event: QueuedEvent): Promise<string> {

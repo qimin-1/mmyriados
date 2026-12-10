@@ -688,6 +688,9 @@ async function main(): Promise<void> {
     wsHub: ctx.wsHub,
     eventQueue: ctx.eventQueue,
     scrubber: ctx.scrubber,
+    // Perception triage is the one dispatcher path that needs a model: it judges
+    // the urgency of untrusted sensor text. Everything else stays deterministic.
+    modelRouter: ctx.modelRouter as never,
     markScheduleOutcome: async (scheduleId: string, productive: boolean) => {
       await markScheduleOutcome(pool, scheduleId, productive);
     },
