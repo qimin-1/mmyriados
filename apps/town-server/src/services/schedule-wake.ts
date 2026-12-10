@@ -29,6 +29,25 @@ export interface WakeDeps {
     }>;
   };
   scrubber: { scrub(value: string): string };
+  /**
+   * Metadata tools a patrol wake may actually call.
+   *
+   * A pulse that can only emit one sentence cannot roll the strategic horizons,
+   * set its own follow-up alarm, or dispatch a task -- which is the whole point of
+   * waking a manager. The definitions come from the kernel catalog; the caller
+   * decides which roles may see which (spec 2.2.3).
+   */
+  patrolTools?: readonly unknown[];
+  /**
+   * Runs one tool call from the patrol, using the same dispatcher every other
+   * agent step uses, so RBAC and workspace rules apply unchanged.
+   */
+  runPatrolTool?: (input: {
+    readonly agentId: string;
+    readonly zoneId: string;
+    readonly toolName: string;
+    readonly args: Record<string, unknown>;
+  }) => Promise<{ ok: boolean; content: string }>;
 }
 
 export interface ScheduledWakeInput {
@@ -137,6 +156,17 @@ export async function runScheduledWake(
     return { productive: true, summary: `dispatched queued task ${taskId}` };
   }
 
+  /*
+   * The role has to come from the row. It was hardcoded to 'MAYOR', so every
+   * sentinel and manager pulse was recorded as the mayor in
+   * agent_activation_logs — the activation report could not tell who did what.
+   */
+  const agentRow = await deps.pool.query<{ role: string }>(
+    `SELECT role FROM agents WHERE agent_id = $1`,
+    [input.agentId],
+  );
+  const agentRole = agentRow.rows[0]?.role ?? 'MAYOR';
+
   // No queued work: this is a patrol wake. Ask the model whether anything in the
   // town deserves attention; without a model the wake reports itself as a noop
   // rather than pretending to have done work.
@@ -147,7 +177,7 @@ export async function runScheduledWake(
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [
         input.agentId,
-        'MAYOR',
+        agentRole,
         input.kind,
         input.zoneId,
         'ACTION',
@@ -158,49 +188,111 @@ export async function runScheduledWake(
     return { productive: false, summary: 'patrol with no model configured' };
   }
 
-  const res = await deps.modelRouter.chatCompletion({
-    routingTag: 'tier:workhorse',
-    messages: [
-      {
-        role: 'system',
-        content:
-          '你正在做例行巡镇。如果发现需要处理的事项，用一句话说明；如果无事，只回答 [NOOP]。',
-      },
-      {
-        role: 'user',
-        content: scoutBrief
-          ? `${scoutBrief}\n\n本次唤醒：${input.wakeReason}`
-          : input.wakeReason,
-      },
-    ],
-    maxTokens: 120,
-    quotaContext: {
-      zoneId: input.zoneId,
-      agentId: input.agentId,
-      isSystemOverhead: true,
-    },
-  });
+  /*
+   * A patrol wake carries tools.
+   *
+   * Without them the model could only emit one sentence: it could not roll the
+   * strategic horizons, set its own follow-up alarm, or dispatch the task it just
+   * decided was needed. `maxTokens: 120` reinforced that — the answer was capped
+   * before a tool call could be written. A manager pulse that cannot act is a
+   * heartbeat, not a patrol.
+   */
+  const systemPrompt = [
+    '你正在做例行巡镇。你可以调用工具查看状态、滚动战略视野、建立回访闹钟或派发工单。',
+    '先看清楚再动手：只处理真正需要处理的事，不要为了有产出而制造工作。',
+    '如果确实无事，只回答 [NOOP]。',
+  ].join('\n');
 
-  const reply = deps.scrubber.scrub(res.message.content ?? '').trim();
-  const isNoop = reply.length === 0 || reply.includes('[NOOP]');
+  const messages: Array<Record<string, unknown>> = [
+    { role: 'system', content: systemPrompt },
+    {
+      role: 'user',
+      content: scoutBrief ? `${scoutBrief}\n\n本次唤醒：${input.wakeReason}` : input.wakeReason,
+    },
+  ];
+
+  const toolDefs = deps.patrolTools ?? [];
+  let reply = '';
+  let toolRuns = 0;
+  const toolNotes: string[] = [];
+
+  /*
+   * Bounded loop: a patrol may act, see the result, and act once more. Three
+   * rounds is enough for "roll the horizon, then dispatch what it surfaced" and
+   * cannot become an open-ended agent session — a pulse is a scheduled nudge, not
+   * a task.
+   */
+  for (let round = 0; round < 3; round += 1) {
+    const res = await deps.modelRouter.chatCompletion({
+      routingTag: 'tier:workhorse',
+      messages,
+      maxTokens: 1600,
+      ...(toolDefs.length > 0 ? { tools: toolDefs } : {}),
+      quotaContext: {
+        zoneId: input.zoneId,
+        agentId: input.agentId,
+        isSystemOverhead: true,
+        tokenBudget: input.tokenBudget,
+      },
+    });
+
+    const message = res.message as {
+      content?: string | null;
+      tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+    };
+    const text = deps.scrubber.scrub(message.content ?? '').trim();
+    if (text) reply = text;
+
+    const calls = message.tool_calls ?? [];
+    if (calls.length === 0 || !deps.runPatrolTool) break;
+
+    // The assistant turn has to be echoed before the tool results, or the next
+    // request is malformed and the model re-asks for the same call forever.
+    messages.push({
+      role: 'assistant',
+      content: message.content ?? '',
+      tool_calls: calls,
+    });
+
+    for (const call of calls) {
+      const name = String(call.function?.name ?? '');
+      let args: Record<string, unknown> = {};
+      try {
+        args = JSON.parse(call.function?.arguments ?? '{}') as Record<string, unknown>;
+      } catch {
+        args = {};
+      }
+      const outcome = await deps.runPatrolTool({
+        agentId: input.agentId,
+        zoneId: input.zoneId,
+        toolName: name,
+        args,
+      }).catch((err: unknown) => ({
+        ok: false,
+        content: err instanceof Error ? err.message : String(err),
+      }));
+      toolRuns += 1;
+      toolNotes.push(`${name}: ${outcome.ok ? 'ok' : 'failed'}`);
+      messages.push({
+        role: 'tool',
+        tool_call_id: call.id ?? `call_${String(toolRuns)}`,
+        content: outcome.content.slice(0, 4000),
+      });
+    }
+  }
+
+  const isNoop = toolRuns === 0 && (reply.length === 0 || reply.includes('[NOOP]'));
+  const summary = toolRuns > 0 ? `${String(toolRuns)} tool run(s): ${toolNotes.join(', ')}` : reply;
 
   await deps.pool.query(
     `INSERT INTO agent_activation_logs
        (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [
-      input.agentId,
-      'MAYOR',
-      input.kind,
-      input.zoneId,
-      'ACTION',
-      reply.slice(0, 400),
-      'COMPLETED',
-    ],
+    [input.agentId, agentRole, input.kind, input.zoneId, 'ACTION', summary.slice(0, 400), 'COMPLETED'],
   );
 
   return {
     productive: !isNoop,
-    summary: isNoop ? 'model reported noop' : reply.slice(0, 200),
+    summary: isNoop ? 'model reported noop' : summary.slice(0, 200),
   };
 }

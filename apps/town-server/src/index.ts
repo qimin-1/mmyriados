@@ -21,6 +21,8 @@ import { runBootRecovery } from './services/boot-recovery.js';
 import { drainEventBatch } from './services/event-drain.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
+import { KERNEL_TOOL_DEFINITIONS } from './services/kernel-tools.js';
+import { createPatrolToolRunner } from './services/patrol-tools.js';
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
 import { buildWorldDigest } from './services/world-digest.js';
 import { decideZoneAdmission } from './services/zone-admission-policy.js';
@@ -36,6 +38,7 @@ import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
 import { createFeedReader } from './services/skill-feed-reader.js';
 import { discoverSkillCandidates } from './services/skill-discovery.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
+import { seedLifePulses } from './services/life-pulses.js';
 import { DepotNotifier } from './services/depot-notifier.js';
 import { MaintenanceTicker } from './services/maintenance-ticker.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
@@ -535,39 +538,21 @@ async function main(): Promise<void> {
   });
   scheduleTicker.start();
 
-  // Spec 2.4 baseline: resident agents get three daily life pulses. The engine
-  // method existed but had no caller, so `agent_schedules` stayed nearly empty
-  // and the ticker above had nothing to fire. Only ALWAYS_ON homes qualify:
-  // a WARM_STANDBY zone must not be woken by its own schedule.
+  // Spec 2.4 baseline: only the people whose job is to look around get a life
+  // pulse — the mayor, the scout, and a manager with a live campaign.
   try {
-    const ownerTz = String(
-      await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
-    );
-    const resident = await pool.query<{ agent_id: string; home_zone_id: string }>(
-      `SELECT a.agent_id, a.home_zone_id
-       FROM agents a
-       JOIN zones z ON z.zone_id = a.home_zone_id
-       WHERE z.lifecycle_mode = 'ALWAYS_ON'
-         AND a.agent_id NOT LIKE '%__clone_%'
-       ORDER BY a.agent_id`,
-    );
-    let seeded = 0;
-    for (const row of resident.rows) {
-      const schedules = await ctx.chrono.ensureBaselineLifePulses(
-        pool,
-        row.agent_id,
-        row.home_zone_id,
-        ownerTz,
-      );
-      seeded += schedules.length;
-    }
+    const pulses = await seedLifePulses({
+      pool,
+      chrono: ctx.chrono,
+      getConfig: (key) => ctx.configStore.getValue(key as never),
+    });
     console.log(
-      `[chrono] baseline life pulses ready: ${resident.rowCount} agents, ${seeded} schedules`,
+      `[chrono] life pulses: ${pulses.eligibleAgents} eligible agent(s), ${pulses.schedules} schedule(s)`,
     );
   } catch (err) {
     // A pulse-seeding failure must not stop the server: the town still serves
     // requests, and the next boot retries.
-    console.error('[chrono] baseline pulse seeding failed', err);
+    console.error('[chrono] life pulse seeding failed', err);
   }
 
   // Announce every new pending approval to IM + the 3D console.
@@ -718,6 +703,14 @@ async function main(): Promise<void> {
               .getValue('global.owner_timezone')
               .then((v) => (typeof v === 'string' && v ? v : 'Asia/Shanghai'))
               .catch(() => 'Asia/Shanghai'),
+          /*
+           * A patrol wake gets the same executor tools as any other step, so a
+           * manager pulse can roll its horizons, set a follow-up alarm, or
+           * dispatch what it decided was needed. RBAC is the executor's, not a
+           * second copy here.
+           */
+          patrolTools: KERNEL_TOOL_DEFINITIONS,
+          runPatrolTool: createPatrolToolRunner(pool, dispatcher),
         },
         input,
       ),
