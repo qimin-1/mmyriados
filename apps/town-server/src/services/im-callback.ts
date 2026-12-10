@@ -104,6 +104,123 @@ export function parseImIntent(provider: ImProvider, body: unknown): ImIntent | n
   return null;
 }
 
+/**
+ * The URL-verification handshake Feishu performs before it will send events.
+ *
+ * Feishu POSTs `{type:'url_verification', challenge:'…', token:'…'}` and expects
+ * the challenge echoed back verbatim. Without this the app cannot even be
+ * registered on their side, which is why an "HMAC-only" callback was not enough
+ * for a real Feishu bot.
+ */
+export function feishuChallengeReply(
+  body: unknown,
+  verificationToken: string,
+): { challenge: string } | null {
+  if (!body || typeof body !== 'object') return null;
+  const record = body as Record<string, unknown>;
+  if (record['type'] !== 'url_verification') return null;
+  const challenge = typeof record['challenge'] === 'string' ? record['challenge'] : '';
+  if (challenge.length === 0) return null;
+  /*
+   * The token must match when one is configured. An empty token in the request
+   * is not accepted just because none is configured: echo only under the
+   * configured token, never for an anonymous caller.
+   */
+  if (verificationToken.length > 0 && record['token'] !== verificationToken) return null;
+  return { challenge };
+}
+
+/**
+ * DingTalk's timestamp + signature scheme.
+ *
+ * DingTalk signs `timestamp + "\n" + secret` with HMAC-SHA256 and base64s the
+ * digest, placing `timestamp` and `sign` in the QUERY STRING — not in a body
+ * header, which is why a body-only HMAC never verified a real DingTalk callback.
+ * A timestamp older than an hour is refused (replay window).
+ */
+export function verifyDingtalkSignature(input: {
+  readonly timestamp: string | undefined;
+  readonly sign: string | undefined;
+  readonly secret: string;
+  readonly nowMs?: number;
+}): { ok: boolean; reason?: string } {
+  if (!input.secret) return { ok: false, reason: 'no signing secret configured' };
+  if (!input.timestamp || !input.sign) return { ok: false, reason: 'missing timestamp/sign' };
+  const ts = Number(input.timestamp);
+  if (!Number.isFinite(ts)) return { ok: false, reason: 'timestamp is not a number' };
+
+  const now = input.nowMs ?? Date.now();
+  if (Math.abs(now - ts) > 3_600_000) return { ok: false, reason: 'timestamp outside replay window' };
+
+  const expected = createHmac('sha256', input.secret)
+    .update(`${input.timestamp}\n${input.secret}`, 'utf8')
+    .digest('base64');
+  const provided = Buffer.from(input.sign, 'utf8');
+  const wanted = Buffer.from(expected, 'utf8');
+  if (provided.length !== wanted.length) return { ok: false, reason: 'signature length mismatch' };
+  return timingSafeEqual(provided, wanted) ? { ok: true } : { ok: false, reason: 'signature mismatch' };
+}
+
+/**
+ * Telegram's own secret for webhook calls.
+ *
+ * `setWebhook` takes a `secret_token`; every update then carries it as
+ * `X-Telegram-Bot-Api-Secret-Token`. Comparing that header is the documented
+ * check — there is no HMAC over the body, so the shared HMAC path could never
+ * authenticate a Telegram update.
+ */
+export function verifyTelegramSecret(input: {
+  readonly headerValue: string | undefined;
+  readonly secret: string;
+}): { ok: boolean; reason?: string } {
+  if (!input.secret) return { ok: false, reason: 'no signing secret configured' };
+  const provided = input.headerValue ?? '';
+  if (provided.length === 0) return { ok: false, reason: 'missing secret token header' };
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(input.secret, 'utf8');
+  if (a.length !== b.length) return { ok: false, reason: 'secret token length mismatch' };
+  return timingSafeEqual(a, b) ? { ok: true } : { ok: false, reason: 'secret token mismatch' };
+}
+
+/**
+ * One Telegram `getUpdates` entry, in Telegram's own nesting.
+ *
+ * A Telegram update is not the flat shape `parseImIntent` looks at: a button tap
+ * arrives as `callback_query.data` (a string the bot itself set), and a message
+ * arrives as `message.text`. Parsing the raw update with the generic parser
+ * finds neither, so the poller would have silently dropped every real event.
+ */
+export function parseTelegramUpdate(update: unknown): ImIntent | null {
+  if (!update || typeof update !== 'object') return null;
+  const record = update as Record<string, unknown>;
+
+  const callback = record['callback_query'] as Record<string, unknown> | undefined;
+  if (callback) {
+    const data = typeof callback['data'] === 'string' ? callback['data'] : '';
+    if (data.length > 0) {
+      // The card's payload is `<decision>:<approvalId>`; anything else is a
+      // free-text instruction from the same chat.
+      const [decision, approvalId] = data.split(':');
+      if (approvalId) {
+        const verdict = (decision ?? '').toUpperCase();
+        if (verdict.includes('APPROV') || verdict === 'OK') {
+          return { kind: 'APPROVE', approvalId };
+        }
+        if (verdict.includes('REJECT') || verdict.includes('DENY')) {
+          return { kind: 'REJECT', approvalId };
+        }
+      }
+      return { kind: 'CHAT', text: data };
+    }
+  }
+
+  const message = record['message'] as Record<string, unknown> | undefined;
+  const text = typeof message?.['text'] === 'string' ? message['text'].trim() : '';
+  if (text.length > 0) return { kind: 'CHAT', text };
+
+  return null;
+}
+
 function firstString(values: readonly unknown[]): string {
   for (const value of values) {
     if (typeof value === 'string' && value.trim().length > 0) return value.trim();

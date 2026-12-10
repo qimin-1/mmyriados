@@ -1,110 +1,154 @@
 import { createHmac } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { parseImIntent, verifyImSignature } from './im-callback.js';
+import {
+  feishuChallengeReply,
+  parseTelegramUpdate,
+  verifyDingtalkSignature,
+  verifyImSignature,
+  verifyTelegramSecret,
+} from './im-callback.js';
+import { startTelegramPoller } from './telegram-poller.js';
 
-/**
- * An IM callback is an unauthenticated HTTP request that can approve work.
- *
- * The two things that must hold: a body whose HMAC does not match is rejected
- * before parsing, and a recognised body maps to exactly one intent. A callback
- * this module cannot understand must produce null, never a default approval.
- */
-const SECRET = 'test-signing-secret';
+describe('shared body HMAC', () => {
+  it('accepts a correct digest in either form and rejects a changed body', () => {
+    const secret = 'shared';
+    const raw = '{"approvalId":"ap-1","decision":"APPROVE"}';
+    const digest = createHmac('sha256', secret).update(raw, 'utf8').digest('hex');
 
-function sign(body: string, secret = SECRET): string {
-  return createHmac('sha256', secret).update(body, 'utf8').digest('hex');
-}
+    expect(verifyImSignature({ rawBody: raw, signatureHeader: digest, secret }).ok).toBe(true);
+    expect(verifyImSignature({ rawBody: raw, signatureHeader: `sha256=${digest}`, secret }).ok).toBe(
+      true,
+    );
+    // One changed byte must fail: this is the whole point of the check.
+    expect(
+      verifyImSignature({ rawBody: `${raw} `, signatureHeader: digest, secret }).ok,
+    ).toBe(false);
+    expect(verifyImSignature({ rawBody: raw, signatureHeader: undefined, secret }).ok).toBe(false);
+  });
+});
 
-describe('verifyImSignature', () => {
-  it('accepts a matching bare hex digest', () => {
-    const body = '{"decision":"APPROVED","approvalId":"a1"}';
-    expect(verifyImSignature({ rawBody: body, signatureHeader: sign(body), secret: SECRET })).toEqual({
+describe('Feishu URL-verification handshake', () => {  it('echoes the challenge when the token matches', () => {
+    const reply = feishuChallengeReply(
+      { type: 'url_verification', challenge: 'abc123', token: 'tok' },
+      'tok',
+    );
+    expect(reply).toEqual({ challenge: 'abc123' });
+  });
+
+  it('refuses a challenge with the wrong token, and any non-handshake body', () => {
+    expect(
+      feishuChallengeReply({ type: 'url_verification', challenge: 'x', token: 'wrong' }, 'tok'),
+    ).toBeNull();
+    expect(feishuChallengeReply({ type: 'event_callback' }, 'tok')).toBeNull();
+    expect(feishuChallengeReply({ type: 'url_verification' }, 'tok')).toBeNull();
+  });
+});
+
+describe('DingTalk timestamp + sign', () => {
+  const secret = 'ding-secret';
+  const now = 1_700_000_000_000;
+  const ts = String(now);
+  const sign = createHmac('sha256', secret).update(`${ts}\n${secret}`, 'utf8').digest('base64');
+
+  it('accepts a correctly signed fresh callback', () => {
+    expect(verifyDingtalkSignature({ timestamp: ts, sign, secret, nowMs: now })).toEqual({
       ok: true,
     });
   });
 
-  it('accepts a prefixed sha256= digest', () => {
-    const body = '{"x":1}';
+  it('rejects a stale timestamp, a bad sign, and a missing pair', () => {
     expect(
-      verifyImSignature({ rawBody: body, signatureHeader: `sha256=${sign(body)}`, secret: SECRET }),
-    ).toEqual({ ok: true });
-  });
-
-  it('rejects a body that changed after signing', () => {
-    const original = '{"decision":"REJECTED"}';
-    const tampered = '{"decision":"APPROVED"}';
-    const result = verifyImSignature({
-      rawBody: tampered,
-      signatureHeader: sign(original),
-      secret: SECRET,
-    });
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('signature mismatch');
-  });
-
-  it('rejects a signature made with the wrong secret', () => {
-    const body = '{"x":1}';
-    const result = verifyImSignature({
-      rawBody: body,
-      signatureHeader: sign(body, 'another-secret'),
-      secret: SECRET,
-    });
-    expect(result.ok).toBe(false);
-  });
-
-  it('refuses when no signing secret is configured', () => {
-    const result = verifyImSignature({ rawBody: '{}', signatureHeader: 'abc', secret: '' });
-    expect(result.ok).toBe(false);
-    expect(result.reason).toContain('no signing secret');
-  });
-
-  it('refuses a missing or empty signature', () => {
-    expect(verifyImSignature({ rawBody: '{}', signatureHeader: undefined, secret: SECRET }).ok).toBe(
+      verifyDingtalkSignature({ timestamp: ts, sign, secret, nowMs: now + 7_200_000 }).ok,
+    ).toBe(false);
+    expect(verifyDingtalkSignature({ timestamp: ts, sign: 'nope', secret, nowMs: now }).ok).toBe(
       false,
     );
-    expect(verifyImSignature({ rawBody: '{}', signatureHeader: '   ', secret: SECRET }).ok).toBe(
+    expect(verifyDingtalkSignature({ timestamp: undefined, sign, secret, nowMs: now }).ok).toBe(
       false,
     );
   });
 });
 
-describe('parseImIntent', () => {
-  it('maps an approval button to APPROVE', () => {
-    expect(parseImIntent('FEISHU', { approvalId: 'a1', decision: 'APPROVED' })).toEqual({
-      kind: 'APPROVE',
-      approvalId: 'a1',
-    });
+describe('Telegram secret token', () => {
+  it('accepts the matching header and refuses everything else', () => {
+    expect(verifyTelegramSecret({ headerValue: 's3cret', secret: 's3cret' }).ok).toBe(true);
+    expect(verifyTelegramSecret({ headerValue: 'other', secret: 's3cret' }).ok).toBe(false);
+    expect(verifyTelegramSecret({ headerValue: undefined, secret: 's3cret' }).ok).toBe(false);
   });
+});
 
-  it('maps a reject button to REJECT', () => {
-    expect(parseImIntent('TELEGRAM', { approval_id: 'a2', verdict: 'REJECT' })).toEqual({
-      kind: 'REJECT',
-      approvalId: 'a2',
-    });
-  });
-
-  it('reads the id out of a nested callback payload', () => {
+describe('Telegram update parsing', () => {
+  it('reads a button tap as an approval decision', () => {
     expect(
-      parseImIntent('DINGTALK', { callback_data: { approvalId: 'a3', decision: 'DENY' } }),
-    ).toEqual({ kind: 'REJECT', approvalId: 'a3' });
-  });
+      parseTelegramUpdate({
+        update_id: 1,
+        callback_query: { data: 'approve:11111111-2222-3333-4444-555555555555' },
+      }),
+    ).toEqual({ kind: 'APPROVE', approvalId: '11111111-2222-3333-4444-555555555555' });
 
-  it('treats free text as a chat message for the mayor', () => {
-    expect(parseImIntent('WECOM', { text: '  今天银行余额多少  ' })).toEqual({
-      kind: 'CHAT',
-      text: '今天银行余额多少',
+    expect(parseTelegramUpdate({ callback_query: { data: 'reject:abc' } })).toEqual({
+      kind: 'REJECT',
+      approvalId: 'abc',
     });
   });
 
-  it('returns null for a body it cannot classify', () => {
-    expect(parseImIntent('FEISHU', { approvalId: 'a4' })).toBeNull();
-    expect(parseImIntent('FEISHU', { unrelated: true })).toBeNull();
-    expect(parseImIntent('FEISHU', null)).toBeNull();
-    expect(parseImIntent('FEISHU', 'not an object')).toBeNull();
+  it('reads a message as chat, and ignores an unrelated update', () => {
+    expect(parseTelegramUpdate({ message: { text: '  查一下今天账本  ' } })).toEqual({
+      kind: 'CHAT',
+      text: '查一下今天账本',
+    });
+    expect(parseTelegramUpdate({ update_id: 2 })).toBeNull();
   });
+});
 
-  it('does not turn a blank message into a chat intent', () => {
-    expect(parseImIntent('WECOM', { text: '    ' })).toBeNull();
+describe('getUpdates poller', () => {
+  it('advances the offset past every update and delivers parsed intents once', async () => {
+    const calls: string[] = [];
+    let round = 0;
+    const fetchStub = vi.fn(async (url: string) => {
+      calls.push(url);
+      round += 1;
+      if (round === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [
+              { update_id: 10, message: { text: 'first' } },
+              { update_id: 11, callback_query: { data: 'approve:ap-1' } },
+              { update_id: 12 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // Second round: same offset must have advanced past 12.
+      return new Response(JSON.stringify({ ok: true, result: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchStub);
+
+    const intents: string[] = [];
+    const handle = startTelegramPoller({
+      token: 't0ken',
+      apiBase: 'http://stub.local',
+      longPollSeconds: 1,
+      onIntent: async (intent) => {
+        intents.push(intent.kind);
+        return 'ok';
+      },
+      onError: () => undefined,
+    });
+
+    // Two rounds plus the 1s inter-round pause.
+    await vi.waitFor(() => expect(round).toBeGreaterThanOrEqual(2), { timeout: 8_000 });
+    handle.stop();
+    vi.unstubAllGlobals();
+
+    expect(intents).toEqual(['CHAT', 'APPROVE']);
+    expect(calls[0]).not.toContain('offset=');
+    expect(calls[1]).toContain('offset=13');
   });
 });

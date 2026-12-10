@@ -15,7 +15,13 @@ import type { FastifyInstance } from 'fastify';
 import type { ApprovalCardInput } from '@ai-town/zone-gateway';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
-import { parseImIntent, verifyImSignature } from '../services/im-callback.js';
+import {
+  feishuChallengeReply,
+  parseImIntent,
+  verifyDingtalkSignature,
+  verifyImSignature,
+  verifyTelegramSecret,
+} from '../services/im-callback.js';
 import { decideApprovalTx } from '../services/approval-decision.js';
 
 const ChannelKindSchema = z.enum(['FEISHU', 'WECOM', 'DINGTALK', 'TELEGRAM', 'BARK']);
@@ -158,10 +164,45 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
       return reply.code(503).send({ error: 'SIGNING_SECRET_UNAVAILABLE', provider: typed });
     }
 
-    const signature =
-      (request.headers['x-town-signature'] as string | undefined) ??
-      (request.headers['x-signature'] as string | undefined);
-    const verified = verifyImSignature({ rawBody, signatureHeader: signature, secret });
+    /*
+     * Feishu answers a URL-verification handshake before any signature check:
+     * the platform is proving it owns the endpoint, and it has not signed
+     * anything yet. The token is compared against the configured secret, so an
+     * anonymous caller still cannot make the endpoint echo.
+     */
+    const challenge = feishuChallengeReply(request.body, secret);
+    if (challenge) {
+      return reply.code(200).send(challenge);
+    }
+
+    /*
+     * Each platform authenticates its own way, and a body HMAC is only correct
+     * for the custom relay. DingTalk signs `timestamp + "\n" + secret` into the
+     * QUERY STRING; Telegram sends a shared `secret_token` header and never
+     * signs the body. Trying the generic HMAC against those two could never
+     * succeed, which is why a real callback was always rejected.
+     */
+    const verified =
+      typed === 'DINGTALK'
+        ? verifyDingtalkSignature({
+            timestamp: (request.query as { timestamp?: string }).timestamp,
+            sign: (request.query as { sign?: string }).sign,
+            secret,
+          })
+        : typed === 'TELEGRAM'
+          ? verifyTelegramSecret({
+              headerValue: request.headers['x-telegram-bot-api-secret-token'] as
+                | string
+                | undefined,
+              secret,
+            })
+          : verifyImSignature({
+              rawBody,
+              signatureHeader:
+                (request.headers['x-town-signature'] as string | undefined) ??
+                (request.headers['x-signature'] as string | undefined),
+              secret,
+            });
     if (!verified.ok) {
       ctx.wsHub.publishAlert('TOAST_WARNING', {
         reason: `IM ${typed} callback rejected: ${verified.reason ?? 'bad signature'}`,

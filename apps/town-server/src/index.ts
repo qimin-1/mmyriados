@@ -14,6 +14,8 @@ import { probeHostTools } from './services/host-tools.js';
 import { TaskExecutor } from './services/task-executor.js';
 import { AgentToolDispatcher } from './services/agent-tool-dispatcher.js';
 import { EventDispatcher } from './services/event-dispatcher.js';
+import { bootTelegramFromTown } from './services/telegram-intake.js';
+import { decideApprovalTx } from './services/approval-decision.js';
 import { recoverStrandedReviews } from './services/review-recovery.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
@@ -747,6 +749,23 @@ async function main(): Promise<void> {
 
   await app.listen({ host, port });
 
+  // Telegram intake: NAT hosts have no public callback URL, so poll getUpdates.
+  const telegramPoller = await bootTelegramFromTown({
+    configStore: ctx.configStore,
+    secretFor: (alias) => ctx.vaultCipher.readAll()[alias] ?? null,
+    enqueue: (input) => ctx.eventQueue.enqueueEvent(pool, input),
+    decideApproval: async (approvalId, approve) =>
+      (
+        await decideApprovalTx({
+          pool,
+          approvalId,
+          decision: approve ? 'APPROVED' : 'REJECTED',
+          decidedBy: 'TELEGRAM',
+        })
+      ).ok,
+    warn: (m) => ctx.wsHub.publishAlert('TOAST_WARNING', { reason: 'Telegram poll: ' + m }),
+  });
+
   const shutdown = async (): Promise<void> => {
     await app.close();
     approvalNotifier.stop();
@@ -754,6 +773,7 @@ async function main(): Promise<void> {
     maintenanceTicker.stop();
     scheduleTicker.stop();
     skillHunt.stop();
+    telegramPoller?.stop();
     await ctx.eventQueue.stop();
     await ctx.supervisor.shutdownAll();
     if (ctx.internalProxy) {
