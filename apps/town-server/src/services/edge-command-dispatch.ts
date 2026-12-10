@@ -15,7 +15,18 @@ import type { Pool } from 'pg';
 import type { WebSocket } from 'ws';
 
 /** Command names both sides accept. Kept in sync with the daemon executor. */
-export const FORWARDABLE_COMMANDS = ['host_metrics', 'tail_file', 'capture_screen_frame'] as const;
+export const FORWARDABLE_COMMANDS = [
+  'host_metrics',
+  'tail_file',
+  'capture_screen_frame',
+  /*
+   * The only mutating command. It is forwardable because a human at the relay
+   * window is the requester, but both gates above still apply: a stopped or
+   * read-only town cannot poke a desktop, and a command naming a zone needs a
+   * live lease on it.
+   */
+  'pointer_click',
+] as const;
 
 export type ForwardableCommand = (typeof FORWARDABLE_COMMANDS)[number];
 

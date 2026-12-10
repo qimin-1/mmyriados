@@ -22,11 +22,12 @@ import { buildEvent, isCmdRequest } from './protocol.js';
 describe('daemon executor whitelist', () => {
   const executor = new NodeDaemonExecutor({ allowedRoots: ['/var/log', '/tmp'] });
 
-  it('accepts exactly the three documented commands', () => {
+  it('accepts exactly the four documented commands', () => {
     expect([...ALLOWED_COMMANDS]).toEqual([
       'host_metrics',
       'tail_file',
       'capture_screen_frame',
+      'pointer_click',
     ]);
   });
 
@@ -153,5 +154,56 @@ describe('protocol frames', () => {
 
   it('rejects an ack-shaped object as a command request', () => {
     expect(isCmdRequest({ type: 'EDGE_ACK', idempotencyId: 'x' })).toBe(false);
+  });
+});
+
+describe('pointer_click', () => {
+  it('refuses negative, fractional, oversized and missing coordinates', async () => {
+    const executor = new NodeDaemonExecutor({});
+    const bad: Array<Record<string, unknown>> = [
+      { x: -1, y: 10 },
+      { x: 10, y: -5 },
+      { x: 1.5, y: 10 },
+      { x: 10, y: 2.5 },
+      { x: 99_999, y: 10 },
+      { y: 10 },
+      { x: '10; rm -rf /', y: 10 },
+    ];
+    for (const args of bad) {
+      const result = await executor.execute({ command: 'pointer_click', args });
+      expect(result.ok, JSON.stringify(args)).toBe(false);
+      expect(result.error).toContain('INVALID_COORDINATE');
+    }
+  });
+
+  it('hands validated integers to the backend and reports headless when unwired', async () => {
+    const calls: Array<{ x: number; y: number; button: string }> = [];
+    const wired = new NodeDaemonExecutor({
+      pointerClick: async (input) => {
+        calls.push(input);
+        return { ok: true, detail: 'stub' };
+      },
+    });
+    const ok = await wired.execute({ command: 'pointer_click', args: { x: 640, y: 480 } });
+    expect(ok.ok).toBe(true);
+    expect(calls).toEqual([{ x: 640, y: 480, button: 'left' }]);
+
+    const right = await wired.execute({
+      command: 'pointer_click',
+      args: { x: 1, y: 2, button: 'right' },
+    });
+    expect(right.ok).toBe(true);
+    expect(calls[1]?.button).toBe('right');
+
+    // An unrecognised button degrades to left rather than being passed through.
+    await wired.execute({ command: 'pointer_click', args: { x: 3, y: 4, button: 'middle' } });
+    expect(calls[2]?.button).toBe('left');
+
+    const headless = await new NodeDaemonExecutor({}).execute({
+      command: 'pointer_click',
+      args: { x: 10, y: 10 },
+    });
+    expect(headless.ok).toBe(true);
+    expect(headless.output?.['clicked']).toBe(false);
   });
 });

@@ -60,13 +60,27 @@ const MAX_TAIL_BYTES = 256 * 1024;
 /** Timeout for any spawned command. */
 const COMMAND_TIMEOUT_MS = 10_000;
 
-export type ExecutorCommand = 'host_metrics' | 'tail_file' | 'capture_screen_frame';
+export type ExecutorCommand =
+  | 'host_metrics'
+  | 'tail_file'
+  | 'capture_screen_frame'
+  | 'pointer_click';
 
 export const ALLOWED_COMMANDS: readonly ExecutorCommand[] = [
   'host_metrics',
   'tail_file',
   'capture_screen_frame',
+  /*
+   * The one command that mutates the desktop. It is deliberately narrow: a
+   * single click at a coordinate that must be non-negative integers, with an
+   * optional button. No keystrokes, no drags, no wheel — those would let a
+   * caller compose an action the owner never saw in the relay window.
+   */
+  'pointer_click',
 ];
+
+/** Largest coordinate accepted; anything beyond a 16K desktop is a bad request. */
+const MAX_POINTER_COORDINATE = 16_384;
 
 export interface ExecuteInput {
   readonly command: string;
@@ -124,6 +138,102 @@ function runCapture(command: string, argv: readonly string[]): Promise<string> {
 }
 
 /**
+ * The Windows click script.
+ *
+ * The coordinate and the button enter through environment variables that this
+ * module sets on the child; the script body is a constant. Nothing from a
+ * caller is ever interpolated into it, which is what makes a handed-in number
+ * unable to become code.
+ */
+const WIN_CLICK_SCRIPT = [
+  'Add-Type -AssemblyName System.Windows.Forms',
+  '$x = [int]$env:TOWN_CLICK_X',
+  '$y = [int]$env:TOWN_CLICK_Y',
+  'if ($env:TOWN_CLICK_BUTTON -eq "right") {',
+  '  $b = [System.Windows.Forms.MouseButtons]::Right',
+  '} else {',
+  '  $b = [System.Windows.Forms.MouseButtons]::Left',
+  '}',
+  '[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point $x, $y',
+  'Add-Type -Namespace T -Name P -MemberDefinition \'[DllImport("user32.dll")] public static extern void mouse_event(int f, int x, int y, int d, int e);\'',
+  '$flag = if ($env:TOWN_CLICK_BUTTON -eq "right") { 0x08 } else { 0x02 }',
+  '$up = if ($env:TOWN_CLICK_BUTTON -eq "right") { 0x10 } else { 0x04 }',
+  '[T.P]::mouse_event($flag, 0, 0, 0, 0)',
+  '[T.P]::mouse_event($up, 0, 0, 0, 0)',
+].join('; ');
+
+/**
+ * The real pointer backend.
+ *
+ * Linux prefers `xdotool` and falls back to `ydotool` (Wayland); both are given
+ * an argv of literal flags plus the two numbers. A host with neither reports
+ * that plainly instead of pretending to click.
+ */
+export async function defaultPointerClick(input: {
+  x: number;
+  y: number;
+  button: 'left' | 'right';
+}): Promise<{ ok: boolean; detail: string }> {
+  const buttonArg = input.button === 'right' ? '3' : '1';
+
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WIN_CLICK_SCRIPT],
+        {
+          timeout: 10_000,
+          shell: false,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            TOWN_CLICK_X: String(input.x),
+            TOWN_CLICK_Y: String(input.y),
+            TOWN_CLICK_BUTTON: input.button,
+          },
+        },
+        (err) => {
+          resolve(
+            err
+              ? { ok: false, detail: 'powershell click failed: ' + String(err.message).slice(0, 120) }
+              : { ok: true, detail: 'clicked via user32' },
+          );
+        },
+      );
+    });
+  }
+
+  const xdotool = await new Promise<{ ok: boolean; detail: string }>((resolve) => {
+    execFile(
+      'xdotool',
+      ['mousemove', String(input.x), String(input.y), 'click', buttonArg],
+      { timeout: 10_000, shell: false },
+      (err) =>
+        resolve(
+          err
+            ? { ok: false, detail: 'xdotool unavailable: ' + String(err.message).slice(0, 100) }
+            : { ok: true, detail: 'clicked via xdotool' },
+        ),
+    );
+  });
+  if (xdotool.ok) return xdotool;
+
+  return new Promise((resolve) => {
+    execFile(
+      'ydotool',
+      ['mousemove', '-a', String(input.x), String(input.y), 'click', '0xC0', buttonArg],
+      { timeout: 10_000, shell: false },
+      (err) =>
+        resolve(
+          err
+            ? { ok: false, detail: 'no pointer tool (xdotool / ydotool)' }
+            : { ok: true, detail: 'clicked via ydotool' },
+        ),
+    );
+  });
+}
+
+/**
  * The real screen backend: `grim` then `import` on Linux, PowerShell on Windows.
  *
  * Both tools are asked to write PNG to stdout. A host with neither returns null,
@@ -147,6 +257,13 @@ export interface ExecutorOptions {
   readonly allowedRoots?: readonly string[];
   /** Collector for screen frames; absent means the host has no GUI. */
   readonly captureScreen?: () => Promise<{ mime: string; data: string } | null>;
+  /**
+   * Moves the pointer and clicks. Injected so a test can observe the call
+   * without a display; absent means this host cannot be pointed at.
+   */
+  readonly pointerClick?: (input: { x: number; y: number; button: 'left' | 'right' }) => Promise<
+    { ok: boolean; detail: string }
+  >;
 }
 
 function runFile(command: string, args: readonly string[]): Promise<{ code: number; out: string }> {
@@ -205,6 +322,69 @@ export class NodeDaemonExecutor {
         return this.tailFile(input.args ?? {});
       case 'capture_screen_frame':
         return this.captureScreen();
+      case 'pointer_click':
+        return this.pointerClick(input.args ?? {});
+    }
+  }
+
+  /**
+   * One click at a validated coordinate.
+   *
+   * Coordinates arrive as numbers, are rejected unless they are integers within
+   * the desktop ceiling, and reach the backend as numbers — never as a string
+   * spliced into a command line. The backend itself is a fixed script with the
+   * values passed as environment variables (Windows) or argv (Linux), so a
+   * coordinate cannot become code.
+   */
+  private async pointerClick(args: Record<string, unknown>): Promise<ExecuteResult> {
+    const rawX = args['x'];
+    const rawY = args['y'];
+    const x = typeof rawX === 'number' ? rawX : Number.NaN;
+    const y = typeof rawY === 'number' ? rawY : Number.NaN;
+    const button = args['button'] === 'right' ? 'right' : 'left';
+
+    if (
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      x < 0 ||
+      y < 0 ||
+      x > MAX_POINTER_COORDINATE ||
+      y > MAX_POINTER_COORDINATE
+    ) {
+      return {
+        ok: false,
+        exitCode: 1,
+        error: 'INVALID_COORDINATE: x and y must be non-negative integers within 16384',
+      };
+    }
+
+    if (!this.options.pointerClick) {
+      return {
+        ok: true,
+        exitCode: 0,
+        output: {
+          clicked: false,
+          reason: 'pointerClick was not wired into this executor (headless host)',
+          x,
+          y,
+          button,
+        },
+      };
+    }
+
+    try {
+      const result = await this.options.pointerClick({ x, y, button });
+      return {
+        ok: result.ok,
+        exitCode: result.ok ? 0 : 1,
+        output: { clicked: result.ok, x, y, button, detail: result.detail },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        exitCode: 1,
+        error: 'POINTER_FAILED: ' + (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      };
     }
   }
 

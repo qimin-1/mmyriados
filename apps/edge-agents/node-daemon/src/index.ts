@@ -9,7 +9,12 @@
 import { loadConfig } from './config.js';
 import { readCredential, writeCredential } from './credential.js';
 import { EdgeClient } from './client.js';
-import { NodeDaemonExecutor, defaultCaptureScreen, platformDeviceType } from './executor.js';
+import {
+  NodeDaemonExecutor,
+  defaultCaptureScreen,
+  defaultPointerClick,
+  platformDeviceType,
+} from './executor.js';
 import { canShowTray, showBalloon, showPairingForm } from './tray.js';
 import os from 'node:os';
 import type { EdgeCmdResult, EdgeHello, EdgeTelemetryFrame } from './protocol.js';
@@ -107,7 +112,10 @@ async function run(): Promise<void> {
    * with a perfectly good screen — which is exactly the picture the perception
    * panel's relay window needed.
    */
-  const executor = new NodeDaemonExecutor({ captureScreen: defaultCaptureScreen });
+  const executor = new NodeDaemonExecutor({
+    captureScreen: defaultCaptureScreen,
+    pointerClick: defaultPointerClick,
+  });
 
   const client = new EdgeClient({
     serverUrl: config.serverUrl,
