@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildTownApp } from './app.js';
 import { createTownServerContext } from './context.js';
+import { probeHostTools } from './services/host-tools.js';
 import { TaskExecutor } from './services/task-executor.js';
 import { AgentToolDispatcher } from './services/agent-tool-dispatcher.js';
 import { EventDispatcher } from './services/event-dispatcher.js';
@@ -42,28 +43,6 @@ export * from './app.js';
 export * from './auth-hook.js';
 export * from './context.js';
 export * from './ws/town-hub.js';
-
-/**
- * Host CLIs the foundry may tell the agent about.
- *
- * Spec §7.2.1 wants the scout to prefer a real implementation already on the
- * box. The orchestrator takes the list as an input and nothing ever supplied
- * one, so every build was coached with "standard library only" — the exact
- * opposite of wrapping an installed tool. Probing is a path lookup, never an
- * execution: a missing binary must not spawn anything during boot.
- */
-const HOST_TOOL_CANDIDATES = [
-  'jq',
-  'git',
-  'python3',
-  'node',
-  'bash',
-  'curl',
-  'wget',
-  'ffmpeg',
-  'magick',
-  'convert',
-] as const;
 
 async function main(): Promise<void> {
   dotenv.config({ path: '/opt/ai-town-os/.env' });
@@ -137,17 +116,7 @@ async function main(): Promise<void> {
      * what lets a wish say "wrap jq" and have the agent told jq actually exists
      * instead of being coached to write everything from the standard library.
      */
-    probeHostTools: async () =>
-      HOST_TOOL_CANDIDATES.filter((name) =>
-        ['/usr/local/bin', '/usr/bin', '/bin'].some((dir) => {
-          try {
-            fs.accessSync(path.join(dir, name), fs.constants.X_OK);
-            return true;
-          } catch {
-            return false;
-          }
-        }),
-      ),
+    probeHostTools: async () => probeHostTools(),
     /**
      * Spec §1.3: a new zone registration is an approval in the two guarded
      * modes. The mode is read per publish, so switching it in the console

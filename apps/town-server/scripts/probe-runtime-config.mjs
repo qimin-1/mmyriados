@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-/* eslint-disable no-undef -- standalone Node probe: process/console are host globals. */
 /**
  * Proves the runtime-config path end to end against the real database.
  *

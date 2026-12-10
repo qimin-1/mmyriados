@@ -86,10 +86,17 @@ export function BuildingModal() {
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-slate-950/65 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
-      <div className="holo-glass rounded-3xl w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden">
+    <div
+      className="fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+      /* Outside the card closes it; the card stops the event so a click inside never does. */
+      onClick={() => setInspectorTarget(null)}
+    >
+      <div
+        className="holo-glass rounded-3xl w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2">
+        <div className="px-5 py-3.5 border-b border-slate-700/70 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <div
               className="w-9 h-9 rounded-xl border flex items-center justify-center"

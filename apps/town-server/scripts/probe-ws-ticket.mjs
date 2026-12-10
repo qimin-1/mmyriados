@@ -1,4 +1,3 @@
-/* eslint-disable no-undef -- standalone Node probe, run with `node scripts/probe-ws-ticket.mjs` */
 /**
  * Live probe for the WebSocket ticket flow.
  *
