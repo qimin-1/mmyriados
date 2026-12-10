@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { alertMessage, isBlockingAlert, isToastAlert } from './toast-alerts.js';
+import { useVaultIntake } from './vaultIntakeStore.js';
+import { abortAgentExecution as abortAgentExecutionImpl, abortChatPatch } from './agent-abort.js';
 import type { AutonomyMode, ChatMode, LeasePlane } from '@ai-town/shared-types';
 import { townApi } from '../api/client';
 import { DEFAULT_AGENTS, DEFAULT_ZONES } from '../scene3d/townLayout';
@@ -573,28 +575,14 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
     }
   },
 
-  abortAgentExecution: async (agentId) => {
-    try {
-      await townApi.abortAgent(agentId);
-      set((s) => ({
-        chatByAgent: {
-          ...s.chatByAgent,
-          [agentId]: {
-            ...(s.chatByAgent[agentId] ?? DEFAULT_CHAT_BUCKET),
-            sending: false,
-            stageText: '已发送紧急中断信号',
-          },
-        },
-      }));
-      get().addToast({ title: '已紧急中断', message: `${agentId} 当前执行步已中止`, level: 'warning' });
-    } catch (err) {
-      get().addToast({
-        title: '中断请求失败',
-        message: err instanceof Error ? err.message : '失败',
-        level: 'error',
-      });
-    }
-  },
+  abortAgentExecution: (agentId) =>
+    abortAgentExecutionImpl(
+      {
+        markChatStopped: (id, t) => set((s) => ({ chatByAgent: abortChatPatch(s.chatByAgent, id, t, DEFAULT_CHAT_BUCKET) })),
+        toast: (toast) => get().addToast(toast),
+      },
+      agentId,
+    ),
 
   applyWsFrame: (frame) => {
     const p = frame.payload;
@@ -762,6 +750,20 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
     }
 
     if (frame.channel === 'town.alert.stream') {
+      /*
+       * A zone that cannot run without a credential asks for one here. The card is
+       * separate from the toast list on purpose: a toast cannot take input, and a
+       * build parked on a missing secret needs the value entered, not acknowledged.
+       */
+      if (frame.type === 'VAULT_SECRET_REQUIRED') {
+        useVaultIntake.getState().request({
+          approvalId: p['approvalId'],
+          zoneId: p['zoneId'],
+          aliases: p['aliases'],
+          summary: p['summary'],
+        });
+        return;
+      }
       if (isToastAlert(frame.type)) {
         get().addToast({
           title: String(p.title ?? frame.type),

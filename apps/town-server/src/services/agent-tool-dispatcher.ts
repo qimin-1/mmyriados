@@ -250,6 +250,7 @@ export interface DispatcherDeps {
    * the operator saw "auth failed" with no hint that the secret never arrived.
    */
   vaultSecrets?: import('@ai-town/vault-security').VaultSecretService;
+  hmacSecret?: string;
 }
 
 /**
@@ -622,7 +623,7 @@ export class AgentToolDispatcher {
     };
   }
 
-  private async inspectProbe(
+  private inspectProbe(
     toolName: string,
     args: Record<string, unknown>,
     agent: { zoneId: string; taskId: string },

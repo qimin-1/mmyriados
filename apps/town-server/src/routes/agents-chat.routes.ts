@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { withTransaction } from '@ai-town/kernel-core';
-import { NoHealthyModelError } from '@ai-town/model-router';
+import type { ToolDefinition } from '@ai-town/model-router';
 import { AgentRoleSchema, ChatModeSchema } from '@ai-town/shared-types';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -12,6 +12,8 @@ import {
 } from '@ai-town/municipal-zones';
 
 import { queueSidebandDirective } from '../services/sideband-directive.js';
+import { produceSidebandReply } from '../services/sideband-reply.js';
+
 
 const CreateAgentSchema = z.object({
   agent_id: z.string().min(1).max(64),
@@ -326,8 +328,6 @@ export function registerAgentsChatRoutes(
         (snapshotSummary.activeTaskId
           ? `，正在处理工单 ${snapshotSummary.activeTaskId} (${snapshotSummary.taskStatus ?? 'UNKNOWN'} / step ${snapshotSummary.stepSeq ?? 0})。`
           : `，当前无阻塞运行工单。`);
-      let replyText = fallbackSnapshotText;
-      let tokensUsed = 0;
 
       /*
        * The prompt has three parts, in the order the spec's 6-slot layout
@@ -389,95 +389,30 @@ export function registerAgentsChatRoutes(
         },
       };
 
-      // Stage pulse so the 3D scene shows the agent thinking immediately.
-      ctx.wsHub.publishChat('CHAT_STAGE', {
-        agentId: id,
-        mode: 'SIDEBAND',
-        stageText: '旁路对话推理中',
-      });
-
-      let streamedText = '';
-      let reasoningChars = 0;
-      try {
-        const streamed = await ctx.modelRouter.chatCompletionStream({
-          ...llmRequest,
-          onDelta: (delta) => {
-            if (delta.reasoning) reasoningChars += delta.reasoning.length;
-            if (!delta.text) return;
-            const piece = ctx.scrubber.scrub(delta.text);
-            if (!piece) return;
-            streamedText += piece;
-            ctx.wsHub.publishChat('CHAT_DELTA', {
-              agentId: id,
-              mode: 'SIDEBAND',
-              delta: piece,
-              reasoningChars,
-            });
+      const reply = await produceSidebandReply(
+        {
+          modelRouter: ctx.modelRouter,
+          scrubber: ctx.scrubber,
+          publishStage: (stageText) =>
+            ctx.wsHub.publishChat('CHAT_STAGE', { agentId: id, mode: 'SIDEBAND', stageText }),
+          publishDelta: (delta, reasoningChars) =>
+            ctx.wsHub.publishChat('CHAT_DELTA', { agentId: id, mode: 'SIDEBAND', delta, reasoningChars }),
+          log: {
+            warn: (payload, msg) => request.log.warn(payload, msg),
+            error: (payload, msg) => request.log.error(payload, msg),
           },
-        });
-        request.log.info(
-          {
-            agentId: id,
-            streamedTextLen: streamedText.length,
-            streamTextLen: typeof streamed.text === 'string' ? streamed.text.length : -1,
-            reasoningChars,
-            tokens: streamed.usage.totalTokens,
-          },
-          'sidestream result',
-        );
-        /*
-         * Trust the accumulated deltas, not `streamed.text`.
-         *
-         * The stream helper reports `.text` from its own buffer while the deltas
-         * arrive through `onDelta`; when the two disagree the reply was dropped
-         * and `replyText` silently kept its initial value — the status snapshot.
-         * That is exactly the "it only ever answers with its status" symptom, and
-         * it survived the prompt rewrite because the prompt was never reached:
-         * tokens were billed, the text was thrown away, and the snapshot string
-         * was stored as the answer.
-         */
-        if (streamedText.trim().length > 0) {
-          replyText = streamedText;
-        } else if (streamed.text.trim().length > 0) {
-          replyText = ctx.scrubber.scrub(streamed.text);
-        }
-        tokensUsed = streamed.usage.totalTokens;
-      } catch (streamErr) {
-        // Streaming is the preferred transport, not a requirement: log the
-        // transport failure, then fall back to the blocking call so SIDEBAND
-        // stays responsive on non-SSE upstreams.
-        const streamReason = streamErr instanceof Error ? streamErr.message : String(streamErr);
-        ctx.wsHub.publishChat('CHAT_STAGE', {
+          chatTools: (ctx.chatToolDefinitions?.() ?? []) as unknown as readonly ToolDefinition[],
+          ...(ctx.runChatTool ? { runChatTool: (call) => ctx.runChatTool!(call) } : {}),
+        },
+        {
           agentId: id,
-          mode: 'SIDEBAND',
-          stageText: '流式不可用，回退阻塞式推理',
-        });
-        request.log.warn({ agentId: id, streamReason }, 'sidestream failed, falling back');
-        try {
-          const llmRes = await ctx.modelRouter.chatCompletion(llmRequest);
-          if (llmRes.message.content) {
-            replyText = ctx.scrubber.scrub(llmRes.message.content);
-            ctx.wsHub.publishChat('CHAT_DELTA', {
-              agentId: id,
-              mode: 'SIDEBAND',
-              delta: replyText,
-            });
-          }
-          tokensUsed = llmRes.usage.totalTokens;
-        } catch (err) {
-          /*
-           * Both transports failed. The reply used to fall through to the
-           * status line here, which is indistinguishable from "the agent only
-           * ever answers with its status" — the exact symptom this branch was
-           * fixed to remove. Say plainly that the model call failed instead of
-           * substituting a plausible-looking answer, and log the reason.
-           */
-          const reason = err instanceof Error ? err.message : String(err);
-          request.log.error({ agentId: id, reason }, 'sidestream+blocking both failed');
-          const detail = err instanceof NoHealthyModelError ? '当前没有可用的健康模型' : reason;
-          replyText = `[模型调用失败] ${detail}。这条不是智能体的回答——请检查「密匙算力库」里的端点与模型配置后重试。`;
-        }
-      }
+          agentRow: agent as Record<string, unknown>,
+          activeTaskId,
+          baseRequest: llmRequest,
+          fallbackSnapshotText: fallbackSnapshotText,
+        },
+      );
+      const { replyText, tokensUsed } = reply;
 
       const replyMsgRes = await ctx.pool.query<Record<string, unknown>>(
         `INSERT INTO agent_chat_messages

@@ -102,6 +102,45 @@ export async function suspendedAgentIds(pool: Pool): Promise<string[]> {
   return res.rows.map((row) => String(row['agent_id']));
 }
 
+/**
+ * Raises one task's own budget and wakes it, returning what the row now allows.
+ *
+ * A grant used to top up the *zone* ledger only. A task parked because it had
+ * spent its own `virtual_token_limit` was therefore still over its personal
+ * ceiling after the grant: the budget it was judged against had not moved, so it
+ * went straight back to SUSPENDED_QUOTA on the next dispatch. Spec §5.3 gives the
+ * reserve grant to the task, which is why the limit it compares against is the
+ * task's.
+ *
+ * Returns null when the task does not exist or is already closed, so the caller
+ * can report the refusal instead of claiming a grant that changed nothing.
+ */
+export async function raiseTaskBudget(
+  pool: Pool,
+  taskId: string,
+  extraTokens: number,
+): Promise<{ virtualTokenLimit: number; tokensConsumed: number; status: string } | null> {
+  const res = await pool.query<{
+    virtual_token_limit: string | number;
+    tokens_consumed: string | number;
+    status: string;
+  }>(
+    `UPDATE tasks
+        SET virtual_token_limit = virtual_token_limit + $2
+      WHERE task_id = $1
+        AND status NOT IN ('COMPLETED', 'FAILED_ESCALATED')
+      RETURNING virtual_token_limit, tokens_consumed, status`,
+    [taskId, extraTokens],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    virtualTokenLimit: Number(row.virtual_token_limit),
+    tokensConsumed: Number(row.tokens_consumed),
+    status: row.status,
+  };
+}
+
 export async function resumeAgent(pool: Pool, agentId: string): Promise<void> {
   await pool.query(
     "UPDATE agents SET lifecycle_state = 'DISPATCHED', wait_priority = 100 WHERE agent_id = $1",

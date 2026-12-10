@@ -3,6 +3,8 @@ import { useFrame } from '@react-three/fiber';
 import { Html, Line } from '@react-three/drei';
 import * as THREE from 'three';
 import type { ActiveBridge, CyberpulseItem, OrbEvent, TownAgent, TownZone } from '../types/town';
+import { AssistBeam, Sandglass, WarRoomBubble } from './TownStateMarkers';
+import { useRichFrames } from '../store/rich-frames';
 import type { WorldState } from '../world/useWorld';
 import type { Quality } from './quality';
 import { buildDistrict, buildShared, type KitShared } from './buildings';
@@ -324,6 +326,19 @@ function AgentAvatar({
         />
       </mesh>
 
+      {/*
+        A sandglass over a worker parked on a background job (spec §2.1).
+        The nameplate says "⏳ 后台作业"; the glass says it to someone reading the
+        board rather than the label — and it turns, because the job is still running.
+      */}
+      {agent.lifecycle_state === 'WAITING_ASYNC' ? <Sandglass /> : null}
+      {/*
+        A gold beam for a worker blocked on a person (spec §8.3 #8).
+        This is the one state where nothing moves until the owner acts, so it is the
+        one that has to be visible from any camera angle and above the buildings.
+      */}
+      {agent.lifecycle_state === 'SUSPENDED_HUMAN_ASSIST' ? <AssistBeam /> : null}
+
       <group ref={bodyRef} position={[0, 0.65, 0]}>
         {/*
           A figure, not a capsule. At overview distance a capsule reads as a pill; two legs, a
@@ -592,6 +607,16 @@ export function TownActors3D({
 }: TownActors3DProps) {
   const shared = useMemo(() => buildShared(), []);
   const zonesById = useMemo(() => new Map(zones.map((z) => [z.zone_id, z])), [zones]);
+  /*
+   * The round-table session, drawn over the citadel while it is open.
+   *
+   * Read from the rich-frame store rather than through props: the frame already lands
+   * there, and threading a new prop through the canvas would duplicate the same state.
+   * A closed session stops drawing immediately — a bubble that outlives the meeting
+   * says the mayor is still in council when the decision is already made.
+   */
+  const warRoom = useRichFrames((s) => s.activeWarRoom);
+  const citadel = zonesById.get('zone.citadel');
 
   /*
    * The landscape is rebuilt only when the set of plot positions changes: it scatters a few
@@ -683,6 +708,12 @@ export function TownActors3D({
         pulseMode={pulseMode}
         tabVisible={tabVisible}
       />
+
+      {warRoom && warRoom.closedAt === null && citadel ? (
+        <group position={worldPos(citadel)}>
+          <WarRoomBubble topic={warRoom.topic} participants={warRoom.participants} />
+        </group>
+      ) : null}
 
       {zones.map((zone) => (
         <BuildingActor

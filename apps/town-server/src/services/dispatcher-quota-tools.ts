@@ -6,12 +6,14 @@
  * stay under the 800-line rail.
  */
 import { getOwnerDateString } from '@ai-town/model-router';
+import { verifyInspectionEvidence } from '@ai-town/zone-gateway';
 import type { Pool } from 'pg';
 
 import {
   claimReserveGrant,
   debitReservePool,
   parkTaskOnAsyncJob,
+  raiseTaskBudget,
   resumeAgent,
   suspendedAgentIds,
   topupZoneQuota,
@@ -44,6 +46,16 @@ export interface QuotaToolDeps {
    * a grant that arrives before that still finds a row to draw on.
    */
   readonly reservePool?: (ownerTimezone: string) => Promise<{ reserveLimitTokens: number }>;
+  /**
+   * Secret used to verify the inspection receipt a grant must carry.
+   *
+   * Spec §8.3 #2 makes a reserve grant a *decision*: a supervisor inspects the
+   * task and authorises more budget. The receipt is the same HMAC the reviewer
+   * signs, so a grant without one is an agent raising its own ceiling. Absent
+   * secret disables the check for a host that has not configured one, and the
+   * grant then says so in its result rather than pretending it was verified.
+   */
+  readonly hmacSecret?: string;
 }
 
 /**
@@ -53,6 +65,12 @@ export interface QuotaToolDeps {
  * only read `{zoneId, extraTokens}`, so a model calling it as documented was
  * always rejected. The two reserve grants a task may spend (spec §5.3) were
  * never counted either, which made the ceiling advisory.
+ *
+ * Since then: the grant also raises the *task's* own limit, because a task parked
+ * on its personal budget is not helped by a bigger zone ledger — it fails the same
+ * comparison on the next hop. And it requires an inspection receipt when the host
+ * has a signing secret, because "a supervisor checked and approved this" is what
+ * distinguishes reserve budget from an agent extending its own allowance.
  */
 export async function grantReserveQuotaTool(
   deps: QuotaToolDeps,
@@ -70,6 +88,42 @@ export async function grantReserveQuotaTool(
   }
   if (!zoneId || extraTokens <= 0) {
     return { content: 'ERROR: scopeId and positive topupTokens are required', productive: false };
+  }
+
+  /*
+   * The receipt, when the host signs evidence.
+   *
+   * Checked before the grant row is touched, so a refused grant does not spend one
+   * of the task's two allowances. The binding is the same one `reviewer-runner`
+   * signs: taskId|reviewer|zone|stepSeq|ts, so a receipt issued for another task or
+   * another zone cannot be replayed here.
+   */
+  let receiptNote = '';
+  if (deps.hmacSecret) {
+    const evidenceRef = String(args['evidenceRef'] ?? '').trim();
+    if (!evidenceRef) {
+      return {
+        content:
+          'ERROR: evidenceRef is required for a reserve grant; a supervisor must inspect the task first',
+        productive: false,
+      };
+    }
+    const verified = verifyInspectionEvidence(deps.hmacSecret, evidenceRef, {
+      taskId: agent.taskId,
+      // The grant is authorised by a supervisor, and the receipt names who did it.
+      reviewerAgentId: String(args['approverAgentId'] ?? 'mayor'),
+      zoneId,
+      stepSeq: Number(args['stepSeq'] ?? 0),
+    });
+    if (!verified.valid) {
+      return {
+        content: `ERROR: evidenceRef rejected (${verified.reason ?? 'invalid'}); nothing was granted`,
+        productive: false,
+      };
+    }
+    receiptNote = '; receipt verified';
+  } else {
+    receiptNote = '; receipt NOT checked (no signing secret configured)';
   }
 
   const granted = await claimReserveGrant(deps.pool, agent.taskId);
@@ -97,6 +151,16 @@ export async function grantReserveQuotaTool(
 
   await topupZoneQuota(deps.pool, zoneId, extraTokens, ledgerDate);
 
+  /*
+   * The task's own ceiling moves with the grant. Without this the task stayed over
+   * its personal limit and re-parked on the next dispatch: the zone ledger was
+   * bigger, the comparison it failed was unchanged.
+   */
+  const raised = await raiseTaskBudget(deps.pool, agent.taskId, extraTokens).catch(() => null);
+  const budgetNote = raised
+    ? `; task budget now ${String(raised.virtualTokenLimit)} (spent ${String(raised.tokensConsumed)})`
+    : '; task budget unchanged (task closed or missing)';
+
   // Wake anything the extra budget can now resume (chain #2).
   const suspended = await suspendedAgentIds(deps.pool);
   for (const agentId of suspended) {
@@ -105,7 +169,7 @@ export async function grantReserveQuotaTool(
 
   return {
     content:
-      `granted ${extraTokens} tokens to ${zoneId}; ` +
+      `granted ${extraTokens} tokens to ${zoneId}${budgetNote}${receiptNote}; ` +
       `${suspended.length} suspended agent(s) resumed; reserve remaining ${draw.remaining}`,
     orbType: 'TOOL_CALL',
     productive: true,

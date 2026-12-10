@@ -17,7 +17,8 @@
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
-import { readZoneProbeDeclarations } from './zone-probe-declarations.js';
+import { readZoneProbeDeclarations, type ZoneProbeDeclaration } from './zone-probe-declarations.js';
+import { runZoneProbes } from './zone-probe-runner.js';
 
 export interface ReviewerRunnerDeps {
   pool: Pool;
@@ -233,23 +234,31 @@ export class ReviewerRunner {
     const objective = JSON.stringify(task.objective_spec).slice(0, 800);
 
     /*
-     * A zone built by the foundry declares its own read-only probes. They were
-     * never read, so every review used a generic workspace diff and the author's
-     * "this is how you check my zone" intent was lost.
+     * A zone built by the foundry declares its own read-only probes. Loading them
+     * was not enough: the reviewer was told only their *names*, so it had to accept
+     * the author's word for what they returned. They are executed here, and a probe
+     * that fails or refuses is reported as evidence rather than thrown — "the
+     * declared check does not pass" is precisely what a reviewer needs to see.
      */
-    const declared = this.deps.dataDir
+    const declared: { probes: readonly ZoneProbeDeclaration[]; error?: string } = this.deps.dataDir
       ? await readZoneProbeDeclarations(this.deps.dataDir, task.target_zone_id).catch(() => ({
           probes: [],
         }))
       : { probes: [] };
-    const probeLine =
-      declared.probes.length > 0
-        ? `\nzoneProbes=${declared.probes.map((probe) => `${probe.name}(${probe.kind})`).join(',')}`
-        : '';
+    const probeReport =
+      this.deps.dataDir && declared.probes.length > 0
+        ? await runZoneProbes(this.deps.dataDir, task.target_zone_id, declared.probes).catch(
+            (err: unknown) =>
+              `zoneProbes: could not run (${err instanceof Error ? err.message : String(err)})`,
+          )
+        : declared.error
+          ? `zoneProbes: declaration unreadable (${declared.error})`
+          : '';
 
     return this.deps.scrubber.scrub(
       `objective=${objective}\nsummary=${summary || '(workers produced no summary)'}\n` +
-        `tokens=${task.tokens_consumed}\nrework=${task.rework_count}${probeLine}`,
+        `tokens=${task.tokens_consumed}\nrework=${task.rework_count}` +
+        (probeReport ? `\n${probeReport}` : ''),
     );
   }
 

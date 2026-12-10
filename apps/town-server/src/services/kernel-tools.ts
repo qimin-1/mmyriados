@@ -214,15 +214,29 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'grant_reserve_quota',
-      description: 'Draw reserve budget for a zone (at most twice per task).',
+      description:
+        'Draw reserve budget for a zone and this task (at most twice per task). ' +
+        'Requires the inspection receipt a supervisor signs after checking the task.',
       parameters: {
         type: 'object',
         properties: {
           scopeType: { type: 'string', enum: ['ZONE'] },
           scopeId: { type: 'string' },
           topupTokens: { type: 'number' },
+          evidenceRef: {
+            type: 'string',
+            description: 'Inspection receipt (evid_<ts>_<hmac>) for this task and zone.',
+          },
+          approverAgentId: {
+            type: 'string',
+            description: 'The supervisor who inspected the task; must match the receipt.',
+          },
+          stepSeq: {
+            type: 'number',
+            description: 'The checkpoint step the inspection covered; must match the receipt.',
+          },
         },
-        required: ['scopeType', 'scopeId', 'topupTokens'],
+        required: ['scopeType', 'scopeId', 'topupTokens', 'evidenceRef'],
       },
     },
   },

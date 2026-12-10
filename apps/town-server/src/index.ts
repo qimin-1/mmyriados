@@ -21,6 +21,7 @@ import { drainEventBatch } from './services/event-drain.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
 import { KERNEL_TOOL_DEFINITIONS } from './services/kernel-tools.js';
+import { createChatToolEntryPoints } from './services/chat-tool-wiring.js';
 import { createPatrolToolRunner } from './services/patrol-tools.js';
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
 import { buildWorldDigest } from './services/world-digest.js';
@@ -315,6 +316,9 @@ async function main(): Promise<void> {
     // Zone tools that declare `allowed_secret_aliases` get them injected; the
     // vault's own per-zone allow-list is the second check.
     vaultSecrets: ctx.vaultSecrets,
+    // A reserve grant requires the inspection receipt a supervisor signs; the
+    // dispatcher verifies it with this same secret.
+    hmacSecret: ctx.hmacSecret,
     // Spec 4.1: the causal graph learns from real traffic, not just seeded edges.
     observeFlow: ({ agentId, targetZoneId, taskId }) =>
       observeDispatch({ pool, nexus: ctx.nexus, wsHub: ctx.wsHub }, { agentId, toZoneId: targetZoneId, taskId }),
@@ -411,11 +415,7 @@ async function main(): Promise<void> {
     },
   });
 
-  /*
-   * Console invocation of a zone's declared tools. The agent id is not a real
-   * employee: this path exists for the owner clicking a widget button, so the
-   * workspace is per-invocation and nothing is written to an agent's history.
-   */
+  // Widget-button invocation: no real employee, per-call workspace, no history write.
   ctx.invokeZoneTool = async ({ zoneId, toolName, args }) => {
     const result = await dispatcher.execute({
       toolName,
@@ -425,11 +425,14 @@ async function main(): Promise<void> {
     return { content: result.content, productive: result.productive };
   };
 
-  /*
-   * A saved-and-enabled bridge starts with the server. A failed start is a
-   * warning, not a crash: the rest of the town must come up even when the
-   * owner's Home Assistant is off.
-   */
+  const chatTools = createChatToolEntryPoints(
+    { pool, execute: (input) => dispatcher.execute(input) },
+    KERNEL_TOOL_DEFINITIONS,
+  );
+  ctx.chatToolDefinitions = chatTools.definitions;
+  ctx.runChatTool = chatTools.run;
+
+  // A saved bridge starts with the server; a failed start is a warning, not a crash.
   void ctx.homeAssistant
     .readConfig()
     .then(async (config) => {
@@ -599,9 +602,7 @@ async function main(): Promise<void> {
   });
   maintenanceTicker.start();
 
-  // Spec 2.3: a crash leaves agents parked in ACTIVE_STEP with expired leases.
-  // Recover before the queue starts consuming, so it never picks up an event for
-  // an agent that is about to be requeued.
+  // Spec 2.3: recover orphaned agents before the queue consumes.
   try {
     const recovery = await ctx.eventQueue.recoverOrphanedTasks(pool);
     if (

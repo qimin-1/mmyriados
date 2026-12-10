@@ -103,6 +103,30 @@ export interface TownServerContext {
     toolName: string;
     args: Record<string, unknown>;
   }) => Promise<{ content: string; productive: boolean }>;
+  /**
+   * Runs one tool on behalf of a *side conversation*, with no task attached.
+   *
+   * Spec §1.2 iron law 7 lets the owner change settings and dispatch work by talking
+   * to an idle agent. SIDEBAND had no tools at all, so a request like "把默认预算调到
+   * 20 万" was acknowledged and never applied. The dispatcher lives in the entrypoint,
+   * so the context carries this single entry point — the same arrangement as
+   * `invokeZoneTool`, and for the same reason.
+   *
+   * `agentId` is the agent the owner is talking to; `canCallTool` has already filtered
+   * the offered surface by that agent's role, and this runs only what was offered.
+   */
+  runChatTool?: (input: {
+    agentId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) => Promise<{ content: string; productive: boolean }>;
+  /**
+   * The tools a side conversation may offer the model, already role-filtered.
+   *
+   * Empty when the host has not wired the dispatcher: the chat route then behaves
+   * exactly as it did before tools existed, which is a working read-only channel.
+   */
+  chatToolDefinitions?: () => readonly unknown[];
   readonly wsHub: TownWebSocketHub;
   internalProxy: InternalProxyHandle | null;
   readonly dataDir: string;

@@ -33,8 +33,26 @@ const LINGER_MS = 60_000;
 /** Hard cap; the tray is a notification strip, not a log. */
 const MAX_ITEMS = 8;
 
+/** The round-table session currently open, if any. */
+export interface ActiveWarRoom {
+  readonly warRoomId: string;
+  readonly topic: string;
+  readonly participants: readonly string[];
+  /** When it opened, so the scene can stop drawing it after a plausible session. */
+  readonly openedAt: number;
+  readonly closedAt: number | null;
+}
+
 interface RichFrameState {
   items: RichFrameItem[];
+  /**
+   * The session the citadel is actually in, as opposed to a tray entry.
+   *
+   * `WAR_ROOM_BUBBLE` only landed in the tray, which is a list in a corner: from the
+   * board there was no sign the mayor was in session. The bubble reads this instead,
+   * and `WAR_ROOM_RESOLVED` clears it.
+   */
+  activeWarRoom: ActiveWarRoom | null;
   apply: (type: string, payload: Record<string, unknown>) => void;
   dismiss: (id: string) => void;
   prune: () => void;
@@ -56,8 +74,10 @@ export const useRichFrames = create<RichFrameState>((set) => {
   const push = (item: RichFrameItem): void => {
     set((s) => ({ items: [item, ...s.items].slice(0, MAX_ITEMS) }));
   };
+  const now0 = (): number => Date.now();
 
   return {
+  activeWarRoom: null,
   items: [],
 
   apply: (type, payload) => {
@@ -84,6 +104,15 @@ export const useRichFrames = create<RichFrameState>((set) => {
       const topic = str(payload['topic']) ?? '圆桌';
       const raw = payload['participants'];
       const participants = Array.isArray(raw) ? raw.map(String) : [];
+      set({
+        activeWarRoom: {
+          warRoomId: str(payload['warRoomId']) ?? String(now0()),
+          topic,
+          participants,
+          openedAt: now0(),
+          closedAt: null,
+        },
+      });
       push({
         id: `war-room:${str(payload['warRoomId']) ?? now}`,
         kind: 'WAR_ROOM',
@@ -136,6 +165,18 @@ export const useRichFrames = create<RichFrameState>((set) => {
  * readable. Never throws: a malformed frame must not break the socket.
  */
 export function applyRichFrame(type: string, payload: Record<string, unknown>): boolean {
+  /*
+   * A closed session clears the bubble. Left to age out instead, the citadel would
+   * keep looking like it was in council long after the table was put away.
+   */
+  if (type === 'WAR_ROOM_RESOLVED') {
+    useRichFrames.setState((s) =>
+      s.activeWarRoom === null
+        ? s
+        : { activeWarRoom: { ...s.activeWarRoom, closedAt: Date.now() } },
+    );
+    return true;
+  }
   if (
     type !== 'DEPOT_ARTIFACT_READY' &&
     type !== 'WAR_ROOM_BUBBLE' &&

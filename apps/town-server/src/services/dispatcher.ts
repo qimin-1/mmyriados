@@ -227,6 +227,11 @@ export interface DispatcherDeps {
    * the operator saw "auth failed" with no hint that the secret never arrived.
    */
   vaultSecrets?: import('@ai-town/vault-security').VaultSecretService;
+  /**
+   * Secret the inspection receipts are signed with; required by
+   * `grant_reserve_quota` when present. See `dispatcher-quota-tools.ts`.
+   */
+  hmacSecret?: string;
 }
 
 /** Largest stdout the model sees inline; the rest goes to the depot. */

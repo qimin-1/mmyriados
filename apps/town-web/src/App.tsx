@@ -8,9 +8,12 @@ import { ZoneEnvRebuildBar } from './hud/ZoneEnvRebuildBar';
 import { AgentChatModal } from './inspector/AgentChatModal';
 import { TownCanvas3D } from './scene3d/TownCanvas3D';
 import { useTownStore } from './store/townStore';
+import { useVaultIntake } from './store/vaultIntakeStore';
+import { useRichFrames } from './store/rich-frames';
 import { applyRichFrame } from './store/rich-frames';
 import { applyZoneEnvFrame } from './store/zone-env-progress';
 import { BuildingModal } from './visualizers/BuildingModal';
+import { VaultIntakeModal } from './visualizers/VaultIntakeModal';
 
 export function App() {
   const hydrateInitialState = useTownStore((s) => s.hydrateInitialState);
@@ -20,10 +23,33 @@ export function App() {
   const authRequired = useTownStore((s) => s.authRequired);
   const authChecked = useTownStore((s) => s.authChecked);
   const hasSession = authChecked && !authRequired;
+  const vaultIntake = useVaultIntake((s) => s.pending);
+  const clearVaultIntake = useVaultIntake((s) => s.clear);
 
   useEffect(() => {
     void hydrateInitialState();
   }, [hydrateInitialState]);
+
+  /*
+   * Test hook: the two store entry points the browser gate drives.
+   *
+   * A gate has to inject a frame the server only sends when a zone genuinely lacks a
+   * credential, and it must not create that condition on a live town. Exposing the
+   * same handler the socket calls is the honest seam: the gate exercises the real
+   * mapping rather than re-implementing it, and nothing here is reachable by a normal
+   * user (it is a property on the window, not a route).
+   */
+  useEffect(() => {
+    const gate = {
+      applyWsFrame,
+      applyRichFrame,
+      warRoom: () => useRichFrames.getState().activeWarRoom,
+    };
+    (window as unknown as Record<string, unknown>)['__townGate'] = gate;
+    return () => {
+      delete (window as unknown as Record<string, unknown>)['__townGate'];
+    };
+  }, [applyWsFrame]);
 
   useEffect(() => {
     // No session means the socket would be closed with 4001 immediately; the
@@ -69,6 +95,10 @@ export function App() {
           <HudPanelsModal />
           <BuildingModal />
           <AgentChatModal />
+          {/* A build that needs a credential cannot proceed until it is entered. */}
+          {vaultIntake ? (
+            <VaultIntakeModal request={vaultIntake} onDone={clearVaultIntake} />
+          ) : null}
         </>
       ) : null}
       <BootstrapWizardModal />
