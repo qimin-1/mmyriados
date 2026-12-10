@@ -66,10 +66,38 @@ export function parseImIntent(provider: ImProvider, body: unknown): ImIntent | n
   if (!body || typeof body !== 'object') return null;
   const record = body as Record<string, unknown>;
 
+  /*
+   * Feishu sends a pressed button as
+   * `{action: {value: {action: "APPROVE:<id>"}}}` — the button's `value` object
+   * becomes `action.value`, and its `action` key holds the payload the card set.
+   * Reading `action.value` as a string therefore found nothing (it is an object),
+   * so a real Feishu tap was dropped. The `APPROVE:<id>` form is checked first
+   * because it is the shape both new adapters emit.
+   */
+  const actionObject = record['action'] as Record<string, unknown> | undefined;
+  const actionValue = actionObject?.['value'];
+  const buttonData = firstString([
+    typeof actionValue === 'string' ? actionValue : '',
+    typeof actionValue === 'object' && actionValue !== null
+      ? (actionValue as Record<string, unknown>)['action']
+      : '',
+    typeof record['callback_data'] === 'string' ? record['callback_data'] : '',
+  ]);
+  if (buttonData.includes(':')) {
+    const [decision, id] = buttonData.split(':');
+    if (id) {
+      const verdict = (decision ?? '').toUpperCase();
+      if (verdict.includes('APPROV') || verdict === 'OK') return { kind: 'APPROVE', approvalId: id };
+      if (verdict.includes('REJECT') || verdict.includes('DENY')) {
+        return { kind: 'REJECT', approvalId: id };
+      }
+    }
+  }
+
   const approvalId = firstString([
     record['approvalId'],
     record['approval_id'],
-    (record['action'] as Record<string, unknown> | undefined)?.['value'],
+    typeof actionValue === 'string' ? actionValue : '',
     (record['callback_data'] as Record<string, unknown> | undefined)?.['approvalId'],
     (record['data'] as Record<string, unknown> | undefined)?.['approvalId'],
   ]);

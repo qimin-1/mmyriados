@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   feishuChallengeReply,
+  parseImIntent,
   parseTelegramUpdate,
   verifyDingtalkSignature,
   verifyImSignature,
@@ -93,12 +94,50 @@ describe('Telegram update parsing', () => {
     });
   });
 
+  it('reads the uppercase payload the approval card itself emits', () => {
+    // The outbound card uses `APPROVE:<id>`; matching must not depend on case.
+    expect(parseTelegramUpdate({ callback_query: { data: 'APPROVE:ap-1' } })).toEqual({
+      kind: 'APPROVE',
+      approvalId: 'ap-1',
+    });
+  });
+
   it('reads a message as chat, and ignores an unrelated update', () => {
     expect(parseTelegramUpdate({ message: { text: '  查一下今天账本  ' } })).toEqual({
       kind: 'CHAT',
       text: '查一下今天账本',
     });
     expect(parseTelegramUpdate({ update_id: 2 })).toBeNull();
+  });
+});
+
+describe('Feishu interactive button', () => {
+  it('reads the action.value object the card button posts back', () => {
+    /*
+     * A pressed card button arrives as `action.value` — an object, not a string.
+     * The parser used to read that field as the approval id directly, so a real tap
+     * produced neither an id nor a decision and the card was a dead end.
+     */
+    expect(parseImIntent('FEISHU', { action: { value: { action: 'APPROVE:ap-1' } } })).toEqual({
+      kind: 'APPROVE',
+      approvalId: 'ap-1',
+    });
+    expect(parseImIntent('FEISHU', { action: { value: { action: 'REJECT:ap-1' } } })).toEqual({
+      kind: 'REJECT',
+      approvalId: 'ap-1',
+    });
+  });
+
+  it('refuses a payload with no id or an unknown verb', () => {
+    expect(parseImIntent('FEISHU', { action: { value: { action: 'APPROVE:' } } })).toBeNull();
+    expect(parseImIntent('FEISHU', { action: { value: { action: 'MAYBE:ap-1' } } })).toBeNull();
+  });
+
+  it('still accepts a flat body, which the HTTP route also serves', () => {
+    expect(parseImIntent('WECOM', { approvalId: 'ap-2', decision: 'APPROVED' })).toEqual({
+      kind: 'APPROVE',
+      approvalId: 'ap-2',
+    });
   });
 });
 
