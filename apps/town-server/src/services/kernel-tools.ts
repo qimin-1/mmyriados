@@ -129,4 +129,101 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
       parameters: { type: 'object', properties: { parentId: { type: 'string' } } },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'core_memory_replace',
+      /*
+       * Declared because the handler already existed: `core_memory_replace` had a
+       * case in the dispatcher and an entry in the RBAC table, but no schema, so the
+       * model never saw it and could only append.
+       */
+      description: 'Replace the whole text of a labeled core memory block (lands at step end).',
+      parameters: {
+        type: 'object',
+        properties: {
+          blockLabel: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['blockLabel', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_log_slice',
+      /*
+       * The companion to the 256KB guard: a large tool result is written to the depot
+       * and the model gets the head, the tail and this call to page through the
+       * middle. Without the declaration the guard would produce output the model has
+       * no way to read.
+       */
+      description: 'Read a page from a large tool output that was stored in the depot.',
+      parameters: {
+        type: 'object',
+        properties: {
+          callId: { type: 'string' },
+          offset: { type: 'number' },
+          limit: { type: 'number' },
+        },
+        required: ['callId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_agent_schedule',
+      description: 'Create a wakeup for yourself: a one-shot delay or a cron.',
+      parameters: {
+        type: 'object',
+        properties: {
+          triggerMode: { type: 'string', enum: ['DELAY_ONCE', 'CRON_RECURRING'] },
+          delayMinutes: { type: 'number' },
+          cronExpr: { type: 'string' },
+          wakeReason: { type: 'string' },
+          maxRuns: { type: 'number' },
+          perRunTokenBudget: { type: 'number' },
+        },
+        required: ['triggerMode', 'wakeReason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'cancel_agent_schedule',
+      description: 'Cancel one of your own schedules.',
+      parameters: {
+        type: 'object',
+        properties: { scheduleId: { type: 'string' } },
+        required: ['scheduleId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_my_schedules',
+      description: 'List the schedules you created or that target you.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grant_reserve_quota',
+      description: 'Draw reserve budget for a zone (at most twice per task).',
+      parameters: {
+        type: 'object',
+        properties: {
+          scopeType: { type: 'string', enum: ['ZONE'] },
+          scopeId: { type: 'string' },
+          topupTokens: { type: 'number' },
+        },
+        required: ['scopeType', 'scopeId', 'topupTokens'],
+      },
+    },
+  },
 ];

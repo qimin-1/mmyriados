@@ -16,7 +16,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { AgentRole } from '@ai-town/shared-types';
+import { cfg, type AgentRole } from '@ai-town/shared-types';
 import type { ProcessSupervisor } from '@ai-town/zone-runtime';
 import { prepareDepotMountPoint } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
@@ -47,6 +47,7 @@ import { suspendTaskForHuman } from './tool-repo-quota.js';
 import { inspectProbeTool } from './dispatcher-inspect-tools.js';
 import { runZoneHttpTool } from './dispatcher-zone-http.js';
 import { grantReserveQuotaTool, registerAsyncJobTool } from './dispatcher-quota-tools.js';
+import { connectZoneTool, disconnectZoneTool, readLogSliceTool } from './zone-hop-tools.js';
 import { resolveZoneSecrets } from './zone-secrets.js';
 
 export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCEPTION';
@@ -92,12 +93,32 @@ export interface DispatcherDeps {
       depotUri?: string;
       totalBytes: number;
     }>;
-    /**
-     * External-deletion gate (spec 1.3).
-     *
-     * Optional so dispatchers built in tests keep working; when the gateway is
-     * the real service this is always present and `runZoneTool` cannot skip it.
-     */
+    /** Pages through an output that overflowed to the depot (spec 10.4). */
+    readLogSlice?(input: {
+      callId: string;
+      keyword?: string;
+      page?: number;
+      pageSize?: number;
+    }): Promise<unknown>;
+    /** Takes the slot in a zone; the agent ends up holding its lease. */
+    connectZone?(input: {
+      agentId: string;
+      zoneId: string;
+      plane: 'ACTION' | 'INSPECTION';
+      taskId?: string;
+    }): Promise<{
+      connected: boolean;
+      queued?: boolean;
+      leaseId?: string;
+      waitingForZoneId?: string;
+    }>;
+    /** Releases a lease; the gateway wakes the next waiter itself. */
+    disconnectZone?(input: {
+      leaseId: string;
+      agentId: string;
+      zoneId: string;
+    }): Promise<{ released: boolean; wokenAgentId: string | null }>;
+    /** External-deletion gate (spec 1.3); optional so test dispatchers still build. */
     deleteBoundaryCheck?(input: {
       zoneId: string;
       taskId: string;
@@ -229,8 +250,11 @@ export interface DispatcherDeps {
   vaultSecrets?: import('@ai-town/vault-security').VaultSecretService;
 }
 
-/** Largest stdout the model sees inline; the rest goes to the depot. */
-const MAX_INLINE_OUTPUT = 64 * 1024;
+/**
+ * Inline limit for tool output; the guard above already holds the 256KB spec value,
+ * and this used to re-cap it at 64KB so the depot overflow never ran.
+ */
+const MAX_INLINE_OUTPUT = cfg('gateway.max_inline_tool_bytes');
 
 export class AgentToolDispatcher {
   constructor(private readonly deps: DispatcherDeps) {}
@@ -303,16 +327,17 @@ export class AgentToolDispatcher {
     switch (toolName) {
       case 'peek_town_context':
         return this.peekTownContext();
+      case 'read_log_slice':
+        /*
+         * The gateway implements paging over an overflowed output and the tool is
+         * declared in UNIVERSAL_TOOLS, but no case routed it here — so a model told
+         * "read more with read_log_slice" always got "unknown tool".
+         */
+        return readLogSliceTool({ pool: this.deps.pool, gateway: this.deps.gateway, scrubber: this.deps.scrubber }, args);
       case 'connect_zone':
-        return {
-          content: 'connect_zone: the executor already holds the slot for this task',
-          productive: false,
-        };
+        return connectZoneTool({ pool: this.deps.pool, gateway: this.deps.gateway, scrubber: this.deps.scrubber }, args, agent);
       case 'disconnect_zone':
-        return {
-          content: 'disconnect_zone: the executor releases the slot when the task settles',
-          productive: false,
-        };
+        return disconnectZoneTool({ pool: this.deps.pool, gateway: this.deps.gateway, scrubber: this.deps.scrubber }, agent);
       case 'send_agent_message':
         return this.sendAgentMessage(args, agent);
       case 'core_memory_append':
@@ -757,7 +782,9 @@ export class AgentToolDispatcher {
     return {
       content:
         `<UNTRUSTED_TOOL_OUTPUT exitCode="${run.exitCode}">\n` +
-        `${scrubbed.slice(0, MAX_INLINE_OUTPUT)}\n</UNTRUSTED_TOOL_OUTPUT>`,
+        // The guard above already bounded `body` to the configured limit; a second
+        // slice here would silently re-impose the old 64KB cap.
+        `${scrubbed}\n</UNTRUSTED_TOOL_OUTPUT>`,
       orbType: 'TOOL_CALL',
       productive: run.ok,
     };

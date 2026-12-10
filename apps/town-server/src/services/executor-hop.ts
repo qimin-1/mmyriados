@@ -10,8 +10,14 @@ import { recoverToolCalls, stripMarkerToolCalls } from './marker-tool-calls.js';
 import { dropTruncatedTail, looksTruncatedToolCall } from './marker-truncation.js';
 import type { AgentIdentityRow, TaskIdentityRow } from './task-executor-repo.js';
 
-/** Longest tool result kept when replaying history to the model. */
-export const MAX_TOOL_OUTPUT = 12_000;
+/**
+ * Longest tool result kept when replaying history to the model.
+ *
+ * Spec 10.4 puts the tool-output guard at 256KB uniformly; a 12000-character cap here
+ * would silently discard everything a large-but-legal result carried before the model
+ * ever saw it, which also made the depot overflow path pointless.
+ */
+export const MAX_TOOL_OUTPUT = 256 * 1024;
 
 export interface ToolCallLike {
   readonly id: string;
