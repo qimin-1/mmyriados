@@ -550,6 +550,28 @@ export function registerAgentsChatRoutes(
       let targetTaskId: string | null = agent['active_task_id']
         ? String(agent['active_task_id'])
         : null;
+      /*
+       * `agents.active_task_id` can outlive the task it names: a run that ends
+       * through the reviewer path leaves the pointer behind, and the checkpoint
+       * write below then hits the FK — the whole message 500s before the event
+       * is even queued, so the chat looks alive but every directive is lost.
+       * A pointer to nothing is not a target; clear it and look for real work.
+       */
+      if (targetTaskId) {
+        const stillThere = await client.query(
+          `SELECT 1 FROM tasks
+            WHERE task_id = $1 AND status NOT IN ('COMPLETED', 'FAILED_ESCALATED')`,
+          [targetTaskId],
+        );
+        if (stillThere.rowCount === 0) {
+          await client.query(
+            `UPDATE agents SET active_task_id = NULL
+              WHERE agent_id = $1 AND active_task_id = $2`,
+            [id, targetTaskId],
+          );
+          targetTaskId = null;
+        }
+      }
       if (!targetTaskId) {
         const latestTask = await client.query<{ task_id: string }>(
           `SELECT task_id FROM tasks

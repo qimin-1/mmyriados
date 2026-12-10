@@ -217,33 +217,51 @@ export class TaskExecutor {
       this.announceParked(agent, task, 'zone paused; task stays queued');
       return;
     }
-    const claim = await this.deps.gateway.connectZone({
-      agentId: agent.agent_id,
-      zoneId: task.target_zone_id,
-      plane: 'ACTION',
-      taskId: task.task_id,
-    });
+    /*
+     * Municipal zones run in-process: their tools are dispatcher functions, not
+     * a child process, so there is no workstation for a lease to serialise.
+     * The gateway's RBAC matrix hard-blocks every supervisory role (MAYOR,
+     * CURATOR, SENTINEL, …) from the ACTION plane — correct for external zones,
+     * but it made a directive to the mayor create a task that died at the
+     * gateway and left no visible result. Internal zones therefore run without
+     * a lease; external zones still go through the four-step handshake.
+     */
+    const zoneKind = await this.deps.pool.query<{ adapter_type: string | null }>(
+      'SELECT adapter_type FROM zones WHERE zone_id = $1',
+      [task.target_zone_id],
+    );
+    const internalZone = (zoneKind.rows[0]?.adapter_type ?? '') === 'INTERNAL';
 
-    // Full slot: park at the door and return before any model call.
-    if (!claim.connected && claim.queued) {
-      await parkTaskAtDoor(this.deps.pool, task.task_id);
-      await markAgentWaiting(this.deps.pool, agent.agent_id, task.target_zone_id);
-      this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+    let leaseId: string | null = null;
+    if (!internalZone) {
+      const claim = await this.deps.gateway.connectZone({
         agentId: agent.agent_id,
-        lifecycleState: 'DISPATCHED',
-        waitingForZoneId: task.target_zone_id,
         zoneId: task.target_zone_id,
+        plane: 'ACTION',
         taskId: task.task_id,
       });
-      return;
-    }
-    const leaseId = claim.leaseId;
-    if (!leaseId) {
-      await this.failTask(task, 'gateway returned no lease');
-      return;
+
+      // Full slot: park at the door and return before any model call.
+      if (!claim.connected && claim.queued) {
+        await parkTaskAtDoor(this.deps.pool, task.task_id);
+        await markAgentWaiting(this.deps.pool, agent.agent_id, task.target_zone_id);
+        this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+          agentId: agent.agent_id,
+          lifecycleState: 'DISPATCHED',
+          waitingForZoneId: task.target_zone_id,
+          zoneId: task.target_zone_id,
+          taskId: task.task_id,
+        });
+        return;
+      }
+      leaseId = claim.leaseId ?? null;
+      if (!leaseId) {
+        await this.failTask(task, 'gateway returned no lease');
+        return;
+      }
     }
 
-    const heartbeat = this.startHeartbeat(leaseId);
+    const heartbeat = leaseId ? this.startHeartbeat(leaseId) : { stop: () => undefined };
     // Held for the whole run so `POST /api/agents/:id/abort` can cancel the hop
     // that is actually in flight, not just the rows describing it.
     const abortController = new AbortController();
@@ -350,14 +368,18 @@ export class TaskExecutor {
       heartbeat.stop();
       this.deps.activeAbortControllers.delete(agent.agent_id);
 
-      const released = await this.deps.gateway
-        .disconnectZone({
-          leaseId,
-          agentId: agent.agent_id,
-          zoneId: task.target_zone_id,
-          nextState,
-        })
-        .catch(() => ({ released: false, wokenAgentId: null }));
+      // Internal zones hold no lease, so there is nothing to release and no
+      // waiter to wake; the bridge still has to close.
+      const released = leaseId
+        ? await this.deps.gateway
+            .disconnectZone({
+              leaseId,
+              agentId: agent.agent_id,
+              zoneId: task.target_zone_id,
+              nextState,
+            })
+            .catch(() => ({ released: false, wokenAgentId: null }))
+        : { released: false, wokenAgentId: null };
 
       /*
        * Closes the bridge opened above. Emitted for every exit path — clean
