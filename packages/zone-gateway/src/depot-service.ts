@@ -236,4 +236,51 @@ export class DepotService {
     }
     return { ok: true, mode };
   }
+  /**
+   * Deletes temporary artifacts past retention that the owner never pinned.
+   *
+   * `is_pinned` is an owner decision and is never touched: pinning an artifact is
+   * how the owner says "keep this". Everything else is a seven-day temporary upload
+   * per spec 6.3, and on a busy town it accumulates without bound because nothing
+   * ever removed it.
+   *
+   * A file that cannot be removed is skipped rather than failing the sweep: the DB
+   * row is dropped only when the file is gone, so the next run retries instead of
+   * leaving an orphan record pointing at a file that still exists.
+   */
+  async pruneTemporaryArtifacts(retentionDays = 7): Promise<number> {
+    if (!this.db) return 0;
+    const stale = await this.db.query(
+      `SELECT artifact_uri, storage_rel_path
+         FROM depot_artifacts
+        WHERE is_pinned = FALSE
+          AND created_at < NOW() - ($1 || ' days')::interval
+        ORDER BY created_at ASC
+        LIMIT 500`,
+      [String(retentionDays)],
+    );
+
+    let removed = 0;
+    for (const row of stale.rows) {
+      const rel = String(row['storage_rel_path'] ?? '');
+      const uri = String(row['artifact_uri'] ?? '');
+      if (!rel || !uri) continue;
+      // `safeJoin`-style guard: a stored path that escapes the depot root is not
+      // something this method should ever delete.
+      const target = path.resolve(this.depotRoot, rel);
+      if (!target.startsWith(this.depotRoot + path.sep)) continue;
+      try {
+        await fs.rm(target, { force: true });
+        // The directory is content-addressed and may hold other names; remove it
+        // only when it is empty.
+        await fs.rmdir(path.dirname(target)).catch(() => undefined);
+      } catch {
+        continue;
+      }
+      await this.db.query('DELETE FROM depot_artifacts WHERE artifact_uri = $1', [uri]);
+      removed += 1;
+    }
+    return removed;
+  }
+
 }

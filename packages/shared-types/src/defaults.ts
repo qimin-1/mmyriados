@@ -47,6 +47,12 @@ export const SYSTEM_CONFIG_DEFAULTS = {
   // always scanned, and a URL here is an explicit opt-in to network egress.
   'skill_hub.feed_urls': [] as string[],
   'audit.daily_cron': '0 4 * * *',
+  /*
+   * Whether the daily audit also asks the auditor to review prompts. The
+   * deterministic sweep always runs; this only controls the token-spending half,
+   * so an operator can keep the cleanup without paying for a daily model call.
+   */
+  'audit.ai_review_enabled': true,
   'notify.quiet_hours': '23:30-08:00',
   // IM delivery channels (spec 8.2). Each entry names a vault alias; an
   // empty array means no external notification is configured.

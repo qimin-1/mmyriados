@@ -592,6 +592,10 @@ async function main(): Promise<void> {
     // The tide goes out: a clone idle for fifteen minutes is dissolved and its
     // dangling tasks go back to the parent template.
     retireIdleClones: async () => retireIdleClones(pool, new TidalCloneService()),
+    // Spec 6.3 / 11: the 04:00 sweep and the depot prune only existed behind a
+    // manual REST call, so on an unvisited server both backlogs grew forever.
+    runAuditSweep: () => ctx.selfHealing.auditSweep(),
+    pruneDepot: () => ctx.depot.pruneTemporaryArtifacts(7),
   });
   maintenanceTicker.start();
 

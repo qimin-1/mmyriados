@@ -38,6 +38,33 @@ export interface MaintenanceTickerDeps {
    * until the capacity ceiling refused to spawn any more.
    */
   retireIdleClones?: () => Promise<number>;
+  /**
+   * The daily audit sweep: prune finished rows, pause zombie timers.
+   *
+   * `SelfHealingService.auditSweep` was only reachable through a manual REST call,
+   * so on a server nobody pokes, the finished-event backlog grew forever and the
+   * zombie-timer count was never corrected.
+   */
+  runAuditSweep?: () => Promise<{
+    eventsPruned: number;
+    leasesPruned: number;
+    timersPaused: number;
+  }>;
+  /**
+   * Deletes depot artifacts past retention that the owner never pinned.
+   *
+   * A pinned artifact is an owner decision and is never touched; the rest is a
+   * seven-day temporary upload per spec.
+   */
+  pruneDepot?: () => Promise<number>;
+  /**
+   * Wakes the auditor to review prompts and re-tune, after the sweep.
+   *
+   * Separate from the sweep because it spends tokens: the sweep is deterministic
+   * cleanup that always runs, the review is a model call that the operator can
+   * switch off.
+   */
+  runPromptAudit?: () => Promise<{ ok: boolean; summary: string }>;
 }
 
 interface DigestWindow {
@@ -76,6 +103,8 @@ export class MaintenanceTicker {
   private lastDigestAt: string | null = null;
   /** `${kind}:${date}` of digests already sent, so restarts do not re-send. */
   private readonly digestsSent = new Set<string>();
+  /** The local date of the last daily audit, so a restart does not repeat it. */
+  private lastAuditDate: string | null = null;
 
   constructor(private readonly deps: MaintenanceTickerDeps) {}
 
@@ -116,6 +145,7 @@ export class MaintenanceTicker {
       await this.reapExpiredLeases();
       await this.retireClones();
       await this.maybeSendDigest();
+      await this.maybeRunDailyAudit();
     } finally {
       this.ticking = false;
     }
@@ -162,6 +192,76 @@ export class MaintenanceTicker {
         reason: err instanceof Error ? err.message : 'otp sweep failed',
       });
     }
+  }
+
+  /**
+   * Runs the 04:00 audit once a day, in the owner's timezone.
+   *
+   * The hour comes from `audit.daily_cron` rather than a constant: the spec exposes
+   * the schedule as configuration, and a hardcoded 4 would ignore an edit. Only the
+   * hour is honoured — a minute-level cron would need a full parser, and the ticker
+   * fires every minute anyway, so "the first tick at or after the hour" is the same
+   * behaviour with none of the complexity.
+   *
+   * The sweep is deterministic and always runs. The prompt review spends tokens and
+   * is separately switchable; a failure in either is reported, never thrown, because
+   * housekeeping must not take the ticker down.
+   */
+  private async maybeRunDailyAudit(): Promise<void> {
+    if (!this.deps.runAuditSweep && !this.deps.pruneDepot) return;
+
+    const timeZone = this.deps.ownerTimezone ?? 'Asia/Shanghai';
+    const now = this.deps.now ? this.deps.now() : new Date();
+    const { date, hour } = localDateHourKey(now, timeZone);
+
+    const cron = await this.deps.configStore.getValue('audit.daily_cron').catch(() => '0 4 * * *');
+    const dueHour = Number(String(cron ?? '0 4 * * *').trim().split(/\s+/)[1] ?? 4);
+    if (!Number.isInteger(dueHour) || hour < dueHour) return;
+    if (this.lastAuditDate === date) return;
+    this.lastAuditDate = date;
+
+    let eventsPruned = 0;
+    let leasesPruned = 0;
+    let timersPaused = 0;
+    try {
+      const sweep = await this.deps.runAuditSweep?.();
+      eventsPruned = sweep?.eventsPruned ?? 0;
+      leasesPruned = sweep?.leasesPruned ?? 0;
+      timersPaused = sweep?.timersPaused ?? 0;
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'daily audit sweep failed',
+      });
+    }
+
+    let depotPruned = 0;
+    try {
+      depotPruned = (await this.deps.pruneDepot?.()) ?? 0;
+    } catch {
+      // A depot prune failure leaves the files; the next run retries.
+    }
+
+    const reviewEnabled = await this.deps.configStore
+      .getValue('audit.ai_review_enabled')
+      .catch(() => true);
+    let review = 'skipped';
+    if (reviewEnabled && this.deps.runPromptAudit) {
+      try {
+        const outcome = await this.deps.runPromptAudit();
+        review = outcome.ok ? outcome.summary.slice(0, 200) : 'failed';
+      } catch {
+        review = 'failed';
+      }
+    }
+
+    this.deps.wsHub.publishVisual('DAILY_AUDIT_COMPLETE', {
+      date,
+      eventsPruned,
+      leasesPruned,
+      timersPaused,
+      depotPruned,
+      review,
+    });
   }
 
   private async maybeSendDigest(): Promise<void> {
