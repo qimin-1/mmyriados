@@ -115,7 +115,25 @@ const DEVICE_ALLOWED_PREFIXES = [
   '/api/edge/device',
 ];
 
-function deviceMayReach(pathname: string): boolean {
+/**
+ * One agent's message channel, for the phone's chat sheet.
+ *
+ * The pixel app lets the owner tap a building or a character and send a
+ * directive; every such tap POSTs `/api/agents/<id>/messages`. The whitelist had
+ * no agent path at all, so the console allowed the write and the paired phone got
+ * 403 on a feature the UI offered — measured live before this entry existed.
+ *
+ * The path is matched narrowly (exactly one agent id, then `messages`) and the
+ * method is pinned: a paired device may post a directive or read that agent's
+ * recent history, nothing else.
+ */
+const DEVICE_AGENT_MESSAGES = /^\/api\/agents\/[^/]+\/messages$/;
+
+function deviceMayReach(pathname: string, method?: string): boolean {
+  if (DEVICE_AGENT_MESSAGES.test(pathname)) {
+    const verb = (method ?? 'GET').toUpperCase();
+    return verb === 'GET' || verb === 'POST';
+  }
   return DEVICE_ALLOWED_PREFIXES.some(
     (prefix) => pathname === prefix || pathname.startsWith(prefix + '/'),
   );
@@ -195,10 +213,12 @@ export function registerAuthHook(app: FastifyInstance, ctx: TownServerContext): 
       });
     }
 
-    if (user.isPairedDevice && !deviceMayReach(pathname)) {
+    if (user.isPairedDevice && !deviceMayReach(pathname, request.method)) {
       return reply.code(403).send({
         error: 'DEVICE_SCOPE',
-        message: 'A paired device may only reach approvals and its own socket ticket',
+        message:
+          'A paired device may reach approvals, its own socket ticket, the town snapshot, ' +
+          'its credential, and one agent message channel',
       });
     }
 
