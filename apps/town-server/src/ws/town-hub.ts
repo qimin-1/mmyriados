@@ -333,13 +333,30 @@ export class TownWebSocketHub {
       // or a paired device credential `deviceId:clientSecret` — a phone has no
       // session and must not need one baked into its APK at build time.
       const user = await verifySessionToken(this.ctx, rawToken);
+      /*
+       * Redeem the ticket, and decide from the row itself whether we won.
+       *
+       * `verifySessionToken` only reads, then this revoked — a check-then-act that
+       * let two handshakes arriving together both pass the read before either wrote.
+       * A ticket is supposed to buy exactly one socket, so the revocation is the
+       * decision: `WHERE revoked_at IS NULL` makes PostgreSQL pick a single winner
+       * (`rowCount` 1) and the loser sees 0 and is refused. The same statement also
+       * covers the sequential case that already worked.
+       */
+      let ticketRedeemed = true;
       if (user && rawToken.startsWith(WS_TICKET_PREFIX)) {
-        // Single use: the ticket bought exactly this handshake.
-        await this.ctx.pool
-          .query(`UPDATE auth_sessions SET revoked_at = NOW() WHERE session_id = $1`, [
-            user.sessionId,
-          ])
-          .catch(() => undefined);
+        const redeemed = await this.ctx.pool
+          .query(
+            `UPDATE auth_sessions SET revoked_at = NOW()
+              WHERE session_id = $1 AND revoked_at IS NULL`,
+            [user.sessionId],
+          )
+          .catch(() => ({ rowCount: 0 }));
+        ticketRedeemed = (redeemed.rowCount ?? 0) > 0;
+      }
+      if (user && !ticketRedeemed) {
+        socket.close(4001, 'Ticket already used');
+        return;
       }
       if (!user) {
         const isDevice = await this.verifyEdgeDeviceCredential(rawToken);
