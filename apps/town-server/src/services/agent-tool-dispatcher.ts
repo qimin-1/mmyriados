@@ -47,6 +47,7 @@ import { suspendTaskForHuman } from './tool-repo-quota.js';
 import { inspectProbeTool } from './dispatcher-inspect-tools.js';
 import { runZoneHttpTool } from './dispatcher-zone-http.js';
 import { grantReserveQuotaTool, registerAsyncJobTool } from './dispatcher-quota-tools.js';
+import { resolveZoneSecrets } from './zone-secrets.js';
 
 export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCEPTION';
 
@@ -218,6 +219,14 @@ export interface DispatcherDeps {
    * through to the manifest lookup exactly as before.
    */
   municipal?: MunicipalDeps;
+  /**
+   * Vault, for injecting the secrets a zone's manifest declares.
+   *
+   * Without this the zone's tools ran with an empty environment: a tool whose
+   * manifest named `allowed_secret_aliases` found none of them at run time and
+   * the operator saw "auth failed" with no hint that the secret never arrived.
+   */
+  vaultSecrets?: import('@ai-town/vault-security').VaultSecretService;
 }
 
 /** Largest stdout the model sees inline; the rest goes to the depot. */
@@ -684,6 +693,14 @@ export class AgentToolDispatcher {
     await fs.mkdir(depotInDir, { recursive: true });
     await this.deps.stageDepotInputs?.(agent.taskId, depotInDir).catch(() => []);
 
+    /*
+     * The secrets this zone's manifest declares, filtered by the vault's own
+     * per-zone authorisation. Resolved per call rather than cached: a rotated
+     * secret or a changed allow-list has to take effect on the next tool run, and
+     * the lookup is two indexed reads.
+     */
+    const zoneSecrets = await resolveZoneSecrets(this.deps.pool, this.deps.vaultSecrets, agent.zoneId);
+
     // Arguments travel as one JSON blob on argv; the supervisor spawns with
     // `shell: false`, so no shell metacharacter can ever be interpreted.
     const run = await this.deps.supervisor.runCliTask({
@@ -699,6 +716,9 @@ export class AgentToolDispatcher {
         // and `node_modules/.bin` were never on PATH and any zone that installed
         // its own dependencies failed with "command not found".
         zoneRuntimeDir: path.join(zoneDir, 'runtime'),
+        ...(Object.keys(zoneSecrets.secrets).length > 0
+          ? { approvedVaultSecrets: zoneSecrets.secrets }
+          : {}),
       },
       ...(this.deps.bwrapEnabled
         ? {

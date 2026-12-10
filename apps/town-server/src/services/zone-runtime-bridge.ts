@@ -124,6 +124,15 @@ export async function ensureZoneHttpAwake(input: {
   readonly workspaceRoot: string;
   readonly zoneId: string;
   readonly taskId: string;
+  /**
+   * Vault secrets the zone's manifest declares, already filtered by the vault's
+   * per-zone allow-list.
+   *
+   * Optional so the bridge can still be built without a vault (tests, processes
+   * that mount no secrets); when absent the service starts with no injected
+   * secrets, which is the old behaviour.
+   */
+  readonly secrets?: Readonly<Record<string, string>>;
 }): Promise<{ ok: true; baseUrl: string | undefined } | { ok: false; reason: string }> {
   const zoneDir = resolveZoneDir(input.dataDir, input.zoneId);
   if (!zoneDir) {
@@ -155,6 +164,11 @@ export async function ensureZoneHttpAwake(input: {
       taskHomeDir: workspace,
       // The zone's own runtime dir is what makes `.venv/bin` visible in PATH.
       zoneRuntimeDir: path.join(zoneDir, 'runtime'),
+      // An HTTP service almost always needs its credentials to boot, so they are
+      // injected at start rather than only on a per-call basis.
+      ...(input.secrets && Object.keys(input.secrets).length > 0
+        ? { approvedVaultSecrets: input.secrets }
+        : {}),
     },
     ...(manifest.healthPath ? { healthPath: manifest.healthPath } : {}),
     ...(manifest.idleSleepSec !== undefined ? { idleSleepSec: manifest.idleSleepSec } : {}),
