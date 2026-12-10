@@ -32,6 +32,8 @@ export interface DispatcherDeps {
   wsHub: {
     publishVisual(kind: string, frame: Record<string, unknown>): void;
     publishAlert(kind: string, frame: Record<string, unknown>): void;
+    /** The chat channel: a directive's answer has to reach the console. */
+    publishChat(kind: string, frame: Record<string, unknown>): void;
   };
   eventQueue: {
     enqueueEvent(
@@ -308,16 +310,17 @@ export class EventDispatcher {
     );
     const busy = state.rows[0]?.lifecycle_state === 'ACTIVE_STEP';
 
+    /*
+     * The busy case needs no write here.
+     *
+     * The chat route already appended this directive to
+     * `task_checkpoints.pending_user_directives` inside the same transaction that
+     * created the event, keyed by `messageSeq`. Writing it again from the
+     * dispatcher was the duplicate: the agent read the same instruction twice at
+     * the next step boundary. The route is the single writer; this branch only
+     * reports that the directive waits.
+     */
     if (busy) {
-      await this.deps.pool.query(
-        `UPDATE task_checkpoints
-            SET pending_user_directives =
-                COALESCE(pending_user_directives, '[]'::jsonb) || $2::jsonb
-          WHERE task_id = $1 AND step_seq = (
-            SELECT MAX(step_seq) FROM task_checkpoints WHERE task_id = $1
-          )`,
-        [String(event.payload['taskId'] ?? ''), JSON.stringify([{ text: directiveText }])],
-      );
       return 'queued directive for next step';
     }
 
@@ -335,8 +338,77 @@ export class EventDispatcher {
     const taskId = inserted.rows[0]?.task_id;
     if (!taskId) return 'agent not found';
 
-    await this.deps.taskExecutor.runTask(taskId);
+    const run = await this.deps.taskExecutor.runTask(taskId).then(
+      () => ({ ok: true as const }),
+      (err: unknown) => ({ ok: false as const, reason: err instanceof Error ? err.message : String(err) }),
+    );
+
+    /*
+     * Without this the chat window waits forever.
+     *
+     * The SIDEBAND path replies with `CHAT_DONE` inline, but a DIRECTIVE goes
+     * through the executor: the run finishes somewhere else and nothing ever
+     * wrote the answer back, so the console showed the user's message and then
+     * silence. The reply is read from the checkpoint the run left behind.
+     *
+     * A failed run is reported too, not swallowed: silence is indistinguishable
+     * from a hang, and the operator needs to know which it was.
+     */
+    await this.replyToDirectiveChat(agentId, event, taskId, directiveText, run);
+
     return `created and ran directive task ${taskId}`;
+  }
+
+  /**
+   * Writes the directive run's answer into the chat and tells the console.
+   *
+   * Best-effort at every step: a chat that cannot be updated must not fail the
+   * event, because the work itself already succeeded and retrying the dispatch
+   * would run it twice.
+   */
+  private async replyToDirectiveChat(
+    agentId: string,
+    event: QueuedEvent,
+    taskId: string,
+    directiveText: string,
+    run: { ok?: boolean; reason?: string } | undefined,
+  ): Promise<void> {
+    let reply = '';
+    try {
+      const checkpoint = await this.deps.pool.query<{ compacted_summary: string | null }>(
+        `SELECT compacted_summary FROM task_checkpoints
+          WHERE task_id = $1 ORDER BY step_seq DESC LIMIT 1`,
+        [taskId],
+      );
+      reply = (checkpoint.rows[0]?.compacted_summary ?? '').trim();
+    } catch {
+      // A missing checkpoint is not a failed run; the fallback below still answers.
+    }
+
+    if (!reply) {
+      reply =
+        run && run.ok === false
+          ? `（指令已执行但未成功：${this.deps.scrubber.scrub(String(run.reason ?? '未知原因')).slice(0, 300)}）`
+          : `（指令已执行：${directiveText.slice(0, 120)}）`;
+    }
+
+    try {
+      await this.deps.pool.query(
+        `INSERT INTO agent_chat_messages (agent_id, sender_type, chat_mode, content, attachments_json)
+         VALUES ($1, 'AGENT', 'DIRECTIVE', $2, '[]'::jsonb)`,
+        [agentId, reply.slice(0, 16000)],
+      );
+    } catch {
+      // The console frame below still carries the answer even if the row failed.
+    }
+
+    this.deps.wsHub.publishChat('CHAT_DONE', {
+      agentId,
+      mode: 'DIRECTIVE',
+      taskId,
+      messageSeq: event.payload['messageSeq'],
+      message: reply.slice(0, 4000),
+    });
   }
 
   private async onPerceptionAlert(event: QueuedEvent): Promise<string> {
