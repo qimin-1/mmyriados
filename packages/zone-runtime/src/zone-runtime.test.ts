@@ -48,8 +48,10 @@ describe('buildCleanSubprocessEnv', () => {
     try {
       const env = buildCleanSubprocessEnv({
         taskHomeDir: '/tmp/task-home',
-        zoneRuntimeDir: '/opt/ai-town-os/data/zones/zone.demo/runtime',
-        dataBinDir: '/opt/ai-town-os/data/bin',
+        // Relative to the repository, so the assertion below is about the PATH
+        // shape rather than about where the deployment happens to live.
+        zoneRuntimeDir: 'data/zones/zone.demo/runtime',
+        dataBinDir: 'data/bin',
         proxyUrl: 'http://127.0.0.1:7890',
         approvedVaultSecrets: { EXT_SHOP_TOKEN: 'approved-token-123' },
       });
@@ -67,7 +69,7 @@ describe('buildCleanSubprocessEnv', () => {
       expect(env['HTTP_PROXY']).toBe('http://127.0.0.1:7890');
       expect(env['EXT_SHOP_TOKEN']).toBe('approved-token-123');
       expect(env['PATH']).toContain('.venv');
-      expect(env['PATH']).toContain(path.resolve('/opt/ai-town-os/data/bin'));
+      expect(env['PATH']).toContain(path.resolve('data/bin'));
     } finally {
       if (prevMaster === undefined) delete process.env['TOWN_MASTER_KEY'];
       else process.env['TOWN_MASTER_KEY'] = prevMaster;

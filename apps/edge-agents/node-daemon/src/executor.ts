@@ -32,11 +32,21 @@ export function defaultAllowedRoots(platform: NodeJS.Platform = process.platform
     if (localAppData) roots.push(localAppData);
     return roots;
   }
-  return ['/var/log', '/opt/ai-town-os/data', '/tmp'];
+  /*
+   * The town's own data directory is allowed by default because the daemon is
+   * deployed next to the server it serves. It is resolved from the working
+   * directory rather than a fixed install path, so a clone anywhere works; an
+   * operator that runs the daemon detached from the town sets TOWN_DATA_DIR.
+   */
+  return ['/var/log', path.resolve(process.env['TOWN_DATA_DIR'] ?? 'data'), '/tmp'];
 }
 
 /** Kept for callers that only ever ran on Linux. */
-export const DEFAULT_ALLOWED_ROOTS = ['/var/log', '/opt/ai-town-os/data', '/tmp'] as const;
+export const DEFAULT_ALLOWED_ROOTS = [
+  '/var/log',
+  path.resolve(process.env['TOWN_DATA_DIR'] ?? 'data'),
+  '/tmp',
+] as const;
 
 /** Which device type this host should pair as. */
 export function platformDeviceType(platform: NodeJS.Platform = process.platform): 'LINUX_DAEMON' | 'WIN_DAEMON' {

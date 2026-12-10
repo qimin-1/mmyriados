@@ -114,7 +114,9 @@ function decryptAesGcm(payload: Pick<EncryptedEnvelope, 'iv' | 'authTag' | 'ciph
 }
 
 function defaultVaultPath(): string {
-  const dataDir = process.env.TOWN_DATA_DIR || '/opt/ai-town-os/data';
+  // Relative to the working directory: the same default the server context uses,
+  // so a clone anywhere keeps its vault inside its own tree.
+  const dataDir = process.env.TOWN_DATA_DIR || 'data';
   return path.resolve(dataDir, 'vault.enc');
 }
 

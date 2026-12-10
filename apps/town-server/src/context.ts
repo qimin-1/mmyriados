@@ -148,7 +148,9 @@ export async function createTownServerContext(
   options: CreateTownServerContextOptions,
 ): Promise<TownServerContext> {
   const pool = options.pool;
-  const dataDir = path.resolve(options.dataDir ?? process.env['TOWN_DATA_DIR'] ?? '/opt/ai-town-os/data');
+  // Relative to the working directory so a clone anywhere works; the systemd unit
+  // sets WorkingDirectory to the repository root.
+  const dataDir = path.resolve(options.dataDir ?? process.env['TOWN_DATA_DIR'] ?? 'data');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(path.join(dataDir, 'depot'), { recursive: true });
   fs.mkdirSync(path.join(dataDir, 'zones'), { recursive: true });

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -17,7 +18,9 @@ import {
   verifyPassword,
 } from './index.js';
 
-const ENV_FILE_PATH = '/opt/ai-town-os/.env';
+// Derived from this file so the suite runs from a clone at any path.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const ENV_FILE_PATH = path.join(REPO_ROOT, '.env');
 if (fs.existsSync(ENV_FILE_PATH) && typeof process.loadEnvFile === 'function') {
   process.loadEnvFile(ENV_FILE_PATH);
 }
@@ -29,7 +32,7 @@ describe('vault-security package', () => {
   beforeAll(async () => {
     const testDbUrl = process.env.TEST_DATABASE_URL;
     if (!testDbUrl) {
-      throw new Error('TEST_DATABASE_URL must be configured in /opt/ai-town-os/.env');
+      throw new Error('TEST_DATABASE_URL must be configured in the repository .env');
     }
     pool = new Pool({ connectionString: testDbUrl });
 
@@ -41,7 +44,7 @@ describe('vault-security package', () => {
     );
     if (!tableCheck.rows[0]?.exists) {
       const migrationSql = fs.readFileSync(
-        '/opt/ai-town-os/packages/kernel-core/migrations/0001_init_35_tables.sql',
+        path.join(REPO_ROOT, 'packages', 'kernel-core', 'migrations', '0001_init_35_tables.sql'),
         'utf8',
       );
       await pool.query(migrationSql);

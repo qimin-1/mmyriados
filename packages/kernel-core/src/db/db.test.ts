@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SYSTEM_CONFIG_DEFAULTS } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -12,7 +14,12 @@ import {
   withTransaction,
 } from './index.js';
 
-const ENV_FILE_PATH = '/opt/ai-town-os/.env';
+/*
+ * The repository root, derived from this file rather than hardcoded: the tests
+ * must run from a clone at any path, not only from the deployment directory.
+ */
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+const ENV_FILE_PATH = path.join(REPO_ROOT, '.env');
 if (fs.existsSync(ENV_FILE_PATH) && typeof process.loadEnvFile === 'function') {
   process.loadEnvFile(ENV_FILE_PATH);
 }
@@ -61,7 +68,7 @@ describe('kernel-core db layer', () => {
   beforeAll(async () => {
     const testDbUrl = process.env.TEST_DATABASE_URL;
     if (!testDbUrl) {
-      throw new Error('TEST_DATABASE_URL must be configured in /opt/ai-town-os/.env');
+      throw new Error('TEST_DATABASE_URL must be configured in the repository .env');
     }
     pool = createDbPool(testDbUrl);
   });

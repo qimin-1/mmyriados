@@ -5,10 +5,12 @@
  * something observable in PG. It is the check that the wiring, not just the
  * switch statement, is right.
  *
- * Run from /opt/ai-town-os with the server's env loaded:
+ * Run from the repository root with the server's env loaded:
  *   set -a && . ./.env && set +a && cd apps/town-server && npx tsx scripts/probe-municipal-tools.ts
  */
 import dotenv from 'dotenv';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createDbPool } from '@ai-town/kernel-core';
 import { NexusGraphService } from '@ai-town/nexus-graph';
 import { PlaybookSanitizer, SecretScrubber, SkillSecurityScanner } from '@ai-town/vault-security';
@@ -16,7 +18,9 @@ import { PlaybookSanitizer, SecretScrubber, SkillSecurityScanner } from '@ai-tow
 import { executeMunicipalTool } from '../src/services/municipal-tool-executor.js';
 import type { MunicipalDeps } from '../src/services/municipal-tool-types.js';
 
-dotenv.config({ path: '/opt/ai-town-os/.env' });
+/** Repository root, derived from this file so the probe runs from any clone path. */
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+dotenv.config({ path: path.join(REPO_ROOT, '.env') });
 
 // The probe writes to the main database on purpose: the test database carries no
 // seeded agents or zones, so a clone and a digest would have nothing to act on

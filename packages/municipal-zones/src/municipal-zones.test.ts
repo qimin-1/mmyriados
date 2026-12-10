@@ -7,6 +7,7 @@ import { ZoneManifestSchema, ZoneUiSchema } from '@ai-town/shared-types';
 import { PlaybookSanitizer } from '@ai-town/vault-security';
 import dotenv from 'dotenv';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -22,10 +23,12 @@ import {
   upsertLifeConciergeItem,
 } from './index.js';
 
-dotenv.config({ path: '/opt/ai-town-os/.env' });
+// Derived from this file so the suite runs from a clone at any path.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+dotenv.config({ path: path.join(REPO_ROOT, '.env') });
 
 const TEST_SCHEMA = 'subagent5_municipal_test';
-const MIGRATIONS_DIR = path.resolve('/opt/ai-town-os/packages/kernel-core/migrations');
+const MIGRATIONS_DIR = path.join(REPO_ROOT, 'packages', 'kernel-core', 'migrations');
 
 let adminPool: Pool;
 let testPool: Pool;

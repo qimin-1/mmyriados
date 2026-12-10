@@ -47,10 +47,11 @@ export * from './context.js';
 export * from './ws/town-hub.js';
 
 async function main(): Promise<void> {
-  dotenv.config({ path: '/opt/ai-town-os/.env' });
-
+  // Paths resolve from cwd so a clone anywhere runs; the migrations default
+  // lives beside migrate.ts, so only an operator override is passed through.
+  dotenv.config({ path: path.resolve(process.env['TOWN_ENV_FILE'] ?? '.env') });
   const pool = createDbPool();
-  const migrationsDir = path.resolve('/opt/ai-town-os/packages/kernel-core/migrations');
+  const migrationsDir = process.env['TOWN_MIGRATIONS_DIR'] ? path.resolve(process.env['TOWN_MIGRATIONS_DIR']) : undefined;
   await runMigrations(pool, migrationsDir);
 
   const ctx = await createTownServerContext({

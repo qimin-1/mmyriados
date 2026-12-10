@@ -1,4 +1,6 @@
 import dotenv from 'dotenv';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Pool, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ZoneToolDefinition } from '@ai-town/shared-types';
@@ -25,7 +27,9 @@ import {
   MemorySearchService,
 } from './hybrid-search.js';
 
-dotenv.config({ path: '/opt/ai-town-os/.env' });
+// Derived from this file so the suite runs from a clone at any path.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+dotenv.config({ path: path.join(REPO_ROOT, '.env') });
 
 const TEST_SCHEMA = 'subagent4_mem_test';
 const TEST_DB_URL =

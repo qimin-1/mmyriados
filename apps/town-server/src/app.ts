@@ -121,8 +121,11 @@ export async function buildTownApp(
 
   await app.register(fastifyWebsocket);
 
-  const staticDir =
-    options.staticDistDir ?? path.resolve('/opt/ai-town-os/apps/town-web/dist');
+  // Resolved from the working directory so a clone anywhere serves its own build;
+  // `TOWN_WEB_DIST` covers a deployment that stages the bundle elsewhere.
+  const staticDir = path.resolve(
+    options.staticDistDir ?? process.env['TOWN_WEB_DIST'] ?? 'apps/town-web/dist',
+  );
   if (options.serveStatic !== false && fs.existsSync(staticDir)) {
     await app.register(fastifyStatic, {
       root: staticDir,

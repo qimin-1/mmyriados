@@ -15,10 +15,14 @@
  * suite is independent of what the test database happens to contain.
  */
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-const ENV_FILE_PATH = '/opt/ai-town-os/.env';
+/** Derived from this file so the suite runs from a clone at any path. */
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+const ENV_FILE_PATH = path.join(REPO_ROOT, '.env');
 if (fs.existsSync(ENV_FILE_PATH) && typeof process.loadEnvFile === 'function') {
   process.loadEnvFile(ENV_FILE_PATH);
 }

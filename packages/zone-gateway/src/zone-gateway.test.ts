@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { Pool, type PoolClient } from 'pg';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -14,7 +15,9 @@ import {
 } from './gateway-service.js';
 import { canAccessPlane, GatewayForbiddenError } from './rbac-policy.js';
 
-dotenv.config({ path: '/opt/ai-town-os/.env' });
+// Derived from this file so the suite runs from a clone at any path.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+dotenv.config({ path: path.join(REPO_ROOT, '.env') });
 
 const TEST_SCHEMA = 'subagent4_gw_test';
 const TEST_DB_URL =
@@ -208,7 +211,9 @@ describe('Depot 0444 protection, 256KB tool output guard & delete boundary', () 
 
   it('allows task workspace temp file delete and blocks external DELETE_OP even in FULL_OPEN_SANDBOX', async () => {
     const gw = new ZoneGatewayService({ hmacSecret: 'test-hmac-secret-at-least-16-chars' });
-    const wsRoot = '/opt/ai-town-os/data/zones-workspaces';
+    // Inside the repository, so the boundary check sees a plausible workspace root
+    // wherever the clone lives.
+    const wsRoot = path.join(REPO_ROOT, 'data', 'zones-workspaces');
 
     const okDel = await gw.deleteBoundaryCheck({
       zoneId: 'zone.foundry',
@@ -497,7 +502,7 @@ describe('ZoneGatewayService PG integration (ai_town_os_test)', () => {
       zoneId: 'zone.foundry',
       taskId: '11111111-1111-1111-1111-111111111111',
       targetPath: '/etc/hosts',
-      workspacesRoot: '/opt/ai-town-os/data/zones-workspaces',
+      workspacesRoot: path.join(REPO_ROOT, 'data', 'zones-workspaces'),
       autonomyMode: 'FULL_OPEN_SANDBOX',
       agentId: 'worker-1',
       recordApprovalIfBlocked: true,
