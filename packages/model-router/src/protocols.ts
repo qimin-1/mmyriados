@@ -139,6 +139,54 @@ async function fetchJsonWithTimeout(params: {
 
   const bodyText = await response.text();
   if (!response.ok) {
+    /*
+     * A 400 from the upstream says nothing about *why*, and the request body is the
+     * only place the reason lives — a field this model rejects, a shape it wants
+     * differently. The shape is logged (keys and small values, never the prompt) so a
+     * provider-specific rejection is diagnosable without a packet capture.
+     */
+    if (response.status === 400 && params.body !== undefined) {
+      const shape = Object.fromEntries(
+        Object.entries(params.body as Record<string, unknown>).map(([k, v]) => [
+          k,
+          k === 'messages'
+            ? `[${String(Array.isArray(v) ? v.length : 0)} msgs]`
+            : k === 'tools'
+              ? `[${String(Array.isArray(v) ? v.length : 0)} tools]`
+              : JSON.stringify(v).slice(0, 60),
+        ]),
+      );
+      console.error('[upstream-400] request shape: ' + JSON.stringify(shape));
+      /*
+       * Per-field sizes plus the tool entries verbatim.
+       *
+       * A provider rejecting one malformed tool declaration cannot be diagnosed from
+       * a truncated dump: the interesting part is past the prompt. The prompt is
+       * reduced to its length and each tool is written compactly, so the whole
+       * diagnosis fits in a few hundred bytes.
+       */
+      try {
+        const b = params.body as Record<string, unknown>;
+        const sizes = Object.entries(b).map(([k, v]) => {
+          const text = typeof v === 'string' ? v : JSON.stringify(v);
+          return `${k}=${String(text?.length ?? 0)}`;
+        });
+        console.error('[upstream-400] field sizes: ' + sizes.join(' '));
+        if (Array.isArray(b['tools'])) {
+          console.error(
+            '[upstream-400] tools: ' +
+              JSON.stringify(
+                (b['tools'] as Array<Record<string, unknown>>).map((t) => {
+                  const fn = t['function'] as Record<string, unknown> | undefined;
+                  return { type: t['type'], name: fn?.['name'], hasParams: fn?.['parameters'] !== undefined };
+                }),
+              ),
+          );
+        }
+      } catch {
+        /* a body that cannot be stringified is reported by the shape above */
+      }
+    }
     const retryAfterMs =
       response.status === 429
         ? parseRetryAfterMs(response.headers.get('retry-after'))

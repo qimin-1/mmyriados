@@ -42,6 +42,16 @@ export const SYSTEM_CONFIG_DEFAULTS = {
   'foundry.coding_driver': 'pi',
   'foundry.max_smoke_rounds': 5,
   'foundry.build_timeout_sec': 300,
+  /*
+   * Wall clock for one model call.
+   *
+   * The router defaulted to 60s, which was fine for a non-reasoning model. The models
+   * this town now runs on think first: measured 16s for one short answer, and a
+   * tool-loop turn carries a 26-tool manifest on top. A 60s budget turned a finished
+   * task into three timeouts and a terminal failure, so the budget is explicit and
+   * configurable rather than inherited from a constant.
+   */
+  'gateway.llm_timeout_ms': 180_000,
   'skill_hub.auto_hunt_cron': '0 */12 * * *',
   // Remote skill feeds read by the hunt. Empty by default: the local inbox is
   // always scanned, and a URL here is an explicit opt-in to network egress.

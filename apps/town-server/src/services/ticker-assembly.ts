@@ -12,6 +12,7 @@ import { retireIdleClones } from './clone-reaper.js';
 import { MaintenanceTicker } from './maintenance-ticker.js';
 import { createErrandSweep } from './errand-wiring.js';
 import { resumeQuotaOnDayRoll } from './quota-lifecycle.js';
+import { releaseStaleProcessingEvents } from './stale-events.js';
 import { createModelResumeHook } from './model-resume-wiring.js';
 import type { ModelParkQueue } from './model-park.js';
 
@@ -56,6 +57,8 @@ export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTi
     tickIntervalMs: 60_000,
     // A crashed executor still holds its slot until someone releases it.
     reapLeases: async () => (await deps.gateway.reapExpiredLeases()).length,
+    // An event whose consumer died mid-batch blocks the queue behind it forever.
+    releaseStaleEvents: () => releaseStaleProcessingEvents(deps.pool),
     // A clone idle for fifteen minutes is dissolved; its tasks go back to the parent.
     retireIdleClones: async () => retireIdleClones(deps.pool, new TidalCloneService()),
     // Spec 6.3 / 11: the 04:00 sweep and the depot prune were both manual-only.

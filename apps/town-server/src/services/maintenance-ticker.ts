@@ -32,6 +32,15 @@ export interface MaintenanceTickerDeps {
    */
   reapLeases?: () => Promise<number>;
   /**
+   * Returns events a dead consumer left in PROCESSING.
+   *
+   * The claim sets PROCESSING and the drain marks the batch done; a process that
+   * dies mid-batch leaves rows there forever, and every later dispatch sits in
+   * PENDING behind them. Measured live: 27 stuck rows and a submitted task that never
+   * started. Only the boot-time recovery looked at them, and it runs once.
+   */
+  releaseStaleEvents?: () => Promise<{ requeued: number; deadLettered: number }>;
+  /**
    * Retires ephemeral tidal clones that have no work left.
    *
    * `TidalCloneService.retireClone` existed with no caller, so clones piled up
@@ -165,6 +174,7 @@ export class MaintenanceTicker {
     try {
       await this.sweepOtpGrants();
       await this.reapExpiredLeases();
+      await this.releaseStaleEvents();
       await this.retireClones();
       await this.maybeSendDigest();
       await this.runErrandSweep();
@@ -187,6 +197,21 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'clone retirement failed',
+      });
+    }
+  }
+
+  /** Frees the queue from events whose consumer no longer exists. */
+  private async releaseStaleEvents(): Promise<void> {
+    if (!this.deps.releaseStaleEvents) return;
+    try {
+      const result = await this.deps.releaseStaleEvents();
+      if (result.requeued > 0 || result.deadLettered > 0) {
+        this.deps.wsHub.publishVisual('STALE_EVENTS_RELEASED', { ...result });
+      }
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'stale event sweep failed',
       });
     }
   }

@@ -9,12 +9,20 @@
  */
 import { QuotaBlockedError } from '@ai-town/model-router';
 import type { ChatMessage, ToolDefinition } from '@ai-town/model-router';
+import { cfg } from '@ai-town/shared-types';
 import type { AgentRole } from '@ai-town/shared-types';
 
 import type { AgentIdentityRow, TaskIdentityRow } from './task-executor-repo.js';
 import { executeToolCall, type CallDeps } from './executor-call.js';
 import type { ContextInput } from './executor-context.js';
 import { MAX_TOOL_OUTPUT, readHopResponse, type ToolCallLike } from './executor-hop.js';
+
+/**
+ * Wall clock for one model call, from config so a slower model needs no code change.
+ * A reasoning model spends most of its time thinking; the router's 60s default was
+ * measured to time out on a task that had already finished its work.
+ */
+const LLM_TIMEOUT_MS = cfg('gateway.llm_timeout_ms');
 import { describeTrace, makeTraceEntry, type StepTraceEntry } from './step-trace.js';
 import { assistantTurn, systemTurn, toolResultTurn, userTurn } from './executor-messages.js';
 import { KERNEL_TOOL_DEFINITIONS } from './kernel-tools.js';
@@ -100,6 +108,12 @@ export interface LoopDeps {
       modelId?: string;
       messages: ChatMessage[];
       /**
+       * Wall clock for this call. A reasoning model spends most of its time before
+       * the first visible token, and the router's 60s default was measured to cut a
+       * finished task off mid-hop.
+       */
+      timeoutMs?: number;
+      /**
        * Native function-calling declarations, in deterministic name order.
        *
        * Passing them is what makes the prefix cache stable (spec §3.3 red line
@@ -170,7 +184,21 @@ export async function runToolLoop(
    * Sorting by tool name (byte order, locale-independent) makes the prefix a
    * pure function of which tools are mounted, not of how they were gathered.
    */
-  const tools: ToolDefinition[] = [...kernel, ...zoneTools].sort((a, b) =>
+  /*
+   * One declaration per name.
+   *
+   * A zone can declare a tool the kernel already provides — `peek_town_context` is
+   * the common one — and the merge used to concatenate and sort, which put the same
+   * name in the manifest twice. An OpenAI-compatible provider rejects the whole
+   * request with a bare 400 "Invalid request" for that, so every hop of every task in
+   * such a zone failed with no hint about the cause. The kernel's definition wins:
+   * it is the one whose schema the dispatcher's kernel branch actually implements.
+   */
+  const byName = new Map<string, ToolDefinition>();
+  for (const tool of [...zoneTools, ...kernel]) {
+    byName.set(tool.function.name, tool);
+  }
+  const tools: ToolDefinition[] = [...byName.values()].sort((a, b) =>
     a.function.name < b.function.name ? -1 : a.function.name > b.function.name ? 1 : 0,
   );
 
@@ -286,6 +314,12 @@ export async function runToolLoop(
       tools,
       maxTokens: MAX_TOKENS_PER_HOP,
       quotaContext,
+      /*
+       * The router's own default is 60s, which a reasoning model blows through: one
+       * short answer measured 16s, and a hop carries the whole tool manifest. The
+       * budget comes from config so a slower model does not require a code change.
+       */
+      timeoutMs: LLM_TIMEOUT_MS,
       ...(deps.signal ? { signal: deps.signal } : {}),
     });
 
@@ -321,6 +355,7 @@ export async function runToolLoop(
         routingTag: agent.routing_tag,
         ...(agent.preferred_model_id ? { modelId: agent.preferred_model_id } : {}),
         messages,
+        timeoutMs: LLM_TIMEOUT_MS,
         tools,
         maxTokens: MAX_TOKENS_PER_HOP * 2,
         quotaContext,

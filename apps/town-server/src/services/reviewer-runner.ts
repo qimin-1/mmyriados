@@ -14,6 +14,7 @@
  * Step 4 re-verifying is the point: this module cannot approve anything it did
  * not actually inspect.
  */
+import { cfg } from '@ai-town/shared-types';
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
@@ -281,7 +282,17 @@ export class ReviewerRunner {
       const res = await this.deps.modelRouter.chatCompletion({
         routingTag: 'tier:workhorse',
         messages: [{ role: 'user', content: prompt }],
-        maxTokens: 120,
+        /*
+         * A verdict is one word plus a sentence — but the models this town runs on
+         * think first. With 120 the entire budget went into `reasoning_content`,
+         * `content` came back empty, and every review was scored REJECT: three
+         * retries on a task whose work was actually finished. The budget is for the
+         * reasoning *and* the answer now.
+         */
+        maxTokens: 900,
+        // A reasoning model needs more than the router's 60s default; the verdict is
+        // one word but it thinks first. Config-driven for the same reason.
+        timeoutMs: cfg('gateway.llm_timeout_ms'),
         // Review runs on a timer after the worker settled, so it is the town's
         // own overhead rather than part of anyone's task budget (spec §5.3).
         quotaContext: {
@@ -291,17 +302,46 @@ export class ReviewerRunner {
         },
       });
       const text = (res.message.content ?? '').trim();
+      /*
+       * An empty answer is not a rejection.
+       *
+       * `content` can be empty while the model used its whole budget thinking, and
+       * the old reading turned that into REJECT — punishing the worker for the
+       * reviewer's budget. The fallback below already encodes the honest rule (did
+       * the worker produce anything?), so an empty answer defers to it instead of
+       * inventing a verdict.
+       */
+      if (text.length === 0) {
+        const producedSomething =
+          evidence.includes('summary=') && !evidence.includes('(workers produced no summary)');
+        return {
+          verdict: producedSomething ? 'APPROVE' : 'REJECT',
+          reason: 'reviewer returned no text (budget spent thinking); judged on evidence alone',
+        };
+      }
       const verdict = /APPROVE/i.test(text) && !/REJECT/i.test(text.slice(0, 12))
         ? 'APPROVE'
         : 'REJECT';
-      return { verdict, reason: text.slice(0, 300) || `${verdict} (no explanation)` };
+      return { verdict, reason: text.slice(0, 300) };
     } catch (err) {
-      // Deterministic fallback: accept when the worker produced a summary,
-      // reject when it produced nothing. Never leave the task pending.
-      const producedSomething = evidence.includes('summary=') && !evidence.includes('(workers produced no summary)');
+      /*
+       * Deterministic fallback: accept when the worker produced a summary, reject
+       * when it produced nothing. Never leave the task pending.
+       *
+       * Rate limiting is called out separately because it is the one case where a
+       * rejection is actively wrong: the worker did nothing wrong, the reviewer was
+       * throttled, and a REJECT spends one of three reworks on it. Measured on the
+       * live town — an exhausted TPM pool turned a finished task into three rounds
+       * and a terminal failure.
+       */
+      const raw = err instanceof Error ? err.message : String(err);
+      const throttled = /429|rate.?limit|tpm exhausted|quota_exceeded/i.test(raw);
+      const producedSomething =
+        evidence.includes('summary=') && !evidence.includes('(workers produced no summary)');
       const reason =
-        `reviewer model unavailable (${err instanceof Error ? err.message.slice(0, 80) : 'error'}); ` +
-        `deterministic fallback`;
+        `reviewer model unavailable (${raw.slice(0, 80)}); ` +
+        (throttled ? 'upstream throttled, judged on evidence alone' : 'deterministic fallback');
+      // A throttled reviewer cannot judge, so the worker's own record decides.
       return { verdict: producedSomething ? 'APPROVE' : 'REJECT', reason };
     }
   }
