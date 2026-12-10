@@ -23,6 +23,7 @@ import {
   verifyTelegramSecret,
 } from '../services/im-callback.js';
 import { decideApprovalTx } from '../services/approval-decision.js';
+import { approvalDeps } from '../services/approval-deps.js';
 
 const ChannelKindSchema = z.enum(['FEISHU', 'WECOM', 'DINGTALK', 'TELEGRAM', 'BARK']);
 
@@ -227,20 +228,9 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
     }
 
     const result = await decideApprovalTx({
-      pool: ctx.pool,
+      ...approvalDeps(ctx, `IM:${typed}`),
       approvalId: intent.approvalId,
       decision: intent.kind === 'APPROVE' ? 'APPROVED' : 'REJECTED',
-      decidedBy: `IM:${typed}`,
-      stopZone: (zoneId, reason) => ctx.supervisor.stopZone(zoneId, reason),
-      enqueueDispatch: async ({ taskId, agentId, approvalId }) => {
-        await ctx.eventQueue.enqueueEvent(ctx.pool, {
-          eventType: 'TASK_DISPATCH',
-          targetAgentId: agentId,
-          urgent: true,
-          priority: 100,
-          payload: { taskId, resumedFromApproval: approvalId },
-        });
-      },
     });
 
     return result.ok

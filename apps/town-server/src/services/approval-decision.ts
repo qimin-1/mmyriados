@@ -32,6 +32,22 @@ export interface DecideApprovalInput {
     agentId: string;
     approvalId: string;
   }) => Promise<unknown>;
+  /**
+   * Publishes an already-staged zone package.
+   *
+   * A NEW_ZONE_INSTALL or VAULT_SECRET_REQUIRED approval parks a build whose
+   * package is finished and sitting in `stagedDir`. Resuming that task would run
+   * the foundry round again, call pi again, and raise a second approval for the
+   * same zone -- a loop the operator can never approve their way out of. This
+   * publishes the staged package directly instead.
+   */
+  readonly publishStagedZone?: (input: {
+    readonly zoneId: string;
+    readonly zoneSlug: string;
+    readonly stagedDir: string;
+    readonly title: string;
+    readonly taskId: string;
+  }) => Promise<{ ok: boolean; zoneId?: string; reason?: string }>;
 }
 
 export interface DecideApprovalResult {
@@ -43,6 +59,8 @@ export interface DecideApprovalResult {
     readonly zoneDeleted?: string;
     readonly taskResumed?: string;
     readonly agentDispatched?: string;
+    /** Set when the approval published a parked zone package. */
+    readonly zonePublished?: string;
   };
 }
 
@@ -68,10 +86,57 @@ export async function decideApprovalTx(
     return { ok: false, reason: 'pending approval not found (already decided or unknown)', effects: {} };
   }
 
-  const effects: { zoneDeleted?: string; taskResumed?: string; agentDispatched?: string } = {};
+  const effects: {
+    zoneDeleted?: string;
+    taskResumed?: string;
+    agentDispatched?: string;
+    zonePublished?: string;
+  } = {};
 
   if (input.decision === 'APPROVED') {
     const frozen = (approval['frozen_call_args'] as Record<string, unknown>) ?? {};
+
+    /*
+     * A parked zone build publishes its staged package, then settles the task.
+     *
+     * This runs before the generic resume below and suppresses it: resuming would
+     * re-enter the foundry round, which rebuilds and re-asks for approval. The
+     * package has been ready since the moment the build parked.
+     */
+    const stagedDir = typeof frozen['stagedDir'] === 'string' ? frozen['stagedDir'] : '';
+    const parkedTaskId = approval['task_id'] ? String(approval['task_id']) : '';
+    if (stagedDir && parkedTaskId && input.publishStagedZone) {
+      const zoneId = String(approval['zone_id'] ?? '');
+      const slug = zoneId.startsWith('zone-ext-') ? zoneId.slice('zone-ext-'.length) : '';
+      if (slug) {
+        const published = await input.publishStagedZone({
+          zoneId,
+          zoneSlug: slug,
+          stagedDir,
+          title: String(frozen['displayName'] ?? slug),
+          taskId: parkedTaskId,
+        });
+        if (published.ok) {
+          await input.pool.query(
+            `UPDATE tasks SET status = 'COMPLETED', completed_at = NOW() WHERE task_id = $1`,
+            [parkedTaskId],
+          );
+          await input.pool.query(
+            `UPDATE agents
+                SET lifecycle_state = 'IDLE', active_task_id = NULL,
+                    waiting_for_zone_id = NULL, queued_since = NULL
+              WHERE active_task_id = $1`,
+            [parkedTaskId],
+          );
+          effects.zonePublished = published.zoneId ?? zoneId;
+          effects.taskResumed = parkedTaskId;
+          return { ok: true, approval, effects };
+        }
+        // A refused publish falls through to the resume path, which retries the
+        // build: the operator approved, so the work continues rather than stalling.
+        effects.zonePublished = undefined;
+      }
+    }
 
     if (frozen['action'] === 'DELETE_ZONE' && typeof frozen['zoneId'] === 'string') {
       const zoneId = frozen['zoneId'];

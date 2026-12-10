@@ -31,6 +31,7 @@ function readFrame(zoneId: string): { mime: string; data: string; ageMs: number 
   return { mime: entry.mime, data: entry.data, ageMs: age };
 }
 import { decideApprovalTx } from '../services/approval-decision.js';
+import { approvalDeps } from '../services/approval-deps.js';
 import { readInjectedPlaybooks } from '../services/tool-repo-memory.js';
 
 const DecideApprovalSchema = z.object({
@@ -258,20 +259,9 @@ export function registerOperationsRoutes(
      * Keeping the logic here made a second caller a copy of it.
      */
     const result = await decideApprovalTx({
-      pool: ctx.pool,
+      ...approvalDeps(ctx, request.townUser?.username ?? 'OWNER'),
       approvalId: id,
       decision: parsed.data.decision,
-      decidedBy: request.townUser?.username ?? 'OWNER',
-      stopZone: (zoneId, reason) => ctx.supervisor.stopZone(zoneId, reason),
-      enqueueDispatch: async ({ taskId, agentId, approvalId }) => {
-        await ctx.eventQueue.enqueueEvent(ctx.pool, {
-          eventType: 'TASK_DISPATCH',
-          targetAgentId: agentId,
-          urgent: true,
-          priority: 100,
-          payload: { taskId, resumedFromApproval: approvalId },
-        });
-      },
     });
 
     if (!result.ok) {

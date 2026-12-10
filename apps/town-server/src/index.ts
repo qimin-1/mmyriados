@@ -16,6 +16,7 @@ import { AgentToolDispatcher } from './services/agent-tool-dispatcher.js';
 import { EventDispatcher } from './services/event-dispatcher.js';
 import { bootTelegramFromTown } from './services/telegram-intake.js';
 import { decideApprovalTx } from './services/approval-decision.js';
+import { approvalDeps } from './services/approval-deps.js';
 import { runBootRecovery } from './services/boot-recovery.js';
 import { drainEventBatch } from './services/event-drain.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
@@ -131,6 +132,7 @@ async function main(): Promise<void> {
       zoneId: string;
       displayName: string;
       stagedDir: string;
+      taskId: string;
     }) => {
       const mode = await ctx.configStore
         .getValue('global.autonomy_mode')
@@ -151,15 +153,16 @@ async function main(): Promise<void> {
       // the policy module stays free of statements.
       const res = await pool.query<{ approval_id: string }>(
         `INSERT INTO approval_requests
-           (agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
-         VALUES ($1, $2, $3, $4, $5::jsonb, 'PENDING')
+           (task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'PENDING')
          RETURNING approval_id`,
         [
+          input.taskId,
           decision.request.agentId,
           decision.request.zoneId,
           decision.request.riskCategory,
           decision.request.actionSummary,
-          JSON.stringify(decision.request.frozenCallArgs),
+          JSON.stringify({ ...decision.request.frozenCallArgs, stagedDir: input.stagedDir }),
         ],
       );
       const approvalId = res.rows[0]!.approval_id;
@@ -180,6 +183,7 @@ async function main(): Promise<void> {
       zoneId: string;
       displayName: string;
       stagedDir: string;
+      taskId: string;
     }) => {
       // `node:fs` here is the synchronous API; the manifest is small and this
       // runs once per published zone.
@@ -216,15 +220,16 @@ async function main(): Promise<void> {
 
       const res = await pool.query<{ approval_id: string }>(
         `INSERT INTO approval_requests
-           (agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
-         VALUES ($1, $2, $3, $4, $5::jsonb, 'PENDING')
+           (task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'PENDING')
          RETURNING approval_id`,
         [
+          input.taskId,
           park.request.agentId,
           park.request.zoneId,
           park.request.riskCategory,
           park.request.actionSummary,
-          JSON.stringify(park.request.frozenCallArgs),
+          JSON.stringify({ ...park.request.frozenCallArgs, stagedDir: input.stagedDir }),
         ],
       );
       const approvalId = res.rows[0]!.approval_id;
@@ -750,10 +755,12 @@ async function main(): Promise<void> {
     decideApproval: async (approvalId, approve) =>
       (
         await decideApprovalTx({
-          pool,
+          ...approvalDeps(
+            { pool, supervisor: ctx.supervisor, eventQueue: ctx.eventQueue, foundryOrchestrator },
+            'TELEGRAM',
+          ),
           approvalId,
           decision: approve ? 'APPROVED' : 'REJECTED',
-          decidedBy: 'TELEGRAM',
         })
       ).ok,
     warn: (m) => ctx.wsHub.publishAlert('TOAST_WARNING', { reason: 'Telegram poll: ' + m }),

@@ -60,6 +60,8 @@ export interface FoundryDeps {
     zoneId: string;
     displayName: string;
     stagedDir: string;
+    /** The task that is building this zone, so the approval can resume it. */
+    taskId: string;
   }) => Promise<{ requiresApproval: boolean; approvalId?: string; reason: string }>;
   /**
    * Parks a build whose manifest names secrets the vault does not have
@@ -70,6 +72,8 @@ export interface FoundryDeps {
     zoneId: string;
     displayName: string;
     stagedDir: string;
+    /** The task that is building this zone, so the approval can resume it. */
+    taskId: string;
   }) => Promise<{ requiresOwner: boolean; approvalId?: string; reason: string }>;
 }
 
@@ -216,7 +220,7 @@ export class FoundryOrchestrator {
         );
 
         // ---- 5. publish ------------------------------------------------
-        const published = await this.publishZone(task.zoneSlug, zoneDir, task.title);
+        const published = await this.publishZone(task.zoneSlug, zoneDir, task.title, task.taskId);
         if (!published.ok) {
           // A parked registration is not a failed round: the caller keeps the task
           // waiting on the approval instead of feeding it to the heal ladder.
@@ -291,10 +295,19 @@ export class FoundryOrchestrator {
    * Copies the authored package into data/zones, registers it, and connects it to
    * the causal graph — with a grid slot that cannot collide.
    */
-  private async publishZone(
+  /**
+   * Publishes a staged zone package.
+   *
+   * Public because an approval decided later has to finish what the build started:
+   * the package is already staged, so re-running the whole foundry round would
+   * call pi again and raise a second approval for the same zone. The approval path
+   * calls this directly and skips the rebuild.
+   */
+  async publishZone(
     zoneSlug: string,
     zoneDir: string,
     title: string,
+    taskId: string,
   ): Promise<{ ok: boolean; zoneId?: string; reason?: string; pendingApprovalId?: string }> {
     const zoneId = `zone-ext-${zoneSlug}`;
     const zonesRoot = path.join(this.deps.dataDir, 'zones');
@@ -314,6 +327,7 @@ export class FoundryOrchestrator {
         zoneId,
         displayName: title,
         stagedDir: zoneDir,
+        taskId,
       });
       if (gate.requiresApproval) {
         this.pulse('', `new zone ${zoneId} parked for approval ${gate.approvalId ?? '?'}`);
@@ -339,6 +353,7 @@ export class FoundryOrchestrator {
         zoneId,
         displayName: title,
         stagedDir: zoneDir,
+        taskId,
       });
       if (park.requiresOwner) {
         this.pulse('', `new zone ${zoneId} waits for vault secrets: ${park.reason}`);
