@@ -20,7 +20,9 @@ import { URL as NodeURL } from 'node:url';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
-const URL = process.argv[2] ?? 'http://192.168.0.100:18700/';
+// First argument, or the conventional local dev origin. The gate only ever runs
+// against a town-server the caller started, so a loopback default is enough.
+const URL = process.argv[2] ?? 'http://127.0.0.1:18700/';
 const MODAL_ROUNDS = Number(process.env.M4_MODAL_ROUNDS ?? 12);
 
 /** Buildings whose modal the gate opens; ids match the zone inspect targets. */

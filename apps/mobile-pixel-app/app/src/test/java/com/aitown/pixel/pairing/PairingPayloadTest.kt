@@ -16,10 +16,11 @@ class PairingPayloadTest {
 
     @Test
     fun `reads the payload the console renders`() {
-        val result = parsePairingPayload("http://192.168.0.100:18700/pair?code=4FB5A453&device=HOME_ASSISTANT")
+        // 192.0.2.0/24 is the RFC 5737 documentation range, so no real host is named.
+        val result = parsePairingPayload("http://192.0.2.10:18700/pair?code=4FB5A453&device=HOME_ASSISTANT")
         assertTrue(result is ScanResult.Payload)
         val payload = result as ScanResult.Payload
-        assertEquals("http://192.168.0.100:18700", payload.serverUrl)
+        assertEquals("http://192.0.2.10:18700", payload.serverUrl)
         assertEquals("4FB5A453", payload.pairingCode)
     }
 
@@ -32,14 +33,14 @@ class PairingPayloadTest {
 
     @Test
     fun `refuses a non-http scheme instead of guessing`() {
-        val result = parsePairingPayload("ftp://192.168.0.100/pair?code=ABCD1234")
+        val result = parsePairingPayload("ftp://192.0.2.10/pair?code=ABCD1234")
         assertTrue(result is ScanResult.Failed)
         assertTrue((result as ScanResult.Failed).reason.contains("http"))
     }
 
     @Test
     fun `refuses a payload with no code`() {
-        val result = parsePairingPayload("http://192.168.0.100:18700/pair?device=ANDROID_PIXEL_APP")
+        val result = parsePairingPayload("http://192.0.2.10:18700/pair?device=ANDROID_PIXEL_APP")
         assertTrue(result is ScanResult.Failed)
     }
 
