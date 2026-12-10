@@ -280,7 +280,7 @@ export class TownWebSocketHub {
       this.ctx.pool.query(
         `SELECT agent_id, display_name, role, home_zone_id, current_zone_id,
                 pinned_zone_id, waiting_for_zone_id, wait_priority, lifecycle_state, active_task_id
-         FROM agents ORDER BY agent_id`,
+         FROM agents WHERE archived_at IS NULL ORDER BY agent_id`,
       ),
       this.ctx.pool.query(
         `SELECT lease_id, zone_id, agent_id, plane, lease_mode, expires_at

@@ -48,7 +48,10 @@ export function registerAgentsChatRoutes(
   ctx: TownServerContext,
 ): void {
   app.get('/api/agents', async () => {
-    const res = await ctx.pool.query(`SELECT * FROM agents ORDER BY created_at ASC, agent_id ASC`);
+    // Archived tide clones stay in the table for history; they are not staff.
+    const res = await ctx.pool.query(
+      `SELECT * FROM agents WHERE archived_at IS NULL ORDER BY created_at ASC, agent_id ASC`,
+    );
     return { agents: res.rows };
   });
 

@@ -175,6 +175,7 @@ export function registerWorldRoutes(app: FastifyInstance, ctx: TownServerContext
       ctx.pool.query(
         `SELECT agent_id, display_name, role, current_zone_id, lifecycle_state
          FROM agents
+         WHERE archived_at IS NULL
          ORDER BY agent_id`,
       ),
       /*

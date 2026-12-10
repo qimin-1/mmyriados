@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -7,26 +7,51 @@ import type {
   CodingStreamEvent,
 } from '@ai-town/shared-types';
 import { buildCleanSubprocessEnv } from './clean-env.js';
+import { spawnPi } from './pi-spawn.js';
+import { killProcessTree } from './process-tree.js';
 
 export interface PiModelsJsonConfig {
   readonly providers: {
     readonly 'town-proxy': {
       readonly baseUrl: string;
       readonly api: 'openai-completions';
-      readonly apiKey: '$TOWN_PROXY_TOKEN';
-      readonly models: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+      readonly apiKey: string;
+      readonly models: ReadonlyArray<{
+        readonly id: string;
+        readonly name: string;
+        readonly contextWindow: number;
+        readonly maxTokens: number;
+      }>;
     };
   };
 }
 
-export function buildPiModelsJson(proxyBaseUrl: string, modelName: string): PiModelsJsonConfig {
+/** Name of the environment variable that carries the short-lived proxy token. */
+export const PROXY_TOKEN_ENV = 'TOWN_PROXY_TOKEN';
+
+export function buildPiModelsJson(
+  proxyBaseUrl: string,
+  modelName: string,
+  limits: { readonly contextWindow?: number; readonly maxTokens?: number } = {},
+): PiModelsJsonConfig {
   return {
     providers: {
       'town-proxy': {
         baseUrl: proxyBaseUrl,
         api: 'openai-completions',
-        apiKey: '$TOWN_PROXY_TOKEN',
-        models: [{ id: modelName, name: modelName }],
+        // pi's `$VAR` interpolation: this names the variable, the file holds no key.
+        apiKey: '$' + PROXY_TOKEN_ENV,
+        models: [
+          {
+            // pi validates the entry against `--model`; `contextWindow` and
+            // `maxTokens` are required or it falls back to a catalogue that does
+            // not know the town's model ids (addendum patch 5).
+            id: modelName,
+            name: modelName,
+            contextWindow: limits.contextWindow ?? 128_000,
+            maxTokens: limits.maxTokens ?? 8192,
+          },
+        ],
       },
     },
   };
@@ -89,6 +114,11 @@ export class PiRpcCodingDriver implements CodingDriverPort {
   private readonly listeners = new Set<(event: CodingStreamEvent) => void>();
 
   constructor(options: PiRpcDriverOptions = {}) {
+    /*
+     * The value is kept as configured. `spawnPi` resolves it to a JavaScript
+     * entry, so a bare name never reaches npm's `.cmd` shim on Windows, and a
+     * driver built with an absolute shim path (a test fixture) still works.
+     */
     this.piBin = options.piBin ?? 'pi';
     this.zoneRuntimeDir = options.zoneRuntimeDir;
     this.dataBinDir = options.dataBinDir;
@@ -128,12 +158,11 @@ export class PiRpcCodingDriver implements CodingDriverPort {
       },
     });
 
-    const args = ['--mode', 'rpc', '--provider', 'town-proxy', '--model', config.modelName];
-    const child = spawn(this.piBin, args, {
-      shell: false,
+    const child = spawnPi({
+      piBin: this.piBin,
+      modelName: config.modelName,
       cwd: path.resolve(config.workdir),
       env: cleanEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
     });
 
     this.agentDir = agentDir;
@@ -222,30 +251,13 @@ export class PiRpcCodingDriver implements CodingDriverPort {
       // ignore write error during abort
     }
 
-    await new Promise<void>((resolve) => {
-      if (child.exitCode !== null || child.killed) {
-        resolve();
-        return;
-      }
-      const timer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 1500);
-      child.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
+    /*
+     * Take the tree, not just the parent: pi starts its own tools, and a
+     * surviving grandchild keeps the working directory and any lock it holds.
+     * `killProcessTree` signals the group on POSIX and runs `taskkill /T /F` on
+     * Windows, so an aborted round cannot leave a process behind on either.
+     */
+    await killProcessTree(child, { graceMs: 1500 });
     this.child = null;
   }
 

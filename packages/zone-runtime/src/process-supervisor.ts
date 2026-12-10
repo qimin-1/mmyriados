@@ -5,6 +5,7 @@ import {
   cfg,
 } from '@ai-town/shared-types';
 import { buildCleanSubprocessEnv, type BuildCleanSubprocessEnvOptions } from './clean-env.js';
+import { killProcessTree } from './process-tree.js';
 import {
   allocateEphemeralLoopbackPort,
   buildBwrapArgs,
@@ -344,30 +345,15 @@ export class ProcessSupervisor {
     this.clearIdleTimer(entry);
     this.zones.delete(zoneId);
 
-    await new Promise<void>((resolve) => {
-      if (entry.child.exitCode !== null || entry.child.killed) {
-        resolve();
-        return;
-      }
-      const forceTimer = setTimeout(() => {
-        try {
-          entry.child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 2000);
-      entry.child.once('exit', () => {
-        clearTimeout(forceTimer);
-        resolve();
-      });
-      try {
-        entry.child.kill('SIGTERM');
-      } catch {
-        clearTimeout(forceTimer);
-        resolve();
-      }
-    });
+    /*
+     * Signal the whole tree, not just the parent.
+     *
+     * A zone adapter is typically a shell that started an interpreter; killing
+     * only the shell leaves the interpreter holding the port and the file locks,
+     * and the next start fails with EADDRINUSE that nothing explains.
+     * `killProcessTree` takes the group on POSIX and `taskkill /T /F` on Windows.
+     */
+    await killProcessTree(entry.child, { graceMs: 3000 });
 
     this.onZoneSlept?.(zoneId, reason);
   }

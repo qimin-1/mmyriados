@@ -378,7 +378,16 @@ export class FoundryOrchestrator {
       .readFile(path.join(target, 'zone.ui.schema.json'), 'utf8')
       .catch(() => '{}');
 
-    await upsertZone(this.deps.pool, {
+    /*
+     * Register the zone, retrying on a grid collision.
+     *
+     * `zones(grid_x, grid_z)` is unique so two buildings can never share a cell.
+     * The allocator reads occupied slots first, but between that read and this
+     * write another build can claim the same cell — the insert then fails with
+     * 23505. Retrying with the next free slot is the difference between "the
+     * avenue was briefly contended" and "the whole build is lost".
+     */
+    const zoneInput = {
       zoneId,
       displayName:
         typeof manifest['display_name'] === 'string' ? manifest['display_name'] : title,
@@ -394,12 +403,39 @@ export class FoundryOrchestrator {
           ? manifest['lifecycle_mode']
           : 'WARM_STANDBY',
       runtimeStatus: 'ONLINE',
-      maxActionSlots: typeof manifest['max_action_slots'] === 'number' ? manifest['max_action_slots'] : 2,
+      maxActionSlots:
+        typeof manifest['max_action_slots'] === 'number' ? manifest['max_action_slots'] : 2,
       gridX: slot.x,
       gridZ: slot.z,
       manifestJson: manifestRaw,
       uiSchemaJson: uiRaw,
-    });
+    };
+
+    let placed = false;
+    let attemptX = slot.x;
+    let attemptZ = slot.z;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        await upsertZone(this.deps.pool, { ...zoneInput, gridX: attemptX, gridZ: attemptZ });
+        placed = true;
+        break;
+      } catch (err) {
+        const code = (err as { code?: unknown }).code;
+        if (code !== '23505') throw err;
+        // Re-read occupancy: someone else took the cell after our first read.
+        const fresh = await listOccupiedSlots(this.deps.pool);
+        const next = allocateSlot(zoneId, fresh);
+        if (!next) {
+          return { ok: false, reason: 'south avenue is full; no free grid slot for a new zone' };
+        }
+        attemptX = next.x;
+        attemptZ = next.z;
+        this.pulse('', `grid cell taken, retrying at (${String(attemptX)},${String(attemptZ)})`);
+      }
+    }
+    if (!placed) {
+      return { ok: false, reason: 'could not place the zone after 40 grid retries' };
+    }
 
     // Register in the causal graph so the new zone is reachable from the foundry.
     // These two were `catch(() => undefined)`, which hid a column-name bug for as

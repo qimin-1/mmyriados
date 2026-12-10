@@ -217,27 +217,49 @@ export class TidalCloneService {
     ]);
     await client.query(`DELETE FROM agent_schedules WHERE target_agent_id = $1`, [cloneAgentId]);
 
-    const delRes = await client.query(
-      `DELETE FROM agents WHERE agent_id = $1 AND is_ephemeral_clone = TRUE`,
+    /*
+     * Soft-archive the clone; never delete the row.
+     *
+     * `zone_leases.agent_id`, `tasks.assigned_agent_id` and
+     * `campaign_blackboards.author_agent_id` reference `agents(agent_id)` with
+     * the default NO ACTION, so `DELETE FROM agents` raises 23503 as soon as any
+     * lease or task still points here. Worse, `agent_activation_logs.agent_id`
+     * is ON DELETE CASCADE, so a delete that did succeed would silently erase
+     * the clone's token spend and activation history — exactly the numbers the
+     * war report reconciles against.
+     *
+     * The row therefore stays and `archived_at` marks it retired; the roster,
+     * the 3D scene and the pixel app all filter on that column.
+     */
+    const archived = await client.query(
+      `UPDATE agents
+          SET lifecycle_state     = 'IDLE',
+              active_task_id      = NULL,
+              pinned_zone_id      = NULL,
+              waiting_for_zone_id = NULL,
+              queued_since        = NULL,
+              archived_at         = NOW()
+        WHERE agent_id = $1 AND is_ephemeral_clone = TRUE AND archived_at IS NULL`,
       [cloneAgentId],
     );
-    return (delRes.rowCount ?? 0) > 0;
+    return (archived.rowCount ?? 0) > 0;
   }
 
   async listActiveClones(
     client: PgQueryable,
     templateAgentId?: string,
   ): Promise<TidalCloneRecord[]> {
+    // Archived clones stay in the table for history; they are not active.
     const res = templateAgentId
       ? await client.query<AgentTemplateRow>(
           `SELECT * FROM agents
-           WHERE is_ephemeral_clone = TRUE AND parent_template_agent_id = $1
+           WHERE is_ephemeral_clone = TRUE AND archived_at IS NULL AND parent_template_agent_id = $1
            ORDER BY created_at ASC`,
           [templateAgentId],
         )
       : await client.query<AgentTemplateRow>(
           `SELECT * FROM agents
-           WHERE is_ephemeral_clone = TRUE
+           WHERE is_ephemeral_clone = TRUE AND archived_at IS NULL
            ORDER BY created_at ASC`,
         );
     return res.rows.map(mapCloneRow);
