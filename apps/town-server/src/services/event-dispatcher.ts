@@ -21,6 +21,16 @@ export interface QueuedEvent {
   readonly eventType: string;
   readonly targetAgentId?: string | null;
   readonly payload: Payload;
+  /**
+   * Chain identity, carried through derived events.
+   *
+   * The queue has always stored these two columns and the breaker has always read
+   * hop_depth, but no caller passed them, so every event was depth 0 with its own
+   * correlation id and max_hop_depth 8 could never trip. Measured on the live
+   * database: 1830 events, all depth 0, all distinct correlations.
+   */
+  readonly correlationId?: string;
+  readonly hopDepth?: number;
 }
 
 export interface DispatcherDeps {
@@ -107,6 +117,22 @@ export class EventDispatcher {
     }
   }
 
+
+  /**
+   * The chain fields a derived event must inherit.
+   *
+   * Every derivation goes one hop further along the same chain: the correlation id
+   * is preserved and the depth increments. Passing these is what makes the
+   * `max_hop_depth` breaker real — an event that keeps spawning events eventually
+   * dies as a DEAD_LETTER instead of running forever.
+   */
+  private chainOf(event: QueuedEvent): { correlationId?: string; hopDepth: number } {
+    return {
+      ...(event.correlationId ? { correlationId: event.correlationId } : {}),
+      hopDepth: (event.hopDepth ?? 0) + 1,
+    };
+  }
+
   private async route(event: QueuedEvent): Promise<string> {
     switch (event.eventType) {
       case 'TASK_DISPATCH':
@@ -162,6 +188,7 @@ export class EventDispatcher {
       eventType: 'TASK_DISPATCH',
       targetAgentId: agentId,
       priority: 100,
+      ...this.chainOf(event),
       payload: { taskId, fromQuotaRestore: true },
     });
     return `resumed task ${taskId}`;
@@ -207,6 +234,7 @@ export class EventDispatcher {
         await this.deps.eventQueue.enqueueEvent(this.deps.pool, {
           eventType: 'TASK_DISPATCH',
           priority: 80,
+          ...this.chainOf(event),
           payload: { taskId, fromL2Restart: true },
         });
       }
@@ -287,6 +315,7 @@ export class EventDispatcher {
         eventType: 'TASK_DISPATCH',
         priority: 100,
         ...(agentId ? { targetAgentId: agentId } : {}),
+        ...this.chainOf(event),
         payload: { taskId, fromAsyncJob: true, jobId, exitCode: event.payload['exitCode'] },
       });
       return `resumed ${taskId} after async job ${jobId}`;
