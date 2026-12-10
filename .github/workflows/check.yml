@@ -1,0 +1,67 @@
+name: check
+
+# Fork-safe by construction: no repository secrets are referenced, and the only
+# credential is a throwaway PostgreSQL password created for this job. A pull
+# request from a stranger's fork runs exactly what a maintainer's does.
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        # pgvector ships the `vector` extension, and `halfvec` needs 0.7+. The
+        # migrations create pg_trgm and uuid-ossp themselves.
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ai_town
+          POSTGRES_PASSWORD: ci_only_password
+          POSTGRES_DB: ai_town_os_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ai_town -d ai_town_os_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # A disposable database for this run; nothing here is a real credential.
+      TEST_DATABASE_URL: postgresql://ai_town:ci_only_password@127.0.0.1:5432/ai_town_os_test
+      DATABASE_URL: postgresql://ai_town:ci_only_password@127.0.0.1:5432/ai_town_os_test
+      NODE_ENV: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
