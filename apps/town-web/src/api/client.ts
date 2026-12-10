@@ -19,10 +19,12 @@ import type {
 import type { WeatherReport } from '../world/worldTypes';
 import { requestJson } from './request';
 import { promptApi } from './prompt-api';
+import { vaultApi } from './vault-api';
 
 export { ApiError, requestJson } from './request';
 
 export const townApi = {
+  ...vaultApi,
   health: () => requestJson<{ ok: boolean }>('/api/health'),
 
   /**
@@ -422,30 +424,6 @@ export const townApi = {
     requestJson<{ ok: boolean }>('/api/quota/topup', {
       method: 'POST',
       body: JSON.stringify({ scopeType: body.scopeType, scopeId: body.scopeId, topupTokens: body.tokens }),
-    }),
-
-  getVaultSecrets: async () => {
-    const res = await requestJson<{
-      secrets: Array<{ secretAlias: string; displayName: string; secretCategory: string; rotatedAt?: string }>;
-    }>('/api/vault/secrets');
-    return {
-      secrets: res.secrets.map((s) => ({
-        secret_alias: s.secretAlias,
-        category: s.secretCategory,
-        updated_at: String(s.rotatedAt ?? ''),
-      })),
-    };
-  },
-  upsertVaultSecret: (body: { secret_alias: string; category: string; plaintext_value: string }) =>
-    requestJson<{ ok: boolean }>('/api/vault/secrets', {
-      method: 'POST',
-      body: JSON.stringify({
-        secretAlias: body.secret_alias,
-        displayName: body.secret_alias,
-        secretCategory: body.category,
-        allowedZoneIds: ['zone.vault'],
-        plaintextValue: body.plaintext_value,
-      }),
     }),
 
   getApprovals: () => requestJson<{ approvals: ApprovalRecord[] }>('/api/approvals'),

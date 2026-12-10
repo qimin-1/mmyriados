@@ -330,6 +330,20 @@ export function VaultReactorView() {
     }
   };
 
+  const handleReset = async (scopeType: string, scopeId: string) => {
+    try {
+      await townApi.resetQuota({ scopeType, scopeId });
+      await loadData();
+      addToast({ title: '水表已清零', message: scopeId, level: 'info' });
+    } catch (err) {
+      addToast({
+        title: '清零失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
+    }
+  };
+
   return (
     <div className="space-y-4 text-xs">
       {/* 4-Color Liquid Energy Reactor Pillars */}
@@ -341,32 +355,7 @@ export function VaultReactorView() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
           {(quotaLedgers.length > 0
             ? quotaLedgers
-            : [
-                {
-                  ledger_date: 'TODAY',
-                  scope_type: 'MAYOR_RESERVE_POOL' as const,
-                  scope_id: 'MAYOR_RESERVE',
-                  virtual_limit_tokens: 1_000_000,
-                  consumed_tokens: 185_000,
-                  prompt_tokens_sum: 120_000,
-                  thinking_tokens_sum: 40_000,
-                  output_tokens_sum: 25_000,
-                  threshold_state: 'GREEN' as const,
-                  manual_topup_tokens: 0,
-                },
-                {
-                  ledger_date: 'TODAY',
-                  scope_type: 'SYSTEM_OVERHEAD' as const,
-                  scope_id: 'SYSTEM_OVERHEAD',
-                  virtual_limit_tokens: 1_000_000,
-                  consumed_tokens: 92_000,
-                  prompt_tokens_sum: 70_000,
-                  thinking_tokens_sum: 12_000,
-                  output_tokens_sum: 10_000,
-                  threshold_state: 'GREEN' as const,
-                  manual_topup_tokens: 0,
-                },
-              ]
+            : []
           ).map((ledger) => {
             const st = THRESHOLD_STYLES[ledger.threshold_state] ?? THRESHOLD_STYLES.GREEN!;
             const pct = Math.min(
@@ -392,6 +381,13 @@ export function VaultReactorView() {
                     className="text-amber-300 hover:underline cursor-pointer"
                   >
                     +500K 加额
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleReset(ledger.scope_type, ledger.scope_id)}
+                    className="text-rose-300 hover:underline cursor-pointer"
+                  >
+                    清零
                   </button>
                 </div>
               </div>

@@ -204,7 +204,53 @@ const ROLE_COLORS: Record<string, string> = {
  */
 const AVATAR = 70;
 
-function AgentAvatar({ agent, position, pulse, pulseMode, tabVisible, onSelect }: AgentAvatarProps) {
+/**
+ * The state badge an agent wears, if any (spec 2.1 / 4.2 / 8.3 #8).
+ *
+ * Every one of these states was previously indistinguishable from IDLE in the scene:
+ * a worker waiting behind a full slot, one parked on async work, one stopped by budget,
+ * one waiting for approval, and one awaiting verification all stood there looking the
+ * same. The badge is the whole difference between "the town is idle" and "the town is
+ * blocked on you".
+ */
+function stateBadge(
+  agent: { lifecycle_state?: string; waiting_for_zone_id?: string | null; queued_since?: string | null },
+  queuePosition: number | undefined,
+): { label: string; tone: string } | null {
+  switch (agent.lifecycle_state) {
+    case 'SUSPENDED_QUOTA':
+      return { label: '⏸ 配额暂停', tone: 'border-amber-400/60 bg-amber-950/85 text-amber-200' };
+    case 'SUSPENDED_APPROVAL':
+      return { label: '🖊 待批示', tone: 'border-rose-400/60 bg-rose-950/85 text-rose-200' };
+    case 'SUSPENDED_HUMAN_ASSIST':
+      return { label: '🆘 待人工', tone: 'border-amber-300/70 bg-amber-900/85 text-amber-100' };
+    case 'WAITING_ASYNC':
+      return { label: '⏳ 后台作业', tone: 'border-violet-400/60 bg-violet-950/85 text-violet-200' };
+    case 'VERIFY_PENDING':
+      return { label: '🟢 待验货', tone: 'border-emerald-400/60 bg-emerald-950/85 text-emerald-200' };
+    case 'DISPATCHED':
+      // Queued at a door: the position is the useful number, not the state name.
+      if (agent.waiting_for_zone_id) {
+        return {
+          label: queuePosition !== undefined ? `⏸ 排队 #${String(queuePosition)}` : '⏸ 排队',
+          tone: 'border-sky-400/60 bg-sky-950/85 text-sky-200',
+        };
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
+function AgentAvatar({
+  agent,
+  position,
+  pulse,
+  pulseMode,
+  tabVisible,
+  onSelect,
+  queuePosition,
+}: AgentAvatarProps & { queuePosition?: number }) {
   const ringRef = useRef<THREE.Mesh>(null);
   const bodyRef = useRef<THREE.Group>(null);
   const rootRef = useRef<THREE.Group>(null);
@@ -320,12 +366,23 @@ function AgentAvatar({ agent, position, pulse, pulseMode, tabVisible, onSelect }
         </mesh>
       </group>
 
-      {(hovered || isActive) && (
+      {(hovered || isActive || stateBadge(agent, queuePosition) !== null) && (
         <Html position={[0, 1.75, 0]} center distanceFactor={4200} zIndexRange={[20, 0]}>
           <div className="flex flex-col items-center gap-0.5 pointer-events-none">
             <span className="px-1.5 py-0.5 rounded bg-white/92 border border-slate-300 text-[10px] on-accent whitespace-nowrap shadow-sm">
               {agent.display_name}
             </span>
+            {(() => {
+              const badge = stateBadge(agent, queuePosition);
+              if (!badge) return null;
+              return (
+                <span
+                  className={`px-1.5 py-0.5 rounded border text-[9px] whitespace-nowrap ${badge.tone}`}
+                >
+                  {badge.label}
+                </span>
+              );
+            })()}
             {isActive && pulse?.stageText && pulseMode === 'full' && (
               <span className="px-1.5 py-0.5 rounded bg-cyan-950/90 border border-cyan-400/50 text-[9px] text-cyan-200 whitespace-nowrap">
                 ⚡ {pulse.stageText} {pulse.rateTps > 0 ? `(${pulse.rateTps.toFixed(1)} t/s)` : ''}
@@ -647,6 +704,21 @@ export function TownActors3D({
           pulseMode={pulseMode}
           tabVisible={tabVisible}
           onSelect={onSelectAgent}
+          /*
+           * The door position comes from the same list the gateway orders by: earlier
+           * `queued_since` means a lower number. `#N` is what tells the owner whether
+           * a stalled zone is about to unblock or whether nobody has moved for an hour.
+           */
+          queuePosition={
+            agent.waiting_for_zone_id
+              ? agentPlacements
+                  .filter((p2) => p2.agent.waiting_for_zone_id === agent.waiting_for_zone_id)
+                  .sort((a, b) =>
+                    String(a.agent.queued_since ?? '').localeCompare(String(b.agent.queued_since ?? '')),
+                  )
+                  .findIndex((p2) => p2.agent.agent_id === agent.agent_id) + 1
+              : undefined
+          }
         />
       ))}
 

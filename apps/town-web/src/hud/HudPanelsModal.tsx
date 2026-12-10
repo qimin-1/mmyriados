@@ -273,6 +273,14 @@ function SettingsPanel() {
   const [timezone, setTimezone] = useState(String(configs['global.owner_timezone'] ?? 'Asia/Shanghai'));
   const [secrets, setSecrets] = useState<Array<{ secret_alias: string; category: string; updated_at: string }>>([]);
   const [secretAlias, setSecretAlias] = useState('');
+  /*
+   * Which zones may use the secret being added.
+   *
+   * The server has enforced a per-secret zone allow-list all along; the form had no
+   * way to set it, so every secret landed with the single default `zone.vault` and a
+   * zone that needed its own credential could never be authorised.
+   */
+  const [secretZoneIds, setSecretZoneIds] = useState<string[]>(['zone.vault']);
   const [secretValue, setSecretValue] = useState('');
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [passphrase, setPassphrase] = useState('');
@@ -300,6 +308,7 @@ function SettingsPanel() {
         secret_alias: secretAlias.trim(),
         category: 'CUSTOM_SECRET',
         plaintext_value: secretValue.trim(),
+        allowed_zone_ids: secretZoneIds,
       });
       setSecretAlias('');
       setSecretValue('');
@@ -308,6 +317,21 @@ function SettingsPanel() {
       addToast({ title: '密文已入 Vault', message: '前端不保留明文，仅记录别名索引', level: 'info' });
     } catch (err) {
       addToast({ title: '写入 Vault 失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
+    }
+  };
+
+  const handleDeleteSecret = async (alias: string) => {
+    try {
+      await townApi.deleteVaultSecret(alias);
+      const r = await townApi.getVaultSecrets();
+      setSecrets(r.secrets);
+      addToast({ title: '已删除', message: `VAULT:${alias}`, level: 'info' });
+    } catch (err) {
+      addToast({
+        title: '删除失败',
+        message: err instanceof Error ? err.message : '失败',
+        level: 'error',
+      });
     }
   };
 
@@ -396,10 +420,48 @@ function SettingsPanel() {
             加密存入 Vault
           </button>
         </div>
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          <span className="text-[11px] text-slate-500">授权区域</span>
+          {['zone.vault', 'zone.foundry', 'zone.citadel', 'zone.depot', 'zone.perception'].map(
+            (zid) => {
+              const on = secretZoneIds.includes(zid);
+              return (
+                <button
+                  key={zid}
+                  type="button"
+                  onClick={() =>
+                    setSecretZoneIds((prev) =>
+                      prev.includes(zid) ? prev.filter((z) => z !== zid) : [...prev, zid],
+                    )
+                  }
+                  className={
+                    'rounded-lg border px-2 py-0.5 font-mono text-[11px] cursor-pointer ' +
+                    (on
+                      ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                      : 'border-slate-700 bg-slate-950 text-slate-500')
+                  }
+                >
+                  {zid}
+                </button>
+              );
+            },
+          )}
+        </div>
         <div className="flex flex-wrap gap-1.5 pt-1">
           {secrets.map((s) => (
-            <span key={s.secret_alias} className="px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-700 font-mono text-amber-300">
+            <span
+              key={s.secret_alias}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-700 font-mono text-amber-300"
+            >
               VAULT:{s.secret_alias}
+              <button
+                type="button"
+                onClick={() => void handleDeleteSecret(s.secret_alias)}
+                title="删除"
+                className="text-slate-500 hover:text-rose-300 cursor-pointer"
+              >
+                ×
+              </button>
             </span>
           ))}
         </div>

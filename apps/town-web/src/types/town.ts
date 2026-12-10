@@ -85,6 +85,16 @@ export interface TownAgent {
   current_zone_id: string;
   pinned_zone_id?: string | null;
   waiting_for_zone_id?: string | null;
+  /**
+   * When the agent joined its current door queue.
+   *
+   * Ordered with `wait_priority` by the gateway; the scene uses it to number the
+   * queue badge, which is what tells the owner whether a stalled zone is about to
+   * unblock.
+   */
+  queued_since?: string | null;
+  /** Priority the queue orders by; higher goes first among equal wait times. */
+  wait_priority?: number | null;
   lifecycle_state: AgentLifecycleState;
   active_task_id?: string | null;
   routing_tag: string;

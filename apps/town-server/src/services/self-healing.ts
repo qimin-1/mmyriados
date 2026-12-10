@@ -137,26 +137,47 @@ export class SelfHealingService {
     }
 
     /*
-     * L2: restart the zone and clear this task's workspace.
+     * L2 + L3 are one decision, not two.
+     *
+     * The restart and the foundry repair only make sense while reworks remain: a
+     * task that has exhausted them goes to L4 and must not touch its zone again.
+     * The previous shape emitted the L2 restart *before* the rework test, and the
+     * dispatcher revives whatever `HEAL_L2_RESTART` names, so a task already
+     * isolated by L4 was put back to QUEUED and ran forever — measured on the live
+     * database as 116 restarts of one foundry task inside ten minutes.
      *
      * The workspace is cleared first because a poisoned temp directory survives a
      * restart: the new process reads the same half-written files and fails the
      * same way, which reads as "the restart did nothing".
      */
-    await this.clearTaskWorkspace(task.target_zone_id, taskId);
-    await this.deps.pool.query(
-      `INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
-       VALUES ('ZONE_JOB_FINISHED', $1, 70, $2::jsonb)`,
-      [
-        task.assigned_agent_id,
-        JSON.stringify({ kind: 'HEAL_L2_RESTART', taskId, zoneId: task.target_zone_id }),
-      ],
-    );
-
-    // L3: foundry writes a micro-fix, while reworks remain. This branch returns;
-    // control does not fall through to L4 in the same call.
     if (task.rework_count < maxReworks) {
+      await this.clearTaskWorkspace(task.target_zone_id, taskId);
+      await this.deps.pool.query(
+        `INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
+         VALUES ('ZONE_JOB_FINISHED', $1, 70, $2::jsonb)`,
+        [
+          task.assigned_agent_id,
+          JSON.stringify({
+            kind: 'HEAL_L2_RESTART',
+            taskId,
+            zoneId: task.target_zone_id,
+          }),
+        ],
+      );
+
+      // L3: foundry writes a micro-fix, while reworks remain. This branch returns;
+      // control does not fall through to L4 in the same call.
+      //
+      // The counter is advanced here, by this statement, because nothing else does:
+      // `createFoundryRepair` inserts a child task and `reviewer-runner` only counts
+      // *rejections*. Without this the guard was `0 < 3` forever and every failure
+      // produced another repair task — measured on the live database as 107
+      // `Heal repair for:` children under one parent.
       const rework = await this.createFoundryRepair(taskId, task);
+      await this.deps.pool.query(
+        `UPDATE tasks SET rework_count = rework_count + 1 WHERE task_id = $1`,
+        [taskId],
+      );
       return {
         taskId,
         level: 'L3_FOUNDRY_FIX',
@@ -244,14 +265,21 @@ export class SelfHealingService {
    * The repair is a normal task in `zone.foundry` with the failed task as its
    * parent, so it inherits the same review and settlement path as any other work
    * instead of being a special case the dispatcher has to know about.
+   *
+   * The worker and reviewer are named explicitly. A repair used to be inserted
+   * with no `assigned_agent_id`, so `runTask` could only report "task has no
+   * assigned agent", which healed into another unassigned repair — measured on the
+   * live database as 64 repairs, every one of them unassigned.
    */
   private async createFoundryRepair(taskId: string, task: FailedTaskRow): Promise<boolean> {
     try {
       const inserted = await this.deps.pool.query<{ task_id: string }>(
         `INSERT INTO tasks (
-           parent_task_id, target_zone_id, title, objective_spec, priority, status, virtual_token_limit
+           parent_task_id, target_zone_id, assigned_agent_id, reviewer_agent_id,
+           title, objective_spec, priority, status, virtual_token_limit
          ) VALUES (
-           $1, 'zone.foundry', $2, $3::jsonb, 80, 'QUEUED', 200000
+           $1, 'zone.foundry', 'foundry-architect', 'mayor',
+           $2, $3::jsonb, 80, 'QUEUED', 200000
          ) RETURNING task_id`,
         [
           taskId,

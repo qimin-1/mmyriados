@@ -30,6 +30,34 @@ const MAX_STEPS = 8;
 // recovery found nothing, and every step burned until the ceiling.
 const MAX_TOKENS_PER_HOP = 4096;
 
+/**
+ * Where an orb starts and where it lands, by type.
+ *
+ * Every orb used to pass `task.target_zone_id` as both ends, so the bezier the
+ * renderer builds had zero length and every ball bobbed in place instead of crossing
+ * the town. Spec 8.1 defines each colour's route.
+ */
+function orbRoute(orbType: string, targetZoneId: string): { from: string; to: string } {
+  switch (orbType) {
+    case 'PLAYBOOK':
+      // Teaching: library out to whoever needs the lesson.
+      return { from: 'zone.library', to: targetZoneId };
+    case 'DEPOT':
+      // Logistics: the task's zone hands its artifact to the depot.
+      return { from: targetZoneId, to: 'zone.depot' };
+    case 'INSPECTION':
+      // Review: the citadel sends its inspector out to the work under review.
+      return { from: 'zone.citadel', to: targetZoneId };
+    case 'PERCEPTION':
+      // Sensors report inward.
+      return { from: 'zone.perception', to: 'zone.citadel' };
+    case 'TOOL_CALL':
+    default:
+      // Local execution stays inside the zone; the pulse still marks the call.
+      return { from: targetZoneId, to: targetZoneId };
+  }
+}
+
 export interface LoopOutcome {
   readonly replyText: string;
   readonly tokensUsed: number;
@@ -343,10 +371,11 @@ export async function runToolLoop(
 
       // Orb only for real execution: an errored or no-op tool reports none.
       if (outcome.orbType) {
+        const route = orbRoute(outcome.orbType, task.target_zone_id);
         deps.publishVisual('ENERGY_ORB_FIRED', {
           orbType: outcome.orbType,
-          fromZoneId: task.target_zone_id,
-          toZoneId: task.target_zone_id,
+          fromZoneId: route.from,
+          toZoneId: route.to,
           label: call.function.name,
         });
       }

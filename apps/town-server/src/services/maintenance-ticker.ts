@@ -79,6 +79,14 @@ export interface MaintenanceTickerDeps {
    * until the owner noticed it.
    */
   resumeQuotaOnDayRoll?: () => Promise<number>;
+  /**
+   * Re-dispatches tasks parked because no CHAT model was routable.
+   *
+   * An endpoint comes back without anyone touching `/api/models` — a cooldown
+   * expires, an upstream recovers — so "can the town work again" is a question
+   * only a clock-driven caller asks.
+   */
+  resumeModelParked?: () => Promise<number>;
 }
 
 interface DigestWindow {
@@ -161,6 +169,7 @@ export class MaintenanceTicker {
       await this.maybeSendDigest();
       await this.runErrandSweep();
       await this.resumeQuota();
+      await this.resumeModelParked();
       await this.maybeRunDailyAudit();
     } finally {
       this.ticking = false;
@@ -221,6 +230,27 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'quota day-roll resume failed',
+      });
+    }
+  }
+
+  /**
+   * Tasks parked because no CHAT model was routable go back in the queue.
+   *
+   * They are not healing candidates: the work never started. Nothing else retries
+   * them, so without this a town whose model was disabled overnight would stay
+   * idle after the model came back.
+   */
+  private async resumeModelParked(): Promise<void> {
+    if (!this.deps.resumeModelParked) return;
+    try {
+      const resumed = await this.deps.resumeModelParked();
+      if (resumed > 0) {
+        this.deps.wsHub.publishVisual('MODEL_PARKED_RESUMED', { count: resumed });
+      }
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'model-parked resume failed',
       });
     }
   }

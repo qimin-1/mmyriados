@@ -157,7 +157,9 @@ export class ReviewerRunner {
       // Cyan inspection orb: this is a real probe, not decoration.
       this.deps.wsHub.publishVisual('ENERGY_ORB_FIRED', {
         orbType: 'INSPECTION',
-        fromZoneId: task.target_zone_id,
+        // The inspector travels from its own zone to the work; using the target zone
+        // as both ends made the bezier zero-length, so the orb never moved.
+        fromZoneId: 'zone.citadel',
         toZoneId: task.target_zone_id,
         label: `evidence ${evidenceRef.slice(0, 24)}`,
       });

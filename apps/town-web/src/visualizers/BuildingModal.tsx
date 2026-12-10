@@ -12,6 +12,7 @@ import { SkillHubView } from './SkillHubView';
 import { VaultReactorView } from './VaultReactorView';
 import { DepotDossierView } from './DepotDossierView';
 import { ConciergeCalendarView } from './ConciergeCalendarView';
+import { FoundryView } from './FoundryView';
 
 export function BuildingModal() {
   const target = useTownStore((s) => s.activeInspectorTarget);
@@ -80,6 +81,12 @@ export function BuildingModal() {
         );
       case 'zone.audit_ops':
         return <AuditOpsView />;
+      /*
+       * The foundry had no panel of its own, so clicking it fell through to the
+       * schema bridge, whose quick-action buttons posted an empty wish and got a 400.
+       */
+      case 'zone.foundry':
+        return <FoundryView />;
       default:
         return <DynamicZoneBridge zone={zone} uiSchema={zone.ui_schema_json} />;
     }

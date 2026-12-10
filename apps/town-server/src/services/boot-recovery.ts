@@ -76,6 +76,11 @@ export async function runBootRecovery(
   try {
     const result = await recoverStrandedTasks(pool, queue);
     tasksRecovered = result.running + result.queued + result.rework;
+    // Not counted as "recovered": these were closed, not revived. Reported
+    // separately so the boot line does not claim 107 tasks were brought back.
+    if (result.abandoned > 0) {
+      errors.push(`closed ${String(result.abandoned)} queued task(s) with no assigned agent`);
+    }
   } catch (err) {
     errors.push(`task recovery: ${err instanceof Error ? err.message : String(err)}`);
   }

@@ -12,6 +12,8 @@ import { retireIdleClones } from './clone-reaper.js';
 import { MaintenanceTicker } from './maintenance-ticker.js';
 import { createErrandSweep } from './errand-wiring.js';
 import { resumeQuotaOnDayRoll } from './quota-lifecycle.js';
+import { createModelResumeHook } from './model-resume-wiring.js';
+import type { ModelParkQueue } from './model-park.js';
 
 export interface TickerAssemblyDeps {
   readonly pool: Pool;
@@ -39,6 +41,8 @@ export interface TickerAssemblyDeps {
     readonly itemId?: string;
     readonly reason?: string;
   }) => Promise<unknown>;
+  /** Queue surface for the model-parked resume pass. Absent leaves it off. */
+  readonly modelParkQueue?: ModelParkQueue;
 }
 
 /** Builds the ticker with every wall-clock duty the spec names. */
@@ -74,5 +78,9 @@ export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTi
       enqueueDispatch: ({ taskId, agentId, itemId }) =>
         deps.enqueueDispatch({ taskId, agentId, itemId }),
     }),
+    // A task parked on "no routable model" comes back when one is routable again.
+    // Nothing else watches that condition: the model route only fires on an edit,
+    // and a cooldown expiring is not an edit.
+    ...(deps.modelParkQueue ? { resumeModelParked: createModelResumeHook(deps.pool, deps.modelParkQueue) } : {}),
   });
 }

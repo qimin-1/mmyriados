@@ -36,6 +36,8 @@ export interface StrandedTaskRecovery {
   readonly rework: number;
   /** Agents put back into DISPATCHED so the dispatcher can hand them work. */
   readonly agentsRequeued: number;
+  /** QUEUED tasks with no worker that can never run; closed instead of retried. */
+  readonly abandoned: number;
 }
 
 /** Rows scanned per pass; a bigger backlog is picked up on the next boot tick. */
@@ -134,6 +136,9 @@ export async function recoverStrandedTasks(
     `SELECT t.task_id, t.assigned_agent_id, t.target_zone_id
        FROM tasks t
       WHERE t.status = 'QUEUED'
+        AND t.assigned_agent_id IS NOT NULL
+        /* Parked-on-purpose tasks are waiting for a condition, not for an event. */
+        AND t.objective_spec->>'parkedReason' IS NULL
         AND NOT EXISTS (
           SELECT 1 FROM event_queue eq
            WHERE eq.status IN ('PENDING', 'PROCESSING')
@@ -156,6 +161,28 @@ export async function recoverStrandedTasks(
       },
     });
   }
+
+  /*
+   * Pass 2b — QUEUED with no worker at all.
+   *
+   * `runTask` reports "task has no assigned agent" and returns, so re-dispatching
+   * one of these changes nothing except the retry counter. They accumulated from
+   * the L3 heal loop, which inserted its repairs without a worker; the terminal
+   * state that loop would eventually have reached is FAILED_ESCALATED, so it is
+   * written here rather than replayed through four rounds of healing.
+   */
+  const abandoned = await pool.query<{ task_id: string }>(
+    `UPDATE tasks
+        SET status = 'FAILED_ESCALATED',
+            objective_spec = COALESCE(objective_spec, '{}'::jsonb)
+              || jsonb_build_object(
+                   'isolatedReason', 'NO_ASSIGNED_AGENT',
+                   'isolatedAt', NOW()::text
+                 )
+      WHERE status = 'QUEUED'
+        AND assigned_agent_id IS NULL
+      RETURNING task_id`,
+  );
 
   /*
    * Pass 3 — REJECTED_REWORK waiting for a re-run nobody scheduled.
@@ -197,5 +224,6 @@ export async function recoverStrandedTasks(
     queued: queued.rowCount ?? 0,
     rework: rework.rowCount ?? 0,
     agentsRequeued,
+    abandoned: abandoned.rowCount ?? 0,
   };
 }

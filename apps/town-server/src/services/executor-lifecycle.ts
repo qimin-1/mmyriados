@@ -15,6 +15,12 @@ import { QuotaBlockedError } from '@ai-town/model-router';
 import type { QueuedEventRecord } from '@ai-town/kernel-core';
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
+import {
+  hasRoutableChatModel,
+  isNoHealthyModelError,
+  parkTaskForModel,
+  releaseAgentForModel,
+} from './model-park.js';
 
 /**
  * Parks a task and its worker in `SUSPENDED_QUOTA`.
@@ -363,6 +369,23 @@ export class TaskExecutor {
           .slice(0, 240),
         taskId: task.task_id,
       });
+      /*
+       * An unroutable model is an infrastructure outage, not a defect in the work.
+       * The ladder tries to *repair* work, so feeding it "no healthy CHAT model"
+       * burned every retry and then asked foundry for a repair that failed for the
+       * same reason — measured as 107 unassigned repair tasks under one parent.
+       * Parks instead, and the ticker resumes when a model is routable again.
+       *
+       * Matched by name as well as by class: the router is loaded from its built
+       * `dist` under the server and from `src` under tests, and `instanceof` does
+       * not hold across those two copies of the same class.
+       */
+      if (isNoHealthyModelError(err)) {
+        await parkTaskForModel(this.deps.pool, task.task_id, reason).catch(() => null);
+        await releaseAgentForModel(this.deps.pool, agent.agent_id).catch(() => null);
+        nextState = 'IDLE';
+        return;
+      }
       await this.deps.selfHealing.heal(task.task_id).catch(() => null);
     } finally {
       heartbeat.stop();
@@ -414,6 +437,23 @@ export class TaskExecutor {
     agent: AgentIdentityRow,
     kind: string,
   ): Promise<void> {
+    /*
+     * A build needs a model before it needs a zone. Checking here rather than
+     * letting the run fail five rounds deep is what separates "the town is out of
+     * model capacity" from "this wish cannot be built": the former parks, the
+     * latter goes to the healing ladder. Measured as 116 restarts of one wish in
+     * ten minutes while every CHAT model was disabled.
+     */
+    if (!(await hasRoutableChatModel(this.deps.pool))) {
+      await parkTaskForModel(this.deps.pool, task.task_id, 'no routable CHAT model at dispatch');
+      await releaseAgentForModel(this.deps.pool, agent.agent_id);
+      this.deps.wsHub.publishAlert('MODEL_UNAVAILABLE', {
+        taskId: task.task_id,
+        reason: 'build parked: no routable CHAT model',
+      });
+      return;
+    }
+
     const spec = task.objective_spec as Record<string, unknown>;
     const wishText = String(spec['wishText'] ?? spec['goal'] ?? spec['wish'] ?? '');
     const repoUrl = spec['repoUrl'] ? String(spec['repoUrl']) : undefined;
@@ -491,6 +531,9 @@ export class TaskExecutor {
       // isolated as FAILED_ESCALATED. What it must never do is leave the task in
       // QUEUED with nothing coming to fetch it.
       //
+      // A build that failed because there is no routable model is an outage, not a
+      // bad build: it parks for resume instead of entering the ladder.
+      //
       // The reason is also written to the log: the alert only lives on the
       // socket, so a failed build used to leave nothing an operator could read
       // after the fact.
@@ -508,6 +551,11 @@ export class TaskExecutor {
           .slice(0, 240),
         taskId: task.task_id,
       });
+      if (/no healthy chat model/i.test(result.reason ?? '')) {
+        await parkTaskForModel(this.deps.pool, task.task_id, result.reason ?? '').catch(() => null);
+        await releaseAgentForModel(this.deps.pool, agent.agent_id).catch(() => undefined);
+        return;
+      }
       const healedRaw: unknown = await this.deps.selfHealing
         .heal(task.task_id)
         .catch(() => null);
