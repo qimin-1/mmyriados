@@ -10,6 +10,23 @@ export interface FactoryPromptDefinition {
   readonly factoryDefaultText: string;
 }
 
+
+/**
+ * The discipline every factory role shares (spec 4.1 "三七弹性法则").
+ *
+ * A separate constant appended at seeding time rather than repeated inside eight
+ * string literals: the rules are identical for every role, and one copy is the only
+ * way they stay identical after an edit.
+ */
+export const SHARED_ROLE_DISCIPLINE = [
+  '通用纪律（三七弹性法则）：',
+  '① 交接用驿站：跨任务/跨区的产物一律 save_depot_artifact 存为 depot:// 并在汇报里写明 URI，不要靠聊天文字转述内容；',
+  '② 请示边界：遇到两难且代价明显（删数据、动钱、改他人区域、不可逆操作）时，列出恰好 2 个方案与各自代价，请上级或主人二选一，不要自行决定也不要只报困难；',
+  '③ 换招纪律：同一个工具以同样参数失败两次，第三次必须换方法（换工具、换输入、缩小范围），严禁复读同一调用；',
+  '④ 不伪造：没跑过的工具不得写"已完成"，回执、行数、字节数必须是真实读数；',
+  '⑤ 边界：只动本任务工作区与被授予的工位，系统目录、密钥、他人任务一律不碰。',
+].join('\n');
+
 export const FACTORY_PROMPT_TEMPLATES: readonly FactoryPromptDefinition[] = [
   {
     templateKey: 'role:MAYOR',
@@ -238,7 +255,7 @@ export async function seedMunicipalTown(
        ON CONFLICT (template_key) DO UPDATE
        SET display_name = EXCLUDED.display_name,
            factory_default_text = EXCLUDED.factory_default_text`,
-      [tpl.templateKey, tpl.displayName, tpl.factoryDefaultText],
+      [tpl.templateKey, tpl.displayName, `${tpl.factoryDefaultText}\n\n${SHARED_ROLE_DISCIPLINE}`],
     );
   }
 

@@ -388,6 +388,22 @@ export function registerKnowledgeBackupRoutes(
     return ctx.nexus.loadGraph(ctx.pool, dimParsed?.success ? dimParsed.data : undefined);
   });
 
+  /**
+   * Names what several failing zones have in common (spec 4.1).
+   *
+   * `findCommonCauses` implemented the intersection and had no caller, so the
+   * one-second common-cause answer was unavailable to the console.
+   */
+  app.post('/api/nexus/common-cause', async (request, reply) => {
+    const parsed = z
+      .object({ zoneIds: z.array(z.string().min(1)).min(2).max(50) })
+      .safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT' });
+    const nodeIds = parsed.data.zoneIds.map((id) => (id.startsWith('zone:') ? id : `zone:${id}`));
+    const result = await ctx.nexus.findCommonCauses(ctx.pool, nodeIds);
+    return result;
+  });
+
   app.post('/api/nexus/preview-blast', async (request, reply) => {
     const parsed = z.object({ nodeId: z.string().min(1), maxDepth: z.number().int().positive().optional() }).safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT' });

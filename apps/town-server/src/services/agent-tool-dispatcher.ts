@@ -240,6 +240,8 @@ export interface DispatcherDeps {
    * through to the manifest lookup exactly as before.
    */
   municipal?: MunicipalDeps;
+  /** Causal graph observation; optional so test dispatchers still build. */
+  observeFlow?: (i: { agentId: string; targetZoneId: string; taskId: string }) => void;
   /**
    * Vault, for injecting the secrets a zone's manifest declares.
    *
@@ -538,6 +540,7 @@ export class AgentToolDispatcher {
     });
 
     const assignee = args['assignedAgentId'] ? String(args['assignedAgentId']) : null;
+    this.deps.observeFlow?.({ agentId: agent.agentId, targetZoneId, taskId });
     try {
       await this.deps.announceTask?.({ taskId, agentId: assignee, zoneId: targetZoneId });
     } catch (err) {
@@ -718,12 +721,8 @@ export class AgentToolDispatcher {
     await fs.mkdir(depotInDir, { recursive: true });
     await this.deps.stageDepotInputs?.(agent.taskId, depotInDir).catch(() => []);
 
-    /*
-     * The secrets this zone's manifest declares, filtered by the vault's own
-     * per-zone authorisation. Resolved per call rather than cached: a rotated
-     * secret or a changed allow-list has to take effect on the next tool run, and
-     * the lookup is two indexed reads.
-     */
+    // The zone's declared secrets, filtered by the vault's per-zone authorisation.
+    // Resolved per call so a rotated value applies on the next run.
     const zoneSecrets = await resolveZoneSecrets(this.deps.pool, this.deps.vaultSecrets, agent.zoneId);
 
     // Arguments travel as one JSON blob on argv; the supervisor spawns with

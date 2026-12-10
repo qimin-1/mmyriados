@@ -38,6 +38,7 @@ import { createFeedReader } from './services/skill-feed-reader.js';
 import { discoverSkillCandidates } from './services/skill-discovery.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
 import { seedLifePulses } from './services/life-pulses.js';
+import { observeDispatch } from './services/nexus-traffic.js';
 import { createMaintenanceTicker } from './services/ticker-assembly.js';
 import { DepotNotifier } from './services/depot-notifier.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
@@ -314,6 +315,9 @@ async function main(): Promise<void> {
     // Zone tools that declare `allowed_secret_aliases` get them injected; the
     // vault's own per-zone allow-list is the second check.
     vaultSecrets: ctx.vaultSecrets,
+    // Spec 4.1: the causal graph learns from real traffic, not just seeded edges.
+    observeFlow: ({ agentId, targetZoneId, taskId }) =>
+      observeDispatch({ pool, nexus: ctx.nexus, wsHub: ctx.wsHub }, { agentId, toZoneId: targetZoneId, taskId }),
     workspaceRoot: path.join(ctx.dataDir, 'zones-workspaces'),
     /** Read per call so a config edit applies on the next tool call, not the next restart. */
     getOwnerTimezone: () =>
