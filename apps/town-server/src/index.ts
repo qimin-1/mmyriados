@@ -2,7 +2,6 @@ import {
   createDbPool,
   ensureActiveHalfvecIndexes,
   runMigrations,
-  TidalCloneService,
 } from '@ai-town/kernel-core';
 import { ingestExperienceCandidate, seedMunicipalTown } from '@ai-town/municipal-zones';
 import dotenv from 'dotenv';
@@ -39,13 +38,12 @@ import { createFeedReader } from './services/skill-feed-reader.js';
 import { discoverSkillCandidates } from './services/skill-discovery.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
 import { seedLifePulses } from './services/life-pulses.js';
+import { createMaintenanceTicker } from './services/ticker-assembly.js';
 import { DepotNotifier } from './services/depot-notifier.js';
-import { MaintenanceTicker } from './services/maintenance-ticker.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
 import { contextLimitFor } from './services/task-executor-repo.js';
 import { ensureZoneHttpAwake, stageDepotInputsForTask } from './services/zone-runtime-bridge.js';
 import { createZoneRuntimeBridge } from './services/zone-secrets.js';
-import { retireIdleClones } from './services/clone-reaper.js';
 
 export * from './app.js';
 export * from './auth-hook.js';
@@ -575,27 +573,24 @@ async function main(): Promise<void> {
   });
   depotNotifier.start();
 
-  // Two spec duties that no request triggers: closing expired OTP grants (6.3)
-  // and the morning/evening digest (8.2).
-  const maintenanceTicker = new MaintenanceTicker({
+  const maintenanceTicker = createMaintenanceTicker({
     pool,
-    imNotifier: ctx.imNotifier,
-    wsHub: ctx.wsHub,
-    configStore: ctx.configStore,
     ownerTimezone: String(
       await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
     ),
-    tickIntervalMs: 60_000,
-    // A crashed executor still holds its slot until someone releases it; the
-    // reaper is what turns "lease expired" into "the next agent starts".
-    reapLeases: async () => (await ctx.gateway.reapExpiredLeases()).length,
-    // The tide goes out: a clone idle for fifteen minutes is dissolved and its
-    // dangling tasks go back to the parent template.
-    retireIdleClones: async () => retireIdleClones(pool, new TidalCloneService()),
-    // Spec 6.3 / 11: the 04:00 sweep and the depot prune only existed behind a
-    // manual REST call, so on an unvisited server both backlogs grew forever.
-    runAuditSweep: () => ctx.selfHealing.auditSweep(),
-    pruneDepot: () => ctx.depot.pruneTemporaryArtifacts(7),
+    imNotifier: ctx.imNotifier,
+    wsHub: ctx.wsHub,
+    configStore: ctx.configStore,
+    gateway: ctx.gateway,
+    selfHealing: ctx.selfHealing,
+    depot: ctx.depot,
+    enqueueDispatch: ({ taskId, agentId, itemId }) =>
+      ctx.eventQueue.enqueueEvent(pool, {
+        eventType: 'TASK_DISPATCH',
+        targetAgentId: agentId,
+        priority: 70,
+        payload: { taskId, fromLifeErrand: itemId },
+      }),
   });
   maintenanceTicker.start();
 

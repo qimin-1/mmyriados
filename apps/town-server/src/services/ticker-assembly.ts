@@ -1,0 +1,60 @@
+/**
+ * Assembles the maintenance ticker.
+ *
+ * index.ts sits at the 800-line rail and the ticker's dependency list has grown to
+ * eight duties; keeping the assembly here means the boot sequence stays a list of
+ * steps. Nothing in this file makes a decision — it wires existing services to the
+ * ticker's hooks.
+ */
+import type { Pool } from 'pg';
+import { TidalCloneService } from '@ai-town/kernel-core';
+import { retireIdleClones } from './clone-reaper.js';
+import { MaintenanceTicker } from './maintenance-ticker.js';
+import { createErrandSweep } from './errand-wiring.js';
+
+export interface TickerAssemblyDeps {
+  readonly pool: Pool;
+  readonly ownerTimezone: string;
+  readonly imNotifier: unknown;
+  readonly wsHub: unknown;
+  readonly configStore: unknown;
+  readonly gateway: { reapExpiredLeases(): Promise<unknown[]> };
+  readonly selfHealing: { auditSweep(): Promise<{
+    eventsPruned: number;
+    leasesPruned: number;
+    timersPaused: number;
+  }> };
+  readonly depot: { pruneTemporaryArtifacts(days: number): Promise<number> };
+  readonly enqueueDispatch: (input: {
+    readonly taskId: string;
+    readonly agentId: string;
+    readonly itemId: string;
+  }) => Promise<unknown>;
+}
+
+/** Builds the ticker with every wall-clock duty the spec names. */
+export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTicker {
+  return new MaintenanceTicker({
+    pool: deps.pool,
+    imNotifier: deps.imNotifier as never,
+    wsHub: deps.wsHub as never,
+    configStore: deps.configStore as never,
+    ownerTimezone: deps.ownerTimezone,
+    tickIntervalMs: 60_000,
+    // A crashed executor still holds its slot until someone releases it.
+    reapLeases: async () => (await deps.gateway.reapExpiredLeases()).length,
+    // A clone idle for fifteen minutes is dissolved; its tasks go back to the parent.
+    retireIdleClones: async () => retireIdleClones(deps.pool, new TidalCloneService()),
+    // Spec 6.3 / 11: the 04:00 sweep and the depot prune were both manual-only.
+    runAuditSweep: () => deps.selfHealing.auditSweep(),
+    pruneDepot: () => deps.depot.pruneTemporaryArtifacts(7),
+    // Spec 7.1.1 / table 32: errand reminders and recurrence roll-forward.
+    sweepErrands: createErrandSweep({
+      pool: deps.pool,
+      ownerTimezone: deps.ownerTimezone,
+      wsHub: deps.wsHub as never,
+      ...(deps.imNotifier ? { imNotifier: deps.imNotifier } : {}),
+      enqueueDispatch: deps.enqueueDispatch,
+    }),
+  });
+}

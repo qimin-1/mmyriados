@@ -65,6 +65,13 @@ export interface MaintenanceTickerDeps {
    * switch off.
    */
   runPromptAudit?: () => Promise<{ ok: boolean; summary: string }>;
+  /**
+   * The errand ledger sweep: remind before a due date, roll repeating items on.
+   *
+   * `computeNextDueAt` only ran at creation, so a yearly birthday reminded once and
+   * then went silent. Nothing watched `next_due_at`.
+   */
+  sweepErrands?: () => Promise<{ reminded: number; advanced: number; dispatched: number }>;
 }
 
 interface DigestWindow {
@@ -145,6 +152,7 @@ export class MaintenanceTicker {
       await this.reapExpiredLeases();
       await this.retireClones();
       await this.maybeSendDigest();
+      await this.runErrandSweep();
       await this.maybeRunDailyAudit();
     } finally {
       this.ticking = false;
@@ -190,6 +198,21 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'otp sweep failed',
+      });
+    }
+  }
+
+  /** Reminders and recurrence roll-forward, every tick. */
+  private async runErrandSweep(): Promise<void> {
+    if (!this.deps.sweepErrands) return;
+    try {
+      const result = await this.deps.sweepErrands();
+      if (result.reminded > 0 || result.advanced > 0) {
+        this.deps.wsHub.publishVisual('ERRAND_SWEEP', { ...result });
+      }
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'errand sweep failed',
       });
     }
   }
