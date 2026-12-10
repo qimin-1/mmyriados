@@ -595,6 +595,8 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
           zones: nextZones && nextZones.length > 0 ? nextZones : s.zones,
           agents: nextAgents && nextAgents.length > 0 ? nextAgents : s.agents,
           activeBridges: nextBridges ?? s.activeBridges,
+          // Only local presses were known: a stop from another device left the HUD wrong.
+          ...(typeof p.emergencyStopped === 'boolean' ? { emergencyStopped: p.emergencyStopped } : {}),
         }));
       } else if (frame.type === 'SESSION_CONNECTING' || frame.type === 'SESSION_CONNECTED') {
         const agentId = String(p.agentId ?? '');
@@ -750,11 +752,7 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
     }
 
     if (frame.channel === 'town.alert.stream') {
-      /*
-       * A zone that cannot run without a credential asks for one here. The card is
-       * separate from the toast list on purpose: a toast cannot take input, and a
-       * build parked on a missing secret needs the value entered, not acknowledged.
-       */
+      // A toast cannot take input; a build parked on a missing secret needs the value.
       if (frame.type === 'VAULT_SECRET_REQUIRED') {
         useVaultIntake.getState().request({
           approvalId: p['approvalId'],

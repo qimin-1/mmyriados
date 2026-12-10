@@ -12,7 +12,7 @@
  *   set -a; . ./.env; set +a
  *   NODE_PATH=/root/m4deps/node_modules node apps/town-server/scripts/r6-browser-gate.mjs
  */
-/* global window, document, MouseEvent, WebSocket */
+/* global window, document */
 
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
