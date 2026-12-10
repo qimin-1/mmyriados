@@ -218,7 +218,7 @@ export function BootstrapWizardModal() {
               <KeyRound className="w-4 h-4" />
             </span>
             <div>
-              <div>AI Town OS</div>
+              <div>MyriadOS</div>
               <div className="text-[11px] font-normal text-slate-400">镇长登录验证</div>
             </div>
           </div>
@@ -276,7 +276,7 @@ export function BootstrapWizardModal() {
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-cyan-300 font-semibold">
             <Sparkles className="w-5 h-5" />
-            <span>3 步开荒点火向导 · AI Town OS</span>
+            <span>3 步开荒点火向导 · MyriadOS</span>
           </div>
           {canDismiss ? (
             <button

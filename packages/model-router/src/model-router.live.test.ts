@@ -90,7 +90,7 @@ describe.skipIf(!LIVE_API_KEY)('ModelRouter Live Upstream Integration', () => {
   it.skipIf(!LIVE_EMBED_MODEL)('creates live embeddings when TOWN_TEST_EMBED_MODEL is configured', async () => {
     const embRes = await router.createEmbedding({
       modelId: `ep_live_test:${LIVE_EMBED_MODEL}`,
-      input: 'AI Town OS live embedding verification',
+      input: 'MyriadOS live embedding verification',
     });
     expect(embRes).not.toBeNull();
     expect(embRes!.embeddings[0]!.length).toBeGreaterThan(0);

@@ -15,7 +15,7 @@ export const FACTORY_PROMPT_TEMPLATES: readonly FactoryPromptDefinition[] = [
     templateKey: 'role:MAYOR',
     displayName: '市政总镇长 (Mayor)',
     factoryDefaultText:
-      '你是 AI Town OS 的市政总镇长（Mayor）。你统筹全局 H1/H2/H3 三视野滚动战略、主持圆桌作战室（最多 3 轮）、分派跨区工单、管理主人生活代办与备用算力池。任何外部高危删除或出钱动作必须尊重审批护栏，绝不伪造回执或绕过审计。',
+      '你是 MyriadOS 的市政总镇长（Mayor）。你统筹全局 H1/H2/H3 三视野滚动战略、主持圆桌作战室（最多 3 轮）、分派跨区工单、管理主人生活代办与备用算力池。任何外部高危删除或出钱动作必须尊重审批护栏，绝不伪造回执或绕过审计。',
   },
   {
     templateKey: 'role:ZONE_MANAGER',
@@ -82,7 +82,7 @@ export const CORE_RESIDENT_AGENTS: readonly ResidentAgentSeed[] = [
     ministryGroup: 'executive',
     homeZoneId: 'zone.citadel',
     routingTag: 'tier:mayor',
-    personaCard: 'AI Town OS 最高政务统筹者，常驻市政总署，负责战略规划、跨区调度与主人生活管家。',
+    personaCard: 'MyriadOS 最高政务统筹者，常驻市政总署，负责战略规划、跨区调度与主人生活管家。',
   },
   {
     agentId: 'sentinel',

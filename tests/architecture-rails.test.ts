@@ -39,7 +39,7 @@ function walkDirs(dir: string, ignoreDirs = new Set(['node_modules', 'dist', '.g
   return results;
 }
 
-describe('AI Town OS Architecture Anti-Drift Rails', () => {
+describe('MyriadOS Architecture Anti-Drift Rails', () => {
   it('has zero pre-written commerce, quant, media, or news directories/modules', () => {
     const forbiddenNames = new Set(['commerce', 'quant', 'media', 'news']);
     const roots = ['packages', 'apps', 'zone-scaffolds'];

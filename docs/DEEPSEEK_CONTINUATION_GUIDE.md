@@ -1,6 +1,6 @@
 # DeepSeek 接力开发与防漂移指南（M1–M4 基座 → M4 深化 / M5 / M6）
 
-> 本文档面向后续接力编码 AI（如 DeepSeek），明确记录 **M1–M4 基座已完成并验证的工程边界** 与 **M4 深化、M5 `pi` 造区、M6 端侧守护与 Android 2D 像素 App 的分步交付清单**。开工前请同步对照 `docs/AI_TOWN_OS_DEV_SPEC_V6_1.md`。
+> 本文档面向后续接力编码 AI（如 DeepSeek），明确记录 **M1–M4 基座已完成并验证的工程边界** 与 **M4 深化、M5 `pi` 造区、M6 端侧守护与 Android 2D 像素 App 的分步交付清单**。开工前请同步对照 `docs/MYRIADOS_DEV_SPEC_V6_1.md`。
 
 ---
 

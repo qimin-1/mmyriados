@@ -1,4 +1,4 @@
-# AI Town OS
+# MyriadOS
 
 > 纯 TypeScript + PostgreSQL 原生多智能体自治城镇操作系统（纯 3D 全息游戏控制台 · 无 Docker 原生沙盒 · 零行业硬编码造区母机）
 
@@ -30,7 +30,7 @@ cp .env.example .env
 | `TOWN_HTTP_PORT` | Fastify 主服务端口（默认 `18700`） |
 | `TOWN_INTERNAL_PROXY_PORT` | 仅监听 `127.0.0.1` 的内部盲填 LLM/Embedding 代理端口（默认 `18701`） |
 | `TOWN_WEB_DEV_PORT` | Vite 3D 前端开发端口（默认 `18702`，代理 `/api` 与 `/ws` 至 `18700`） |
-| `TOWN_DATA_DIR` | 全镇唯一持久化目录（默认 `/opt/ai-town-os/data`） |
+| `TOWN_DATA_DIR` | 全镇唯一持久化目录（默认 `data`，相对仓库根） |
 | `TOWN_OWNER_TIMEZONE` | 主人统一时区锚点（默认 `Asia/Shanghai`） |
 | `TOWN_TEST_LLM_*` | 可选实弹大模型槽位，供 `pnpm test:live-llm` 使用 |
 
@@ -61,7 +61,7 @@ pnpm dev:web
 ## 目录总览
 
 ```text
-ai-town-os/
+myriados/
 ├── apps/
 │   ├── town-server/         # Fastify 5 主服务装配与分域 REST/WS 路由
 │   ├── town-web/            # 纯 3D 全息游戏控制台（React 19 + R3F 9 + Drei 10 + Tailwind v4）
