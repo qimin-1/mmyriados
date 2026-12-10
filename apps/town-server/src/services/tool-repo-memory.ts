@@ -19,10 +19,33 @@ export interface SkillRecord {
   readonly scanState: string;
 }
 
+/**
+ * Delivers one agent-to-agent message.
+ *
+ * The table it wrote — `agent_messages` — is not in the schema, and spec §9 table 30
+ * has no such table: every message lives in `agent_chat_messages`, keyed by the
+ * *recipient's* `agent_id`. So `send_agent_message` failed 100% of the time with
+ * `relation "agent_messages" does not exist`, and the log shows it: ten refusals on
+ * the live database, every one "not-productive".
+ *
+ * Delivery is a row in the recipient's own transcript, written as an AGENT message
+ * whose content names the sender. That is what "delivered" can mean here: the
+ * recipient reads its transcript on the next turn, so the message is actually seen
+ * rather than filed somewhere nothing reads.
+ */
 export async function insertAgentMessage(pool: Pool, input: AgentMessageInput): Promise<void> {
   await pool.query(
-    'INSERT INTO agent_messages (from_agent_id, to_agent_id, content, is_urgent) VALUES ($1, $2, $3, $4)',
-    [input.fromAgentId, input.toAgentId, input.content, input.isUrgent],
+    `INSERT INTO agent_chat_messages (agent_id, sender_type, chat_mode, content)
+     VALUES ($1, 'AGENT', $2, $3)`,
+    [
+      input.toAgentId,
+      // SIDEBAND: an inter-agent note is context, not an owner directive, so it must
+      // not look like one in the recipient's history.
+      'SIDEBAND',
+      // The urgency marker is carried in the text rather than a column: the schema
+      // has no such column, and a silent drop would be worse than a prefix.
+      `${input.isUrgent ? '[紧急] ' : ''}来自 ${input.fromAgentId}：${input.content}`,
+    ],
   );
 }
 

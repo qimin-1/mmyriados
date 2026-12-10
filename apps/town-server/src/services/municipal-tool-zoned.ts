@@ -423,12 +423,36 @@ async function enqueueFoundry(
   };
 }
 
+/**
+ * A campaign id, or a refusal that says what is wrong with it.
+ *
+ * `campaignId` went straight into a `uuid` column, so a model that passed a fragment
+ * (`d843ded1`) got PostgreSQL's `invalid input syntax for type uuid` back — which
+ * reads as "the tool is broken" rather than "pass the whole id". The check lives here
+ * because the same value reaches two tools.
+ */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function campaignIdOf(args: Record<string, unknown>): { id: string } | { error: string } {
+  const raw = String(args['campaignId'] ?? '').trim();
+  if (!raw) return { error: 'ERROR: campaignId is required' };
+  if (!UUID_RE.test(raw)) {
+    return {
+      error:
+        `ERROR: campaignId must be a full UUID (got "${raw.slice(0, 40)}"); ` +
+        'read it from the campaign list rather than typing a fragment',
+    };
+  }
+  return { id: raw };
+}
+
 async function readBlackboard(
   deps: MunicipalDeps,
   args: Record<string, unknown>,
 ): Promise<MunicipalToolResult> {
-  const campaignId = String(args['campaignId'] ?? '');
-  if (!campaignId) return { content: 'ERROR: campaignId is required', productive: false };
+  const parsed = campaignIdOf(args);
+  if ('error' in parsed) return { content: parsed.error, productive: false };
+  const campaignId = parsed.id;
 
   const board = new CampaignBlackboardService();
   const entryKey = args['entryKey'] ? String(args['entryKey']) : '';
@@ -455,10 +479,12 @@ async function writeBlackboard(
   args: Record<string, unknown>,
   agent: MunicipalAgent,
 ): Promise<MunicipalToolResult> {
-  const campaignId = String(args['campaignId'] ?? '');
+  const parsedId = campaignIdOf(args);
+  if ('error' in parsedId) return { content: parsedId.error, productive: false };
+  const campaignId = parsedId.id;
   const entryKey = String(args['entryKey'] ?? '');
   const content = args['content'];
-  if (!campaignId || !entryKey || content === undefined) {
+  if (!entryKey || content === undefined) {
     return {
       content: 'ERROR: campaignId, entryKey and content are required',
       productive: false,

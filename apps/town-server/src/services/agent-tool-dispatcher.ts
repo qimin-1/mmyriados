@@ -486,7 +486,6 @@ export class AgentToolDispatcher {
       productive: true,
     };
   }
-
   private async saveDepotArtifact(
     args: Record<string, unknown>,
     agent: { zoneId: string; taskId: string },
@@ -494,7 +493,8 @@ export class AgentToolDispatcher {
     const fileName = String(args['fileName'] ?? '');
     const contentBase64 = String(args['contentBase64'] ?? '');
     if (!fileName || !contentBase64) {
-      return { content: 'ERROR: fileName and contentBase64 are required', productive: false };
+      const miss = [!fileName && 'fileName', !contentBase64 && 'contentBase64'].filter(Boolean);
+      return { content: `ERROR: missing ${miss.join(' and ')}; nothing stored`, productive: false };
     }
 
     const buffer = Buffer.from(contentBase64, 'base64');
@@ -597,7 +597,6 @@ export class AgentToolDispatcher {
   ): Promise<ToolExecutionResult> {
     return registerAsyncJobTool(this.deps, args, agent);
   }
-
   private async requestHumanAssist(
     args: Record<string, unknown>,
     agent: { agentId: string; zoneId: string; taskId: string },

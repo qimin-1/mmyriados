@@ -206,7 +206,7 @@ describe('municipal tool executor', () => {
         rows: [
           {
             blackboard_id: 'b1',
-            campaign_id: 'c1',
+            campaign_id: '11111111-2222-4333-8444-555555555555',
             entry_key: 'risk',
             author_agent_id: 'mayor',
             content_json: { note: 'x' },
@@ -221,7 +221,7 @@ describe('municipal tool executor', () => {
     const result = await executeMunicipalTool(
       deps,
       'write_campaign_blackboard',
-      { campaignId: 'c1', entryKey: 'risk', content: { note: 'x' } },
+      { campaignId: '11111111-2222-4333-8444-555555555555', entryKey: 'risk', content: { note: 'x' } },
       AGENT,
     );
 
