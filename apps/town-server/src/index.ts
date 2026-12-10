@@ -22,6 +22,7 @@ import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
 import { KERNEL_TOOL_DEFINITIONS } from './services/kernel-tools.js';
 import { createChatToolEntryPoints } from './services/chat-tool-wiring.js';
+import { createReviewerGateway } from './services/reviewer-gateway.js';
 import { createPatrolToolRunner } from './services/patrol-tools.js';
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
 import { buildWorldDigest } from './services/world-digest.js';
@@ -631,9 +632,8 @@ async function main(): Promise<void> {
     pool,
     hmacSecret: ctx.hmacSecret,
     maxManagerReworks: 3,
-    /** A foundry-built zone declares its own read-only inspection probes. */
     dataDir: ctx.dataDir,
-    gateway: ctx.gateway as never,
+    gateway: createReviewerGateway({ pool, hmacSecret: ctx.hmacSecret, maxManagerReworks: 3 }),
     modelRouter: ctx.modelRouter as never,
     scrubber: ctx.scrubber,
     wsHub: ctx.wsHub as never,
