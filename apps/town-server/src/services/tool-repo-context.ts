@@ -17,8 +17,18 @@ export async function readTownContext(pool: Pool): Promise<TownContextSnapshot> 
   const zones = await pool.query(
     'SELECT zone_id, runtime_status FROM zones ORDER BY zone_id LIMIT 40',
   );
+  /*
+   * Archived agents are not part of the town.
+   *
+   * Retirement is a soft delete (the row stays, `archived_at` is set), so a query
+   * without this filter offered an agent a colleague that no longer exists. Measured
+   * live: `worker-1__clone_a4964974` was archived at 10:35 and still assigned task
+   * `2ee971ad` at 11:47, because the town snapshot said it was available.
+   */
   const agents = await pool.query(
-    'SELECT agent_id, lifecycle_state FROM agents ORDER BY agent_id LIMIT 40',
+    `SELECT agent_id, lifecycle_state FROM agents
+      WHERE archived_at IS NULL
+      ORDER BY agent_id LIMIT 40`,
   );
   const approvals = await pool.query(
     "SELECT COUNT(*)::text AS cnt FROM approval_requests WHERE status = 'PENDING'",

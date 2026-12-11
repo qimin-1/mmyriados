@@ -12,6 +12,8 @@
  */
 import type { Pool } from 'pg';
 
+import { ensureReasoningField } from './turn-legalizer.js';
+
 /** One persisted turn; the shape the context assembler consumes. */
 export interface PersistedTurn {
   readonly turnIndex: number;
@@ -45,9 +47,17 @@ export async function appendRawTurns(
   keepLast = 50,
 ): Promise<void> {
   if (turns.length === 0) return;
+  /*
+   * The window keeps the newest `keepLast` turns by count, so the boundary can fall
+   * between a tool call and its answer. A `tool` message with no declaration above it
+   * makes every OpenAI-compatible gateway reject the request with a bare 400, so the
+   * stored window is legalised here — and again at replay, for rows written before this
+   * fix or by an older build.
+   */
+  const prepared = ensureReasoningField(turns);
   await pool.query(
     "INSERT INTO task_checkpoints (task_id, step_seq, last_step_idempotency, recent_raw_turns_json) VALUES ($1, 0, gen_random_uuid(), $2::jsonb) ON CONFLICT (task_id) DO UPDATE SET recent_raw_turns_json = (SELECT COALESCE(jsonb_agg(t ORDER BY ord), '[]'::jsonb) FROM (SELECT value AS t, ord FROM jsonb_array_elements(task_checkpoints.recent_raw_turns_json || $2::jsonb) WITH ORDINALITY AS x(value, ord) ORDER BY ord DESC LIMIT $3::int) recent), updated_at = NOW()",
-    [taskId, JSON.stringify(turns), Math.max(1, keepLast)],
+    [taskId, JSON.stringify(prepared), Math.max(1, keepLast)],
   );
 }
 

@@ -261,6 +261,23 @@ export async function registerAsyncJobTool(
     return { content: 'ERROR: jobRef is required', productive: false };
   }
 
+  /*
+   * A task cannot wait for itself.
+   *
+   * Nothing checked this, and one agent passed its own id: `e1048e48` ended up with
+   * `pending_async_job_ref = e1048e48`, so the orphan sweep looked up the referenced
+   * task, found it not terminal (it cannot be — it is the task waiting), and skipped it
+   * forever. Both spellings are refused because either one parks the task identically.
+   */
+  if (jobRef === agent.taskId || jobRef === `heal-l3-repair:${agent.taskId}`) {
+    return {
+      content:
+        `ERROR: jobRef ${jobRef} names this task itself; a task cannot wait for its own ` +
+        'completion. Pass the id of the job or child task you actually depend on.',
+      productive: false,
+    };
+  }
+
   await parkTaskOnAsyncJob(deps.pool, agent.taskId, agent.agentId, jobRef);
 
   return {

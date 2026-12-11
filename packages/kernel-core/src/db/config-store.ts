@@ -76,6 +76,9 @@ export class SystemConfigStore {
    * Atomically update or insert a configuration key, incrementing `config_version`
    * monotonically and refreshing the immutable snapshot.
    */
+  /** Listeners told about each successful write; see `onPatched`. */
+  private readonly changeListeners = new Set<(key: string) => void>();
+
   async patchConfig(
     key: string,
     value: unknown,
@@ -109,7 +112,35 @@ export class SystemConfigStore {
     });
 
     this.snapshot = nextSnapshot;
+    /*
+     * Tell the listeners which key moved.
+     *
+     * Some values own derived state: the life pulses are schedules built from
+     * `pulse.daily_baseline_times` and `global.owner_timezone`, and re-writing the config
+     * without re-seeding left the old schedules running until a restart. The listener
+     * decides whether a key matters to it; this only reports.
+     */
+    for (const listener of this.changeListeners) {
+      try {
+        listener(key);
+      } catch {
+        // A listener that throws must not fail the write it was told about.
+      }
+    }
     return nextSnapshot;
+  }
+
+  /**
+   * Subscribes to config writes, receiving the key that changed.
+   *
+   * Returns an unsubscribe function, so a caller that shuts down does not leave a
+   * listener pointing at a closed pool.
+   */
+  onPatched(listener: (key: string) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
   }
 
   private async reloadSnapshot(): Promise<SystemConfigSnapshot> {

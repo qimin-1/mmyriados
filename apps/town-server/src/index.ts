@@ -39,7 +39,7 @@ import { SkillHuntScheduler } from './services/skill-hunt-scheduler.js';
 import { createFeedReader } from './services/skill-feed-reader.js';
 import { discoverSkillCandidates } from './services/skill-discovery.js';
 import { ScheduleTicker } from './services/schedule-ticker.js';
-import { seedLifePulses } from './services/life-pulses.js';
+import { installPulseSchedules } from './services/pulse-reseed.js';
 import { observeDispatch } from './services/nexus-traffic.js';
 import { createMaintenanceTicker } from './services/ticker-assembly.js';
 import { DepotNotifier } from './services/depot-notifier.js';
@@ -544,22 +544,20 @@ async function main(): Promise<void> {
   });
   scheduleTicker.start();
 
-  // Spec 2.4 baseline: only the people whose job is to look around get a life
-  // pulse — the mayor, the scout, and a manager with a live campaign.
-  try {
-    const pulses = await seedLifePulses({
-      pool,
-      chrono: ctx.chrono,
-      getConfig: (key) => ctx.configStore.getValue(key as never),
-    });
-    console.log(
-      `[chrono] life pulses: ${pulses.eligibleAgents} eligible agent(s), ${pulses.schedules} schedule(s)`,
-    );
-  } catch (err) {
-    // A pulse-seeding failure must not stop the server: the town still serves
-    // requests, and the next boot retries.
-    console.error('[chrono] life pulse seeding failed', err);
-  }
+  /*
+   * Spec 2.4: seed the life pulses, and keep them in step with their baseline.
+   *
+   * A manager with no live campaign gets none — a pulse for it would spend tokens
+   * writing "nothing to report". The module owns the eligibility rule, the ±10m
+   * stagger and the re-seed on a config change.
+   */
+  await installPulseSchedules(ctx.configStore, {
+    pool,
+    chrono: ctx.chrono,
+    readConfig: (k) => ctx.configStore.getValue(k as never),
+    report: (m) => console.log('[chrono]', m),
+    publish: (frame) => ctx.wsHub.publishVisual('LIFE_PULSES_RESEEDED', frame),
+  });
 
   // Announce every new pending approval to IM + the 3D console.
   const approvalNotifier = new ApprovalNotifier({

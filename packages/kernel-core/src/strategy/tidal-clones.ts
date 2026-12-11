@@ -115,8 +115,16 @@ export class TidalCloneService {
       throw new Error(`Cannot spawn tidal clones from an ephemeral clone (${input.templateAgentId})`);
     }
 
+    /*
+     * Only live clones count toward the ceiling.
+     *
+     * Retirement sets `archived_at` and leaves the row, so counting every clone meant
+     * ten retirements permanently blocked the tide from coming back in — the capacity
+     * check saw a full roster of agents that no longer exist.
+     */
     const activeRes = await client.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM agents WHERE is_ephemeral_clone = TRUE`,
+      `SELECT COUNT(*)::int AS cnt FROM agents
+        WHERE is_ephemeral_clone = TRUE AND archived_at IS NULL`,
     );
     const activeCount = Number(activeRes.rows[0]?.cnt ?? 0);
     assertCloneCapacity(activeCount, input.count, maxClones);

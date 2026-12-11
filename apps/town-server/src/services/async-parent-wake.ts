@@ -106,6 +106,14 @@ export async function sweepOrphanedAsyncParents(
   pool: Pool,
   limit = 50,
 ): Promise<WakeResult & { released: number }> {
+  /*
+   * Both reference shapes are covered, and a self-reference counts as dead.
+   *
+   * A task cannot wait for its own completion: the sweep looks up the referenced task,
+   * finds it not terminal (it is the task doing the waiting) and skips it forever.
+   * Measured live on `e1048e48`, which had its own task id as its job reference. The
+   * tool now refuses to create that state; this wakes rows already in it.
+   */
   const parents = await pool.query<{ task_id: string }>(
     `WITH swept AS (
        UPDATE tasks p
@@ -132,7 +140,15 @@ export async function sweepOrphanedAsyncParents(
            WHERE p2.status = 'WAITING_ASYNC'
              AND tc2.pending_async_job_ref IS NOT NULL
              AND (
-               NOT EXISTS (
+               -- A reference to itself can never resolve: the sweep looks up the
+               -- referenced task, finds it not terminal (it is the task doing the
+               -- waiting) and skips it forever. Measured live on e1048e48, which had
+               -- its own task id as its job reference.
+               tc2.pending_async_job_ref IN (
+                 p2.task_id::text,
+                 'heal-l3-repair:' || p2.task_id::text
+               )
+               OR NOT EXISTS (
                  SELECT 1 FROM tasks c
                   WHERE c.task_id::text = tc2.pending_async_job_ref
                      OR 'heal-l3-repair:' || c.task_id::text = tc2.pending_async_job_ref

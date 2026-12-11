@@ -14,6 +14,7 @@ import type { Pool } from 'pg';
 
 import { toBorrowedSkill, toCoreMemoryBlock, toPlaybookCard } from './executor-mappers.js';
 import type { PersistedTurn } from './task-checkpoint-turns.js';
+import { ensureReasoningField, legalizeTurns } from './turn-legalizer.js';
 import { recordInjectedPlaybooks } from './tool-repo-memory.js';
 import {
   archiveSummariesForZone,
@@ -203,7 +204,17 @@ export async function buildStepContext(input: ContextInput): Promise<StepContext
   return {
     systemPromptMessages: messages,
     injectedPlaybookIds: assembled.injectedPlaybookIds,
-    recentTurns: assembled.slots.slot5RecentRawTurns as readonly PersistedTurn[],
+    /*
+     * Legalised on the way out as well as in.
+     *
+     * A checkpoint written before the write-side fix can still start with an orphan
+     * `tool` message, and replaying one costs the whole request: the provider answers
+     * `400 Invalid request` and the run dies at hop 0 with nothing in the log about the
+     * real cause.
+     */
+    recentTurns: ensureReasoningField(
+      legalizeTurns(assembled.slots.slot5RecentRawTurns as readonly PersistedTurn[]),
+    ),
     compactionDue: assembled.shouldTriggerCompaction,
   };
 }

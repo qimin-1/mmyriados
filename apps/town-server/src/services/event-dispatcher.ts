@@ -239,10 +239,24 @@ export class EventDispatcher {
       await this.deps.supervisor.stopZone(zoneId, 'STOPPED');
       const taskId = String(event.payload['taskId'] ?? '');
       if (taskId) {
-        await this.deps.pool.query(
-          "UPDATE tasks SET status = 'QUEUED' WHERE task_id = $1",
+        /*
+         * Terminal tasks are not revived.
+         *
+         * The update used to be unconditional, so an event already in flight could pull
+         * an isolated task back into the queue and run it forever — the other half of
+         * the 96-revival loop. The guard is here as well as in `heal()` because an
+         * event enqueued before that fix can still be in the queue.
+         */
+        const revived = await this.deps.pool.query(
+          `UPDATE tasks SET status = 'QUEUED'
+            WHERE task_id = $1
+              AND status NOT IN ('FAILED_ESCALATED', 'COMPLETED')
+            RETURNING task_id`,
           [taskId],
         );
+        if ((revived.rowCount ?? 0) === 0) {
+          return `restarted zone ${zoneId}; task ${taskId} is terminal and was not revived`;
+        }
         await this.deps.eventQueue.enqueueEvent(this.deps.pool, {
           eventType: 'TASK_DISPATCH',
           priority: 80,

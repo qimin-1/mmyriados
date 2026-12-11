@@ -24,6 +24,7 @@ import type { Pool } from 'pg';
 import { readTownContext } from './tool-repo-context.js';
 import { isMunicipalTool, executeMunicipalTool } from './municipal-tool-executor.js';
 import type { MunicipalDeps } from './municipal-tool-types.js';
+import { requireLiveAssignee } from './assignee-guard.js';
 import { parkExternalDelete } from './delete-intent.js';
 import {
   browseArchiveTree,
@@ -526,14 +527,14 @@ export class AgentToolDispatcher {
   ): Promise<ToolExecutionResult> {
     const title = String(args['title'] ?? '');
     const targetZoneId = String(args['targetZoneId'] ?? '');
-    if (!title || !targetZoneId) {
-      return { content: 'ERROR: title and targetZoneId are required', productive: false };
-    }
-
+    if (!title || !targetZoneId) return { content: 'ERROR: title and targetZoneId are required', productive: false };
+    const requested = args['assignedAgentId'] ? String(args['assignedAgentId']) : null;
+    const live = requested ? await requireLiveAssignee(this.deps.pool, requested) : null;
+    if (live && !live.ok) return { content: live.content, productive: false };
     const taskId = await insertTask(this.deps.pool, {
       title: this.deps.scrubber.scrub(title),
       targetZoneId,
-      assignedAgentId: args['assignedAgentId'] ? String(args['assignedAgentId']) : null,
+      assignedAgentId: requested,
       priority: Number(args['priority'] ?? 50),
       objectiveSpec: (args['objectiveSpec'] as Record<string, unknown>) ?? {},
       // The asking task is the parent, and the child inherits its campaign.

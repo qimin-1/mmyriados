@@ -153,6 +153,33 @@ export class SelfHealingService {
      * restart: the new process reads the same half-written files and fails the
      * same way, which reads as "the restart did nothing".
      */
+    /*
+     * A repair cannot be repaired.
+     *
+     * Decided BEFORE anything else in this branch, because every other action here is
+     * undoable only in theory: the workspace is cleared and `HEAL_L2_RESTART` is
+     * enqueued, and the dispatcher revives whatever that event names with an
+     * unconditional `UPDATE ... SET status = 'QUEUED'`. Testing `isRepair` *after*
+     * emitting it meant a task that had just been isolated was put straight back in
+     * the queue — measured on the live database as 96 revivals of task 8249e057 and
+     * 82 `ZONE_JOB_FINISHED` events, every one ending in the same upstream 400.
+     *
+     * Isolation is now complete as well: the agent goes back to IDLE and the exception
+     * mailbox gets a record. The old early return left the agent holding a task that
+     * would never run again, which is how `foundry-architect` sat in VERIFY_PENDING
+     * with a dead task id.
+     */
+    const isRepair = task.kind === 'HEAL_L3_REPAIR';
+    if (isRepair) {
+      await this.isolateTask(taskId, task, 'L3_REPAIR_FAILED', 'a foundry repair failed again');
+      return {
+        taskId,
+        level: 'L4_ISOLATE',
+        escalated: true,
+        reason: 'a foundry repair failed again; escalating instead of deriving another',
+      };
+    }
+
     if (task.rework_count < maxReworks) {
       await this.clearTaskWorkspace(task.target_zone_id, taskId);
       await this.deps.pool.query(
@@ -176,33 +203,6 @@ export class SelfHealingService {
       // *rejections*. Without this the guard was `0 < 3` forever and every failure
       // produced another repair task — measured on the live database as 107
       // `Heal repair for:` children under one parent.
-      /*
-       * A repair cannot be repaired. The L3 step forks a fresh task to fix output
-       * formatting; when THAT task fails the same way the ladder would derive
-       * `Heal repair for: Heal repair for: ...` — measured live as a parenthesised
-       * title three levels deep. The kind check makes the ladder stop at L4 for a
-       * repair, which is the honest outcome: foundry could not fix it either.
-       */
-      const isRepair = task.kind === 'HEAL_L3_REPAIR';
-      if (isRepair) {
-        await this.deps.pool.query(
-          `UPDATE tasks
-              SET status = 'FAILED_ESCALATED',
-                  objective_spec = COALESCE(objective_spec, '{}'::jsonb)
-                    || jsonb_build_object(
-                         'healingLevel', 'L4_ISOLATE',
-                         'isolatedReason', 'L3_REPAIR_FAILED'
-                       )
-            WHERE task_id = $1`,
-          [taskId],
-        );
-        return {
-          taskId,
-          level: 'L4_ISOLATE',
-          escalated: true,
-          reason: 'a foundry repair failed again; escalating instead of deriving another',
-        };
-      }
       const rework = await this.createFoundryRepair(taskId, task);
       await this.deps.pool.query(
         `UPDATE tasks SET rework_count = rework_count + 1 WHERE task_id = $1`,
@@ -301,6 +301,57 @@ export class SelfHealingService {
    * assigned agent", which healed into another unassigned repair — measured on the
    * live database as 64 repairs, every one of them unassigned.
    */
+  /**
+   * Isolates a task and releases everything holding on to it.
+   *
+   * The three writes are one decision: the task stops, the agent stops waiting for it,
+   * and the exception mailbox gets a record an operator can read. The previous L4 path
+   * did the first and the third but skipped the second, and the L3-repair branch did
+   * only the first — both left an agent parked on a task that would never run.
+   */
+  private async isolateTask(
+    taskId: string,
+    task: Pick<FailedTaskRow, 'title' | 'target_zone_id' | 'assigned_agent_id'>,
+    reason: string,
+    summary: string,
+  ): Promise<void> {
+    await this.deps.pool.query(
+      `UPDATE tasks
+          SET status = 'FAILED_ESCALATED',
+              objective_spec = COALESCE(objective_spec, '{}'::jsonb)
+                || jsonb_build_object(
+                     'healingLevel', 'L4_ISOLATE',
+                     'isolatedReason', $2::text
+                   )
+        WHERE task_id = $1
+          AND status NOT IN ('COMPLETED', 'FAILED_ESCALATED')`,
+      [taskId, reason],
+    );
+    if (task.assigned_agent_id) {
+      await this.deps.pool.query(
+        `UPDATE agents
+            SET lifecycle_state = 'IDLE',
+                active_task_id = NULL,
+                waiting_for_zone_id = NULL,
+                queued_since = NULL,
+                pinned_zone_id = NULL
+          WHERE agent_id = $1
+            AND (active_task_id = $2 OR active_task_id IS NULL)`,
+        [task.assigned_agent_id, taskId],
+      );
+    }
+    await this.deps.pool.query(
+      `INSERT INTO archive_events
+         (event_category, source_id, task_id, summary_text, payload_json)
+       VALUES ('EXCEPTION_MAILBOX', 'audit_ops', $1, $2, $3::jsonb)`,
+      [
+        taskId,
+        summary,
+        JSON.stringify({ title: task.title, zoneId: task.target_zone_id, reason }),
+      ],
+    );
+  }
+
   private async createFoundryRepair(taskId: string, task: FailedTaskRow): Promise<boolean> {
     try {
       const inserted = await this.deps.pool.query<{ task_id: string }>(
