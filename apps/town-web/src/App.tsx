@@ -39,17 +39,63 @@ export function App() {
    * mapping rather than re-implementing it, and nothing here is reachable by a normal
    * user (it is a property on the window, not a route).
    */
+  /*
+   * Installed once, and everything it exposes reads the store on call.
+   *
+   * Depending on `applyWsFrame` meant the cleanup deleted `window.__townGate` and the
+   * next render set it again — so a caller that grabbed the hook between the two saw
+   * `undefined`. The R8 gate hit exactly that: the readiness check passed and the call
+   * after it failed with "no hook". Reading through `getState()` removes the render
+   * dependency, so the hook appears when the console mounts and stays.
+   */
   useEffect(() => {
     const gate = {
-      applyWsFrame,
+      applyWsFrame: (frame: Parameters<typeof applyWsFrame>[0]) =>
+        useTownStore.getState().applyWsFrame(frame),
       applyRichFrame,
       warRoom: () => useRichFrames.getState().activeWarRoom,
+      /*
+       * Opening a zone panel is a store write, not a scene interaction.
+       *
+       * `FoundryView` lives inside `BuildingModal`, which mounts only when
+       * `activeInspectorTarget` names its zone. Reaching that by clicking a building
+       * needs WebGL and a screen projection, so a headless gate had no way to open the
+       * panel it is meant to check.
+       */
+      openZone: (zoneId: string) =>
+        useTownStore.getState().setInspectorTarget({ kind: 'zone', zoneId }),
+      /*
+       * Read-back for the gate.
+       *
+       * Without it a gate sees only what reached the DOM, which mixes "the store
+       * rejected the frame" with "the panel is not mounted" — two different failures
+       * that looked identical while this hook was being built.
+       */
+      debug: () => {
+        const s = useTownStore.getState();
+        return {
+          cyberpulseLines: s.cyberpulseLines.length,
+          codeFlowLines: s.cyberpulseLines.filter((l) => l.lane === 'CODE_FLOW').length,
+          lastLine: s.cyberpulseLines.at(-1)?.text ?? null,
+          inspectorKind: s.activeInspectorTarget?.kind ?? null,
+          inspectorZone:
+            s.activeInspectorTarget?.kind === 'zone' ? s.activeInspectorTarget.zoneId : null,
+        };
+      },
     };
+    /*
+     * Installed for the page's lifetime, with no cleanup.
+     *
+     * Traced in a real browser: the hook existed, `openZone` succeeded, and 2.5s later
+     * the property was gone — opening a zone panel replaces the console's tree, so the
+     * owning component unmounts and the replacement does not run this effect. A helper
+     * that disappears when the panel under test opens cannot verify that panel.
+     *
+     * Nothing here is reachable by a normal user: it is a property on the window, not a
+     * route, and every entry point forwards to something the socket already calls.
+     */
     (window as unknown as Record<string, unknown>)['__townGate'] = gate;
-    return () => {
-      delete (window as unknown as Record<string, unknown>)['__townGate'];
-    };
-  }, [applyWsFrame]);
+  }, []);
 
   useEffect(() => {
     // No session means the socket would be closed with 4001 immediately; the

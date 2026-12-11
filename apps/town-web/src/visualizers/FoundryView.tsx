@@ -42,8 +42,19 @@ export function FoundryView() {
    * store keeps them; this panel was the only consumer missing. A five-step bar
    * cannot distinguish "stuck at step 3" from "working at step 3" — the stream can.
    */
-  const codeFlow = useTownStore((s) =>
-    s.cyberpulseLines.filter((l) => l.lane === 'CODE_FLOW').slice(-40),
+  /*
+   * The selector returns the stored array, not a filtered copy.
+   *
+   * Zustand compares results by reference, so `s.cyberpulseLines.filter(...)` produced a
+   * new array on every store read: each notification looked like a change, the
+   * component re-rendered, the re-render read it again, and React stopped with #185
+   * "Maximum update depth exceeded" — the whole console blanked the moment this panel
+   * mounted. Filtering below is free because it happens once per render, not per read.
+   */
+  const pulseLines = useTownStore((s) => s.cyberpulseLines);
+  const codeFlow = useMemo(
+    () => pulseLines.filter((l) => l.lane === 'CODE_FLOW').slice(-40),
+    [pulseLines],
   );
 
   const [wish, setWish] = useState('');
