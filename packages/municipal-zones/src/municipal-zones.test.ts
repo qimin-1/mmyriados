@@ -157,6 +157,7 @@ describe('seedMunicipalTown idempotency', () => {
       'role:MINISTRY_DIRECTOR',
       'role:NEXUS_CONDUCTOR',
       'role:SENTINEL',
+      'role:SKILL_HUNTER',
       'role:WORKER_NPC',
       'role:ZONE_MANAGER',
     ]);
@@ -186,6 +187,7 @@ describe('seedMunicipalTown idempotency', () => {
       'mayor',
       'nexus-conductor',
       'sentinel',
+      'skill-hunter',
       'worker-1',
       'worker-2',
     ]);

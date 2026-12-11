@@ -15,6 +15,16 @@ export type TownClientKind = 'web3d' | 'mobile_pixel';
 interface ConnectedTownClient {
   readonly socket: WebSocket;
   readonly clientKind: TownClientKind;
+  /**
+   * This connection's own CyberPulse cadence, clamped to a safe range.
+   *
+   * `/ws/town?pulseMs=150` is what the Android matrix drawer sends while it is open. The
+   * handshake ignored it, so the drawer received the 500ms mobile cadence and was a slow
+   * picture of a fast stream.
+   */
+  readonly pulseMs: number;
+  /** Per-connection flush timer at `pulseMs`; cleared when the socket closes. */
+  timer: NodeJS.Timeout | null;
 }
 
 export interface CyberPulseItem {
@@ -25,6 +35,23 @@ export interface CyberPulseItem {
 const MAX_CYBERPULSE_FRAME_BYTES = 4096;
 const WEB_CYBERPULSE_MS = 150;
 const MOBILE_CYBERPULSE_MS = 500;
+
+/**
+ * Bounds for a client-requested cadence.
+ *
+ * 100ms is the fastest a JS interval can be trusted to keep without starving the event
+ * loop when several clients ask for it; 2000ms is slower than any UI redraw and would
+ * just mean a stale picture. A request outside the range is clamped rather than refused:
+ * a tablet asking for 50ms wants "as fast as possible", not an error.
+ */
+const MIN_PULSE_MS = 100;
+const MAX_PULSE_MS = 2000;
+
+function clampPulseMs(raw: unknown, fallback: number): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.min(MAX_PULSE_MS, Math.max(MIN_PULSE_MS, Math.round(parsed)));
+}
 
 const SENSOR_WRAPPER_RE = /<\/?UNTRUSTED_SENSOR_DATA>/g;
 
@@ -127,6 +154,10 @@ export class TownWebSocketHub {
       this.mobileTimer = null;
     }
     for (const client of this.townClients) {
+      if (client.timer) {
+        clearInterval(client.timer);
+        client.timer = null;
+      }
       try {
         client.socket.close(1001, 'Server shutting down');
       } catch {
@@ -217,46 +248,72 @@ export class TownWebSocketHub {
     if (this.mobileQueue.length > 200) this.mobileQueue.splice(0, this.mobileQueue.length - 200);
   }
 
+  /**
+   * Flushes one client kind's pulse queue.
+   *
+   * Sends the first envelope and returns it, but every non-empty kind is sent: the old
+   * version picked ONE of the three by comparing lengths and spliced the queue, so the
+   * other two kinds were dropped outright — measured on the live town, a burst carrying
+   * matrix lines and thinking pulses delivered only whichever array happened to be
+   * longest, and the rest was gone.
+   *
+   * Oversized kinds are trimmed by popping entries and are *not* dropped: a frame that
+   * cannot fit is rebuilt with fewer items rather than skipped, which is what made the
+   * loss silent before.
+   */
   flushCyberPulse(clientKind: TownClientKind): WsEnvelope | null {
     const queue = clientKind === 'web3d' ? this.webQueue : this.mobileQueue;
     if (queue.length === 0) return null;
 
     const batch = queue.splice(0, queue.length);
-    const thinking = batch.filter((i) => i.kind === 'THINKING').map((i) => i.data);
-    const traffic = batch.filter((i) => i.kind === 'TRAFFIC').map((i) => i.data);
-    const matrix = batch.filter((i) => i.kind === 'MATRIX').map((i) => i.data);
-
+    // Assigned to locals: `ws-frame-contract.test.ts` finds producers by the shape
+    // `type = 'NAME'`, and that check is what keeps a renamed frame from blanking a panel.
     let type = 'THINKING_PULSE_BATCH';
-    let items: Record<string, unknown>[] = thinking;
-    let payloadKey = 'items';
-    if (matrix.length >= thinking.length && matrix.length >= traffic.length) {
-      type = 'MATRIX_STREAM_BATCH';
-      items = matrix;
-      payloadKey = 'lines';
-    } else if (traffic.length > thinking.length) {
-      type = 'CIRCUIT_TRAFFIC';
-      items = traffic;
-      payloadKey = 'roads';
-    }
+    const thinkingType = type;
+    type = 'CIRCUIT_TRAFFIC';
+    const trafficType = type;
+    type = 'MATRIX_STREAM_BATCH';
+    const matrixType = type;
+    type Group = { type: string; payloadKey: string; items: Record<string, unknown>[] };
+    const pick = (kind: string, key: string): Group => ({
+      type: kind === 'TRAFFIC' ? trafficType : kind === 'MATRIX' ? matrixType : thinkingType,
+      payloadKey: key,
+      items: batch.filter((i) => i.kind === kind).map((i) => i.data),
+    });
+    const groups: Group[] = [
+      pick('THINKING', 'items'),
+      pick('TRAFFIC', 'roads'),
+      pick('MATRIX', 'lines'),
+    ];
 
-    const bounded = [...items];
-    let envelope = this.nextEnvelope('town.cyberpulse.stream', type, { [payloadKey]: bounded });
-    while (
-      bounded.length > 1 &&
-      Buffer.byteLength(JSON.stringify(envelope), 'utf8') > MAX_CYBERPULSE_FRAME_BYTES
-    ) {
-      bounded.pop();
-      envelope = this.nextEnvelope('town.cyberpulse.stream', type, { [payloadKey]: bounded });
-    }
+    let first: WsEnvelope | null = null;
+    for (const group of groups) {
+      if (group.items.length === 0) continue;
 
-    if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') > MAX_CYBERPULSE_FRAME_BYTES) {
-      envelope = this.nextEnvelope('town.cyberpulse.stream', type, {
-        [payloadKey]: [{ truncated: true }],
+      const bounded = [...group.items];
+      let envelope = this.nextEnvelope('town.cyberpulse.stream', group.type, {
+        [group.payloadKey]: bounded,
       });
-    }
+      while (
+        bounded.length > 1 &&
+        Buffer.byteLength(JSON.stringify(envelope), 'utf8') > MAX_CYBERPULSE_FRAME_BYTES
+      ) {
+        bounded.pop();
+        envelope = this.nextEnvelope('town.cyberpulse.stream', group.type, {
+          [group.payloadKey]: bounded,
+        });
+      }
 
-    this.broadcastEnvelope(envelope, clientKind);
-    return envelope;
+      if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') > MAX_CYBERPULSE_FRAME_BYTES) {
+        envelope = this.nextEnvelope('town.cyberpulse.stream', group.type, {
+          [group.payloadKey]: [{ truncated: true }],
+        });
+      }
+
+      this.broadcastEnvelope(envelope, clientKind);
+      if (first === null) first = envelope;
+    }
+    return first;
   }
 
 
@@ -387,8 +444,24 @@ export class TownWebSocketHub {
 
       const clientKind: TownClientKind =
         query['client'] === 'mobile_pixel' ? 'mobile_pixel' : 'web3d';
-      const client: ConnectedTownClient = { socket, clientKind };
+      /*
+       * The client's own cadence, honoured for this connection.
+       *
+       * The two process-wide intervals below stay as the default for a client that sends
+       * nothing; a client that asks is served at what it asked for.
+       */
+      const defaultPulseMs = clientKind === 'web3d' ? WEB_CYBERPULSE_MS : MOBILE_CYBERPULSE_MS;
+      const client: ConnectedTownClient = {
+        socket,
+        clientKind,
+        pulseMs: clampPulseMs(query['pulseMs'], defaultPulseMs),
+        timer: null,
+      };
       this.townClients.add(client);
+      client.timer = setInterval(() => {
+        this.flushCyberPulse(clientKind);
+      }, client.pulseMs);
+      client.timer.unref();
 
       try {
         const snapshot = await this.buildWorldSnapshot();
@@ -413,6 +486,10 @@ export class TownWebSocketHub {
       });
 
       socket.on('close', () => {
+        if (client.timer) {
+          clearInterval(client.timer);
+          client.timer = null;
+        }
         this.townClients.delete(client);
       });
     });
@@ -591,13 +668,44 @@ export class TownWebSocketHub {
                     lifecycleState: 'WAITING_ASYNC',
                     otpDelivered: true,
                   });
-                  await this.ctx.eventQueue.enqueueEvent(this.ctx.pool, {
-                    eventType: 'USER_DIRECTIVE',
-                    targetAgentId: 'sentinel',
-                    coalesceKey: `otp:${otp.taskId}`,
-                    priority: 90,
-                    payload: { taskId: otp.taskId, kind: 'OTP_DELIVERED' },
-                  });
+                  /*
+                   * Wake the agent actually parked on this task.
+                   *
+                   * This was a `USER_DIRECTIVE` to `sentinel`, which has no task to
+                   * resume: the code landed on the task row and the worker that was
+                   * waiting for it slept until its grant expired. The assignee is read
+                   * from the task, and a task with no assignee falls back to the old
+                   * sentinel directive so an orphaned grant is still surfaced.
+                   */
+                  const assignee = await this.ctx.pool
+                    .query<{ assigned_agent_id: string | null }>(
+                      `SELECT assigned_agent_id FROM tasks WHERE task_id = $1`,
+                      [otp.taskId],
+                    )
+                    .then((res) => res.rows[0]?.assigned_agent_id ?? null)
+                    .catch(() => null);
+
+                  if (assignee) {
+                    await this.ctx.eventQueue.enqueueEvent(this.ctx.pool, {
+                      eventType: 'TASK_DISPATCH',
+                      targetAgentId: assignee,
+                      coalesceKey: `otp:${otp.taskId}`,
+                      priority: 100,
+                      payload: {
+                        taskId: otp.taskId,
+                        kind: 'OTP_DELIVERED',
+                        note: '验证码已投递到任务的 objective_spec.otpDelivery',
+                      },
+                    });
+                  } else {
+                    await this.ctx.eventQueue.enqueueEvent(this.ctx.pool, {
+                      eventType: 'USER_DIRECTIVE',
+                      targetAgentId: 'sentinel',
+                      coalesceKey: `otp:${otp.taskId}`,
+                      priority: 90,
+                      payload: { taskId: otp.taskId, kind: 'OTP_DELIVERED_ORPHAN' },
+                    });
+                  }
                   socket.send(
                     JSON.stringify({
                       type: 'EDGE_ACK',

@@ -14,12 +14,34 @@
  * Step 4 re-verifying is the point: this module cannot approve anything it did
  * not actually inspect.
  */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
 import { cfg } from '@ai-town/shared-types';
 import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
+import { releaseAgent } from './task-executor-repo.js';
 import { readZoneProbeDeclarations, type ZoneProbeDeclaration } from './zone-probe-declarations.js';
 import { runZoneProbes } from './zone-probe-runner.js';
+
+/**
+ * Phrases that mean the worker itself said the task did not succeed.
+ *
+ * Matched against the summary, not against the objective: a task *about* fixing
+ * blocked behaviour must not trip its own review. The list is deliberately literal —
+ * these are the forms the workers actually emit, taken from the live checkpoints.
+ */
+const BLOCKED_SIGNAL =
+  /(状态[:：]\s*BLOCKED|状态[:：]\s*FAILED|未能修复|未宣称修复|无法修复|未完成|不能完成|失败[:：]|未通过|NOT[- ]?FIXED|STILL[- ]?BROKEN|BLOCKED)/i;
+
+/** True when the summary says, in the worker's own words, that it did not finish. */
+export function summaryReportsBlocked(evidence: string): boolean {
+  const at = evidence.indexOf('summary=');
+  if (at < 0) return false;
+  const summary = evidence.slice(at, evidence.indexOf('\n', at) < 0 ? undefined : evidence.indexOf('\n', at));
+  return BLOCKED_SIGNAL.test(summary);
+}
 
 export interface ReviewerRunnerDeps {
   pool: Pool;
@@ -182,6 +204,21 @@ export class ReviewerRunner {
     // ---- 3) reviewer model decides ---------------------------------------
     const decision = await this.askReviewer(task, reviewerId, evidence);
 
+    /*
+     * A blocked summary overrides any model verdict.
+     *
+     * The model can be talked into an approval by a confident summary; the worker's own
+     * words cannot. Measured case: summary `状态：BLOCKED，未宣称修复。` with a reviewer
+     * that answered APPROVE.
+     */
+    if (decision.verdict === 'APPROVE' && summaryReportsBlocked(evidence)) {
+      decision.verdict = 'REJECT';
+      decision.reason =
+        'blocked by evidence: the summary reports the work as BLOCKED or unfixed (' +
+        decision.reason.slice(0, 160) +
+        ')';
+    }
+
     // ---- 4) apply, with the gateway re-verifying the HMAC -----------------
     try {
       const applied = await this.deps.gateway.approveOrRejectTask({
@@ -217,6 +254,27 @@ export class ReviewerRunner {
       });
       return { taskId, verdict: 'SKIPPED', status: task.status, reason };
     }
+  }
+
+  /**
+   * The task workspace, as counts and the newest file names.
+   *
+   * A workspace with zero files is the single strongest signal that a run produced
+   * nothing, and it was the one thing the reviewer never saw: the checkpoint summary is
+   * written by the worker itself.
+   */
+  private async describeWorkspace(task: ReviewTaskRow): Promise<string> {
+    const zoneDir = path.join(this.deps.dataDir!, 'zones-workspaces', task.target_zone_id, 'tasks', task.task_id);
+    let files: string[] = [];
+    try {
+      const entries = await fs.readdir(zoneDir, { withFileTypes: true, recursive: true });
+      files = entries.filter((e) => e.isFile()).map((e) => e.name);
+    } catch {
+      return 'workspace: absent (the task wrote nothing to its sandbox)';
+    }
+    if (files.length === 0) return 'workspace: empty (the task wrote nothing to its sandbox)';
+    const shown = files.slice(0, 12).join(', ');
+    return `workspace: ${String(files.length)} file(s): ${shown}${files.length > 12 ? ', …' : ''}`;
   }
 
   /** Reads what the task actually produced; empty output is a real signal. */
@@ -256,9 +314,44 @@ export class ReviewerRunner {
           ? `zoneProbes: declaration unreadable (${declared.error})`
           : '';
 
+    /*
+     * What the task left on disk, and whether the artifacts it declared actually landed
+     * in the depot. Neither was visible to the reviewer before: `task_checkpoints` only
+     * holds what the worker chose to write, so a run that produced nothing at all and a
+     * run that produced everything read the same.
+     */
+    const artifacts = await this.deps.pool
+      .query<{ total: string; landed: string; names: string | null }>(
+        `SELECT COUNT(*)::text AS total,
+                COUNT(d.id)::text AS landed,
+                string_agg(a.artifact_key, ', ') AS names
+           FROM tasks t
+           LEFT JOIN LATERAL jsonb_array_elements_text(
+                  COALESCE(t.output_artifacts, '[]'::jsonb)
+                ) AS a(artifact_key) ON TRUE
+           LEFT JOIN depot_artifacts d
+                  ON d.artifact_key = a.artifact_key AND d.task_id = t.task_id
+          WHERE t.task_id = $1`,
+        [task.task_id],
+      )
+      .catch(() => null);
+    const artifactRow = artifacts?.rows[0];
+    const declaredCount = Number(artifactRow?.total ?? 0);
+    const landedCount = Number(artifactRow?.landed ?? 0);
+    const artifactReport =
+      declaredCount === 0
+        ? 'artifacts: none declared'
+        : `artifacts: ${String(landedCount)}/${String(declaredCount)} landed` +
+          (artifactRow?.names ? ` (${artifactRow.names.slice(0, 200)})` : '');
+
+    const workspaceReport = this.deps.dataDir
+      ? await this.describeWorkspace(task)
+      : 'workspace: not inspected (no dataDir)';
+
     return this.deps.scrubber.scrub(
       `objective=${objective}\nsummary=${summary || '(workers produced no summary)'}\n` +
-        `tokens=${task.tokens_consumed}\nrework=${task.rework_count}` +
+        `tokens=${task.tokens_consumed}\nrework=${task.rework_count}\n` +
+        `${artifactReport}\n${workspaceReport}` +
         (probeReport ? `\n${probeReport}` : ''),
     );
   }
@@ -303,20 +396,22 @@ export class ReviewerRunner {
       });
       const text = (res.message.content ?? '').trim();
       /*
-       * An empty answer is not a rejection.
+       * No verdict text means no approval.
        *
-       * `content` can be empty while the model used its whole budget thinking, and
-       * the old reading turned that into REJECT — punishing the worker for the
-       * reviewer's budget. The fallback below already encodes the honest rule (did
-       * the worker produce anything?), so an empty answer defers to it instead of
-       * inventing a verdict.
+       * `content` is routinely empty when a reasoning model spends its budget thinking.
+       * The old rule read "the summary looked non-empty" as an approval, which is how
+       * tasks whose summary said `状态：BLOCKED，未宣称修复。` were marked COMPLETED —
+       * found by id as 0b0919da and 3302f4d5. An absent verdict is not a yes.
+       *
+       * A reviewer that produced nothing did not inspect anything, so the task goes back
+       * for human review rather than being closed on the strength of its own summary.
        */
       if (text.length === 0) {
-        const producedSomething =
-          evidence.includes('summary=') && !evidence.includes('(workers produced no summary)');
         return {
-          verdict: producedSomething ? 'APPROVE' : 'REJECT',
-          reason: 'reviewer returned no text (budget spent thinking); judged on evidence alone',
+          verdict: 'REJECT',
+          reason:
+            'reviewer returned no verdict (budget spent thinking); ' +
+            'the work is unverified, so it stays open for human review',
         };
       }
       const verdict = /APPROVE/i.test(text) && !/REJECT/i.test(text.slice(0, 12))
@@ -336,26 +431,39 @@ export class ReviewerRunner {
        */
       const raw = err instanceof Error ? err.message : String(err);
       const throttled = /429|rate.?limit|tpm exhausted|quota_exceeded/i.test(raw);
-      const producedSomething =
-        evidence.includes('summary=') && !evidence.includes('(workers produced no summary)');
       const reason =
         `reviewer model unavailable (${raw.slice(0, 80)}); ` +
-        (throttled ? 'upstream throttled, judged on evidence alone' : 'deterministic fallback');
-      // A throttled reviewer cannot judge, so the worker's own record decides.
-      return { verdict: producedSomething ? 'APPROVE' : 'REJECT', reason };
+        (throttled ? 'upstream throttled' : 'call failed') +
+        ', so the work is unverified and stays open for human review';
+      /*
+       * Never an approval on this path.
+       *
+       * The previous rule approved whenever the summary looked non-empty — the reviewer
+       * was unreachable, so its own absence of inspection became a pass. A rejected
+       * reviewer verdict costs one rework; a false approval ships unverified work, which
+       * is the failure the whole review step exists to prevent.
+       */
+      return { verdict: 'REJECT', reason };
     }
   }
 
   private async markApproved(task: ReviewTaskRow, reviewerId: string): Promise<void> {
-    await this.deps.pool.query(
-      `UPDATE agents
-          SET lifecycle_state = 'IDLE', pinned_zone_id = NULL,
-              active_task_id = NULL, current_zone_id = home_zone_id
-        WHERE agent_id IN (
-          SELECT assigned_agent_id FROM tasks WHERE task_id = $1
-        ) OR agent_id = $2`,
-      [task.task_id, reviewerId],
+    /*
+     * Both agents go through `releaseAgent`, not a bare UPDATE.
+     *
+     * The hand-written UPDATE left the `zone_leases` row open until its TTL and never
+     * enqueued `ZONE_SLOT_OPENED`, so the next agent waiting on that zone slept through a
+     * slot that was already free. `releaseAgent` releases the lease, resets the agent and
+     * wakes the door queue in one transaction.
+     */
+    const assignees = await this.deps.pool.query<{ assigned_agent_id: string | null }>(
+      `SELECT assigned_agent_id FROM tasks WHERE task_id = $1`,
+      [task.task_id],
     );
+    for (const row of assignees.rows) {
+      if (row.assigned_agent_id) await releaseAgent(this.deps.pool, row.assigned_agent_id);
+    }
+    await releaseAgent(this.deps.pool, reviewerId);
 
     // Archive the verdict as a level-5 voucher so the annals can be drilled to it.
     await this.deps.pool.query(

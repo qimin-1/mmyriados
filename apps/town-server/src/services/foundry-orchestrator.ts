@@ -51,6 +51,25 @@ export interface FoundryDeps {
   /** Host binaries the generated adapter may rely on. */
   probeHostTools?: () => Promise<string[]>;
   /**
+   * Prior-art search for a wish.
+   *
+   * Absent means "build from scratch", which is what a host with no outbound network
+   * wants. The entrypoint supplies `scoutForWish`; a test supplies neither.
+   */
+  scoutForWish?: (wishText: string) => Promise<{
+    ok: boolean;
+    candidates: ReadonlyArray<{
+      fullName: string;
+      htmlUrl: string;
+      description: string;
+      license: string | null;
+      licenseClass: string;
+      fit: number;
+    }>;
+    recommendation: 'import' | 'self-build' | 'needs-owner-approval';
+    reason: string;
+  }>;
+  /**
    * Admission gate for a new zone (spec §1.3, `NEW_ZONE_INSTALL`).
    *
    * Absent means "register immediately", which is what a host without an
@@ -125,6 +144,37 @@ export class FoundryOrchestrator {
     }
 
     try {
+      /*
+       * ---- 0. prior art, before a single file is written ------------------
+       *
+       * This path never looked. A wish that already has three maintained implementations
+       * was authored from scratch every time, and a copyleft match was wrapped without the
+       * owner ever being asked.
+       */
+      let priorArt = '';
+      if (task.kind === 'FOUNDRY_WISH' && this.deps.scoutForWish) {
+        this.pulse(task.taskId, 'scouting prior art');
+        const scouted = await this.deps
+          .scoutForWish(task.wishText)
+          .catch(() => ({ ok: false, candidates: [], recommendation: 'self-build' as const, reason: 'scout failed' }));
+        this.pulse(task.taskId, `scout: ${scouted.reason}`);
+        if (scouted.recommendation === 'needs-owner-approval') {
+          return { ok: false, reason: `prior art needs approval: ${scouted.reason}`, rounds: 0 };
+        }
+        if (scouted.recommendation === 'import' && scouted.candidates.length > 0) {
+          // Handed to the author as prior art rather than cloned: the author decides how
+          // much of it to reuse, and a shallow read keeps the round's deadline intact.
+          priorArt = scouted.candidates
+            .slice(0, 3)
+            .map(
+              (c) =>
+                `- ${c.fullName} (${c.license ?? 'no licence'}, fit ${c.fit.toFixed(2)}): ` +
+                `${c.description} ${c.htmlUrl}`,
+            )
+            .join('\n');
+        }
+      }
+
       // ---- 1. scaffold ---------------------------------------------------
       const template = SCAFFOLD_BY_KIND[task.kind] ?? 'tpl-local-cli';
       await this.copyScaffold(template, zoneDir);
@@ -156,6 +206,7 @@ export class FoundryOrchestrator {
         kind: task.kind,
         ...(upstream ? { upstream } : {}),
         ...(hostTools.length > 0 ? { hostTools } : {}),
+        ...(priorArt.length > 0 ? { priorArt } : {}),
       };
 
       // ---- 3..4. author -> validate -> smoke, bounded --------------------
@@ -402,6 +453,9 @@ export class FoundryOrchestrator {
      * 23505. Retrying with the next free slot is the difference between "the
      * avenue was briefly contended" and "the whole build is lost".
      */
+    let placed = false;
+    let attemptX = slot.x;
+    let attemptZ = slot.z;
     const zoneInput = {
       zoneId,
       displayName:
@@ -420,15 +474,14 @@ export class FoundryOrchestrator {
       runtimeStatus: 'ONLINE',
       maxActionSlots:
         typeof manifest['max_action_slots'] === 'number' ? manifest['max_action_slots'] : 2,
-      gridX: slot.x,
-      gridZ: slot.z,
+      // Overwritten on every attempt below; kept consistent with the first allocation
+      // rather than pointing at whatever the allocator saw before the retries.
+      gridX: attemptX,
+      gridZ: attemptZ,
       manifestJson: manifestRaw,
       uiSchemaJson: uiRaw,
     };
 
-    let placed = false;
-    let attemptX = slot.x;
-    let attemptZ = slot.z;
     for (let attempt = 0; attempt < 40; attempt += 1) {
       try {
         await upsertZone(this.deps.pool, { ...zoneInput, gridX: attemptX, gridZ: attemptZ });
@@ -477,11 +530,20 @@ export class FoundryOrchestrator {
       .then((r) => r.rows[0] ?? null)
       .catch(() => null);
 
+    /*
+     * The coordinates that actually landed, not the ones that lost the race.
+     *
+     * `slot.x/slot.z` came from the allocator's first read. When a concurrent build took
+     * that cell, the retry wrote `attemptX/attemptZ` and the frame still carried the old
+     * pair — so every consumer placed the building on top of the other one until a reload.
+     */
+    const landedX = Number(zoneRow?.['grid_x'] ?? attemptX);
+    const landedZ = Number(zoneRow?.['grid_z'] ?? attemptZ);
     this.deps.wsHub.publishVisual('ZONE_REGISTERED', {
       zoneId,
       displayName: title,
-      gridX: slot.x,
-      gridZ: slot.z,
+      gridX: landedX,
+      gridZ: landedZ,
       reusedSlot: slot.reused,
       ...(zoneRow ? { zone: zoneRow } : {}),
     });

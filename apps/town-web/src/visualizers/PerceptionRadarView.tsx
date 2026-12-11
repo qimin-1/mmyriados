@@ -211,10 +211,15 @@ export function PerceptionRadarView() {
      */
     const zoneKey = effectiveRelayZone;
     try {
-      await townApi.sendAgentMessage('sentinel', {
-        content: `[SCREEN_TAP] zone=${zoneKey} x=${String(xPercent)}% y=${String(yPercent)}%`,
-        chatMode: 'DIRECTIVE',
-      });
+      /*
+       * The formal tap route, not a chat message to `sentinel`.
+       *
+       * The sentinel cannot touch a screen: it has no desktop control and no task to
+       * resume, so the tap became a chat line nobody acted on. This route finds the task
+       * actually parked in `SUSPENDED_HUMAN_ASSIST` for the zone, records the coordinates
+       * on it and dispatches its executor.
+       */
+      await townApi.postScreenTap(zoneKey, { x: xPercent, y: yPercent });
       addToast({
         title: '已回传点击',
         message: `(${String(xPercent)}%, ${String(yPercent)}%)`,

@@ -3,6 +3,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ClipboardEvent,
   type DragEvent,
   type ReactNode,
 } from 'react';
@@ -298,6 +299,30 @@ export function AgentChatModal() {
     ingestFiles(e.dataTransfer.files);
   };
 
+  /**
+   * Pasted files and screenshots.
+   *
+   * A drop and a file picker were handled; Ctrl+V was not, and a pasted screenshot is the
+   * most common attachment there is. A clipboard image is frequently only in `items`
+   * (with `kind === 'file'`) and absent from `files`, so both are read. When something was
+   * pasted the default is suppressed — otherwise the browser would paste the filename as
+   * text into the message as well.
+   */
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const fromFiles = Array.from(e.clipboardData.files ?? []);
+    const fromItems = Array.from(e.clipboardData.items ?? [])
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    const pasted = fromFiles.length > 0 ? fromFiles : fromItems;
+    if (pasted.length === 0) return;
+
+    e.preventDefault();
+    const transfer = new DataTransfer();
+    for (const file of pasted) transfer.items.add(file);
+    ingestFiles(transfer.files);
+  };
+
   const handleSend = () => {
     const trimmed = draft.trim();
     if (!trimmed && pendingAttachments.length === 0) return;
@@ -456,6 +481,8 @@ export function AgentChatModal() {
             <textarea
               value={promptText}
               onChange={(e) => setPromptText(e.target.value)}
+              /* Screenshots arrive here; without this the image was dropped on the floor. */
+              onPaste={handlePaste}
               className="flex-1 rounded-2xl bg-slate-950/85 border border-slate-700 p-3 font-mono text-slate-100 holo-scroll resize-none"
             />
             <div className="flex flex-wrap items-center gap-2">

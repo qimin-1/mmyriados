@@ -228,10 +228,24 @@ export class SelfHealingService {
         WHERE task_id = $1`,
       [taskId],
     );
+    /*
+     * Once per incident, not once per evaluation.
+     *
+     * The ladder re-evaluates a task on every pass, so this insert ran again each time and
+     * one deployment accumulated 2895 `EXCEPTION_MAILBOX` rows across 18 tasks. The pair
+     * (task, text) identifies the incident; a task that escalates again later with a
+     * different reason still gets its own row.
+     */
     await this.deps.pool.query(
       `INSERT INTO archive_events
          (event_category, source_id, task_id, summary_text, payload_json)
-       VALUES ('EXCEPTION_MAILBOX', 'audit_ops', $1, $2, $3::jsonb)`,
+       SELECT 'EXCEPTION_MAILBOX', 'audit_ops', $1, $2, $3::jsonb
+        WHERE NOT EXISTS (
+          SELECT 1 FROM archive_events
+           WHERE event_category = 'EXCEPTION_MAILBOX'
+             AND task_id = $1
+             AND summary_text = $2
+        )`,
       [
         taskId,
         `task isolated after ${l1Max} retries and ${maxReworks} reworks`,
@@ -340,10 +354,17 @@ export class SelfHealingService {
         [task.assigned_agent_id, taskId],
       );
     }
+    // Same guard as the isolation writer: one row per (task, summary).
     await this.deps.pool.query(
       `INSERT INTO archive_events
          (event_category, source_id, task_id, summary_text, payload_json)
-       VALUES ('EXCEPTION_MAILBOX', 'audit_ops', $1, $2, $3::jsonb)`,
+       SELECT 'EXCEPTION_MAILBOX', 'audit_ops', $1, $2, $3::jsonb
+        WHERE NOT EXISTS (
+          SELECT 1 FROM archive_events
+           WHERE event_category = 'EXCEPTION_MAILBOX'
+             AND task_id = $1
+             AND summary_text = $2
+        )`,
       [
         taskId,
         summary,

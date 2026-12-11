@@ -51,10 +51,11 @@ class NotificationRelay : NotificationListenerService() {
                     occurredAt = occurredAt,
                 ),
             )
-            context.startService(
-                Intent(context, EdgeUploaderService::class.java)
-                    .setAction(EdgeUploaderService.ACTION_DRAIN),
-            )
+            /*
+             * Same reason as the SMS receiver: a notification listener runs without a
+             * visible activity, so the start has to be a foreground one.
+             */
+            EdgeUploaderService.startDrain(context)
         }
     }
 

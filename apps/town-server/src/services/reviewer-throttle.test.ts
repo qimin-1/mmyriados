@@ -1,15 +1,20 @@
 /**
- * The reviewer must not turn its own throttling into the worker's failure.
+ * What happens when the reviewer itself cannot answer.
  *
  * Measured on the live town: an exhausted upstream TPM pool made `askReviewer` throw,
  * the catch turned that into REJECT, and a task whose work was finished burned three
- * reworks before going terminal. Two defects are pinned here:
+ * reworks before going terminal. The fix at the time made both the empty-answer path and
+ * the throw path fall back to "the summary looked non-empty, so APPROVE".
+ *
+ * That fallback was itself the bug: the same rule marked tasks COMPLETED whose own
+ * summary read `状态：BLOCKED，未宣称修复。` (`0b0919da`, `3302f4d5`). A reviewer that
+ * produced no verdict did not inspect anything, so the task stays open for human review.
+ *
+ * Two defects are pinned here now:
  *
  *   * 120 tokens was not enough for a model that thinks before answering — the whole
- *     budget went into `reasoning_content` and `content` came back empty, which the
- *     old code read as REJECT;
- *   * a throttled reviewer cannot judge at all, so the worker's own record decides
- *     instead of a verdict invented from a network error.
+ *     budget went into `reasoning_content` and `content` came back empty;
+ *   * absence of a verdict is never an approval, whatever the summary looks like.
  */
 import { describe, expect, it, vi } from 'vitest';
 
@@ -63,13 +68,19 @@ function runner(chatCompletion: (input: Record<string, unknown>) => Promise<unkn
   return { instance, applied };
 }
 
-describe('a throttled reviewer does not fail the worker', () => {
-  it('approves a finished task when the upstream is rate limited', async () => {
+describe('a reviewer that cannot answer leaves the work unverified', () => {
+  it('does not approve a task just because the upstream was rate limited', async () => {
     const { instance, applied } = runner(async () => {
       throw new Error('Upstream HTTP 429: resource pool tpm exhausted');
     });
     await instance.runReview(TASK.task_id).catch(() => null);
-    expect(applied[0]?.verdict).toBe('APPROVE');
+    /*
+     * The previous assertion here was APPROVE, on the theory that a throttled reviewer
+     * should not punish the worker. It does not punish the worker either way — a REJECT
+     * sends the task to rework or to a human — but an approval lets unverified work
+     * through, which is the failure the whole review step exists to prevent.
+     */
+    expect(applied[0]?.verdict).toBe('REJECT');
   });
 
   it('still rejects when the worker produced nothing, throttled or not', async () => {
@@ -95,14 +106,18 @@ describe('a throttled reviewer does not fail the worker', () => {
     expect(seenMaxTokens).toBeGreaterThanOrEqual(512);
   });
 
-  it('an empty answer defers to the evidence instead of inventing a rejection', async () => {
+  it('an empty answer is not read as approval', async () => {
     const { instance, applied } = runner(async () => ({
       // Reasoning models can spend the budget thinking and return no content.
       message: { content: '' },
       usage: { totalTokens: 900 },
     }));
     await instance.runReview(TASK.task_id).catch(() => null);
-    // The evidence has a summary, so an empty answer must not read as REJECT.
-    expect(applied[0]?.verdict).toBe('APPROVE');
+    /*
+     * An empty `content` means the reviewer inspected nothing and said nothing. Reading it
+     * as APPROVE on the strength of the worker's own summary is exactly how two BLOCKED
+     * tasks were closed as COMPLETED.
+     */
+    expect(applied[0]?.verdict).toBe('REJECT');
   });
 });

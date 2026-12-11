@@ -47,7 +47,25 @@ import kotlinx.coroutines.withContext
  * so "tap delivered" is never claimed without one.
  */
 @Composable
-fun ScreenRelayPanel(store: CredentialStore, zoneId: String = "zone.perception") {
+fun ScreenRelayPanel(
+    store: CredentialStore,
+    /**
+     * The zone that asked for a person.
+     *
+     * Taken from the `HumanScreenAssist` frame that opened this tab. The old default was a
+     * fixed `zone.perception`, so the panel polled a zone that had not asked for help and
+     * the tap went to the wrong place — the frame looked plausible and was for someone
+     * else's screen.
+     */
+    zoneId: String,
+    /**
+     * The task parked in `SUSPENDED_HUMAN_ASSIST`, or null when nothing is parked.
+     *
+     * `completeHandoff` needs it: without one there is nothing to requeue, and the old
+     * call passed `null` from every state, so the button could only ever throw.
+     */
+    taskId: String?,
+) {
     val scope = rememberCoroutineScope()
     val api = remember(store) { HandoffApi(store) }
     var frame by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
@@ -150,14 +168,24 @@ fun ScreenRelayPanel(store: CredentialStore, zoneId: String = "zone.perception")
             OutlinedButton(onClick = { paused = !paused }) {
                 Text(if (paused) "继续刷新" else "暂停刷新")
             }
-            Button(onClick = {
-                scope.launch {
-                    runCatching { withContext(Dispatchers.IO) { api.completeHandoff() } }
-                        .onSuccess { lastTap = "已交还 AI" }
-                        .onFailure { lastTap = "交还失败：${it.message}" }
-                }
-            }) {
-                Text("完成验证，交还 AI")
+            /*
+             * Disabled with a reason rather than enabled and throwing.
+             *
+             * `completeHandoff(null)` raises `没有待交还的任务`; a button that always fails is
+             * worse than a button that says it has nothing to do.
+             */
+            Button(
+                enabled = taskId != null,
+                onClick = {
+                    val id = taskId ?: return@Button
+                    scope.launch {
+                        runCatching { withContext(Dispatchers.IO) { api.completeHandoff(id) } }
+                            .onSuccess { lastTap = "已交还 AI" }
+                            .onFailure { lastTap = "交还失败：${it.message}" }
+                    }
+                },
+            ) {
+                Text(if (taskId == null) "暂无待交还的任务" else "完成验证，交还 AI")
             }
         }
     }

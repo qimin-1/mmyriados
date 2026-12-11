@@ -254,6 +254,18 @@ export const townApi = {
         attachments: body.attachments ?? [],
       }),
     }),
+  /**
+   * One tap on a relayed screen, routed to the task that is waiting for a person.
+   *
+   * Answers 409 when nothing is parked in that zone: there is no task to act on, and a
+   * tap that silently went nowhere is what the sentinel path did.
+   */
+  postScreenTap: (zoneId: string, body: { x: number; y: number; taskId?: string }) =>
+    requestJson<{ ok: boolean; taskId?: string; agentId?: string }>(
+      `/api/screen/${encodeURIComponent(zoneId)}/tap`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+
   abortAgent: (agentId: string) =>
     requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/abort`, { method: 'POST' }),
 

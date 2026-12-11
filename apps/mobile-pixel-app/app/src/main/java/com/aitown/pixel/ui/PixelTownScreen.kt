@@ -14,6 +14,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -245,7 +246,13 @@ fun PixelTownScreen() {
                 }
                 1 -> ApprovalPanel(store = store, refreshKey = approvalRefresh)
                 2 -> MobileReportPanel(store = store)
-                3 -> ScreenRelayPanel(store = store)
+                // Both come from the frame that opened this tab; before, the panel got
+                // neither, so it polled a hardcoded zone and the handoff button could only throw.
+                3 -> ScreenRelayPanel(
+                    store = store,
+                    zoneId = screenAssist?.zoneId ?: "zone.perception",
+                    taskId = screenAssist?.taskId,
+                )
                 4 -> PairingPanel(
                     paired = paired,
                     store = store,
@@ -253,6 +260,7 @@ fun PixelTownScreen() {
                         paired = true
                         EdgeUploaderService.start(context)
                     },
+                    onUnpaired = { paired = false },
                 )
                 5 -> Column(
                     modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -328,6 +336,13 @@ private fun EntitySheet(
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var outcome by remember { mutableStateOf<String?>(null) }
+    /*
+     * DIRECTIVE by default, because that is what the sheet did before and it is the right
+     * reading of "tell this agent something". SIDEBAND is the read-only conversation the
+     * server already supports; without a control it was unreachable from the phone, so
+     * every question also became an instruction.
+     */
+    var mode by remember { mutableStateOf(ChatMode.DIRECTIVE) }
     var history by remember { mutableStateOf<List<ChatMessageDto>>(emptyList()) }
     var historyError by remember { mutableStateOf<String?>(null) }
     var historyTick by remember { mutableIntStateOf(0) }
@@ -373,6 +388,16 @@ private fun EntitySheet(
                         )
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(ChatMode.DIRECTIVE to "指令", ChatMode.SIDEBAND to "讨论").forEach { (value, label) ->
+                        val selected = mode == value
+                        FilterChip(
+                            selected = selected,
+                            onClick = { mode = value },
+                            label = { Text(label) },
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = message,
                     onValueChange = { message = it },
@@ -391,10 +416,15 @@ private fun EntitySheet(
                     scope.launch {
                         runCatching {
                             withContext(Dispatchers.IO) {
+                                /*
+                                 * The directive prefix belongs to DIRECTIVE only: a SIDEBAND
+                                 * message is a question and must not be read as an order at
+                                 * the worker's next step boundary.
+                                 */
                                 DirectiveApi(store).send(
                                     recipientId,
-                                    "[UI] " + title + "：" + message,
-                                    ChatMode.DIRECTIVE,
+                                    if (mode == ChatMode.DIRECTIVE) "[UI] " + title + "：" + message else message,
+                                    mode,
                                 )
                             }
                         }.onSuccess {
@@ -463,6 +493,8 @@ private fun PairingPanel(
     paired: Boolean,
     store: CredentialStore,
     onPaired: () -> Unit,
+    /** Called after the credential is cleared, so the screen stops claiming to be paired. */
+    onUnpaired: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var serverUrl by remember { mutableStateOf(store.serverUrl.orEmpty()) }
@@ -575,6 +607,12 @@ private fun PairingPanel(
         if (paired) {
             OutlinedButton(onClick = {
                 store.clear()
+                /*
+                 * The parent owns the `paired` flag, so it has to be told. `store.clear()`
+                 * only deleted the credential: the header kept rendering
+                 * `已配对 · <deviceId>` and every request then failed with `未配对`.
+                 */
+                onUnpaired()
                 error = "已清除本机凭据"
             }) {
                 Text("清除本机凭据")

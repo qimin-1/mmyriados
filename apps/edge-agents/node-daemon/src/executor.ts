@@ -14,7 +14,9 @@
  * guessed at.
  */
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -33,20 +35,28 @@ export function defaultAllowedRoots(platform: NodeJS.Platform = process.platform
     return roots;
   }
   /*
-   * The town's own data directory is allowed by default because the daemon is
-   * deployed next to the server it serves. It is resolved from the working
-   * directory rather than a fixed install path, so a clone anywhere works; an
-   * operator that runs the daemon detached from the town sets TOWN_DATA_DIR.
+   * Only the town's *logs* are allowed, not its data directory.
+   *
+   * `data/` holds `vault.enc`, the bootstrap config and every zone workspace, so
+   * allowing it made `tail_file` a way to read the credential vault. The log
+   * subdirectory keeps the original intent — "let the operator read the server's
+   * own log" — without the rest of the tree.
    */
-  return ['/var/log', path.resolve(process.env['TOWN_DATA_DIR'] ?? 'data'), '/tmp'];
+  return ['/var/log', resolveTownLogsDir(), os.tmpdir()];
+}
+
+/**
+ * The town's log directory, which is the only part of its data tree that is readable.
+ *
+ * Resolved from `TOWN_DATA_DIR` when the daemon runs detached from the town, and from
+ * the working directory otherwise, so a clone anywhere works.
+ */
+export function resolveTownLogsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(path.resolve(env['TOWN_DATA_DIR'] ?? 'data'), 'logs');
 }
 
 /** Kept for callers that only ever ran on Linux. */
-export const DEFAULT_ALLOWED_ROOTS = [
-  '/var/log',
-  path.resolve(process.env['TOWN_DATA_DIR'] ?? 'data'),
-  '/tmp',
-] as const;
+export const DEFAULT_ALLOWED_ROOTS = ['/var/log', resolveTownLogsDir(), os.tmpdir()] as const;
 
 /** Which device type this host should pair as. */
 export function platformDeviceType(platform: NodeJS.Platform = process.platform): 'LINUX_DAEMON' | 'WIN_DAEMON' {
@@ -66,9 +76,6 @@ export function humanUptime(seconds: number): string {
 /** Hard ceiling on how much of a file one request may read. */
 const MAX_TAIL_LINES = 500;
 const MAX_TAIL_BYTES = 256 * 1024;
-
-/** Timeout for any spawned command. */
-const COMMAND_TIMEOUT_MS = 10_000;
 
 export type ExecutorCommand =
   | 'host_metrics'
@@ -276,27 +283,122 @@ export interface ExecutorOptions {
   >;
 }
 
-function runFile(command: string, args: readonly string[]): Promise<{ code: number; out: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      command,
-      [...args],
-      { timeout: COMMAND_TIMEOUT_MS, shell: false, maxBuffer: MAX_TAIL_BYTES },
-      (err, stdout, stderr) => {
-        const code = err ? ((err as { code?: number }).code ?? 1) : 0;
-        resolve({ code, out: code === 0 ? stdout : stderr || String(err) });
-      },
-    );
-  });
+/**
+ * File names that are never readable, wherever they live.
+ *
+ * An allowed root is a directory decision; this is a content decision, and it has to be
+ * separate because `.env` can appear under any directory. `vault.enc` was reachable
+ * through the old `data/` root with no check at all.
+ */
+const DENIED_FILE = /(^|\/)(\.env(\.[^/]*)?|vault\.enc(\..*)?|[^/]*\.enc|[^/]*\.pem|[^/]*\.key|[^/]*secret[^/]*|[^/]*\.p12|[^/]*\.pfx|id_rsa|id_ed25519|authorized_keys|shadow|passwd)$/i;
+
+/** True when the path names a credential-shaped file, by basename. */
+export function isDeniedFileName(candidate: string): boolean {
+  const base = path.basename(candidate).toLowerCase();
+  if (base === '.env' || base.startsWith('.env.')) return true;
+  if (base.endsWith('.enc') || base.endsWith('.pem') || base.endsWith('.key')) return true;
+  if (base.endsWith('.p12') || base.endsWith('.pfx')) return true;
+  if (base.includes('secret')) return true;
+  if (base === 'id_rsa' || base === 'id_ed25519' || base === 'authorized_keys') return true;
+  if (base === 'shadow' || base === 'passwd') return true;
+  return DENIED_FILE.test(base);
 }
 
-/** True when `candidate` resolves inside one of `roots`. */
+/** Chunk size for the reverse reader; one read of this much at a time. */
+const TAIL_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * The last `wantLines` lines of a file, read backwards from the end.
+ *
+ * Reads at most one chunk past the point where the requested line count is satisfied,
+ * so a multi-gigabyte log costs the same as a small one. A file that does not end in a
+ * newline still yields its final partial line.
+ */
+export async function readTail(
+  file: string,
+  wantLines: number,
+): Promise<{ ok: true; content: string } | { ok: false; error: string }> {
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(file, 'r');
+  } catch (err) {
+    return { ok: false, error: 'OPEN_FAILED: ' + (err instanceof Error ? err.message : String(err)) };
+  }
+
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return { ok: false, error: 'NOT_A_FILE' };
+
+    let position = stat.size;
+    const chunks: Buffer[] = [];
+    let newlines = 0;
+    let carriedBytes = 0;
+
+    while (position > 0 && newlines <= wantLines) {
+      const size = Math.min(TAIL_CHUNK_BYTES, position);
+      position -= size;
+      const buffer = Buffer.allocUnsafe(size);
+      const { bytesRead } = await handle.read(buffer, 0, size, position);
+      if (bytesRead === 0) break;
+      const chunk = buffer.subarray(0, bytesRead);
+      chunks.unshift(chunk);
+      carriedBytes += bytesRead;
+      for (const byte of chunk) if (byte === 0x0a) newlines += 1;
+      // A single line longer than MAX_TAIL_BYTES is truncated rather than read whole.
+      if (carriedBytes > MAX_TAIL_BYTES) break;
+    }
+
+    const text = Buffer.concat(chunks).toString('utf8');
+    const all = text.split('\n');
+    // A trailing newline makes the last element empty; drop it before counting.
+    if (all.length > 0 && all[all.length - 1] === '') all.pop();
+    return { ok: true, content: all.slice(-wantLines).join('\n') };
+  } catch (err) {
+    return { ok: false, error: 'READ_FAILED: ' + (err instanceof Error ? err.message : String(err)) };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Resolves symlinks in the part of a path that exists, then appends the rest.
+ *
+ * `realpathSync` alone refuses a path that does not exist, but containment has to be
+ * decidable before the file is created or when it is simply absent. Walking up to the
+ * deepest existing ancestor keeps the symlink protection — a link in the existing part
+ * is still followed, so an escape still fails — while giving a stable answer for the
+ * rest.
+ */
+function resolveForContainment(candidate: string): string {
+  const absolute = path.resolve(candidate);
+  const missing: string[] = [];
+  let cursor = absolute;
+  for (;;) {
+    try {
+      const real = realpathSync(cursor);
+      return missing.length === 0 ? real : path.join(real, ...missing.reverse());
+    } catch {
+      const parent = path.dirname(cursor);
+      // At the filesystem root with nothing resolving: fall back to the lexical path.
+      if (parent === cursor) return absolute;
+      missing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * True when `candidate` really lives inside one of `roots`.
+ *
+ * Compared after resolving symlinks: a link under an allowed root that points at
+ * `/etc/shadow` passed the old string comparison and was read.
+ */
 export function isInsideRoots(candidate: string, roots: readonly string[]): boolean {
-  const resolved = path.resolve(candidate);
+  const real = resolveForContainment(candidate);
   for (const root of roots) {
-    const base = path.resolve(root);
-    if (resolved === base) return true;
-    if (resolved.startsWith(base + path.sep)) return true;
+    const base = resolveForContainment(root);
+    if (real === base) return true;
+    if (real.startsWith(base + path.sep)) return true;
   }
   return false;
 }
@@ -466,10 +568,25 @@ export class NodeDaemonExecutor {
       };
     }
 
+    if (isDeniedFileName(resolved)) {
+      return {
+        ok: false,
+        exitCode: 1,
+        error: 'PATH_DENIED: ' + path.basename(resolved),
+      };
+    }
+
     const lines = readLineCount(args['lines']);
-    const tailed = await runFile('tail', ['-n', String(lines), resolved]);
-    if (tailed.code !== 0) {
-      return { ok: false, exitCode: tailed.code, error: tailed.out.slice(0, 300) };
+    /*
+     * Read the tail here rather than shelling out to `tail`.
+     *
+     * There is no `tail` on a Windows host, so the old version could never work there;
+     * and it passed the whole file through a 256 KB buffer before slicing, which is the
+     * one thing a streaming reader exists to avoid.
+     */
+    const tailed = await readTail(resolved, lines);
+    if (!tailed.ok) {
+      return { ok: false, exitCode: 1, error: tailed.error };
     }
     return {
       ok: true,
@@ -477,7 +594,7 @@ export class NodeDaemonExecutor {
       output: {
         path: resolved,
         lines,
-        content: tailed.out.slice(0, MAX_TAIL_BYTES),
+        content: tailed.content.slice(0, MAX_TAIL_BYTES),
       },
     };
   }

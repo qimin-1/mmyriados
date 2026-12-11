@@ -6,6 +6,8 @@
  * placeholders and every value is bound.
  */
 import type { Pool } from 'pg';
+
+import { writeActivation, type ActivationMetrics } from './activation-log.js';
 import { withTransaction } from '@ai-town/kernel-core';
 
 import { wakeAsyncParentsOfTerminalTask } from './async-parent-wake.js';
@@ -212,23 +214,30 @@ export async function logActivation(
   agentId: string,
   taskId: string,
   summary: string,
-  context: { agentRole: string; zoneId: string },
+  context: {
+    agentRole: string;
+    zoneId: string;
+    /**
+     * Duration and token counts.
+     *
+     * Required, not optional: the columns were simply omitted by every writer, so the
+     * last fifteen rows all read `0ms / 0 tokens` and the activation report could not say
+     * what an activation cost. A required argument makes a new call site decide.
+     */
+    metrics: ActivationMetrics;
+  },
 ): Promise<void> {
-  // Real columns: wakeup_source (not activation_kind), plus agent_role / zone_id /
-  // plane / summary_text, which are all NOT NULL.
-  await pool.query(
-    'INSERT INTO agent_activation_logs (agent_id, agent_role, wakeup_source, zone_id, plane, task_id, summary_text, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
-    [
-      agentId,
-      context.agentRole,
-      'TASK_STEP',
-      context.zoneId,
-      'ACTION',
-      taskId,
-      summary,
-      'COMPLETED',
-    ],
-  );
+  await writeActivation(pool, {
+    agentId,
+    agentRole: context.agentRole,
+    wakeupSource: 'TASK_STEP',
+    zoneId: context.zoneId,
+    plane: 'ACTION',
+    taskId,
+    summary,
+    status: 'COMPLETED',
+    metrics: context.metrics,
+  });
 }
 
 /**

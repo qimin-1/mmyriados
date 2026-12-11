@@ -15,7 +15,16 @@ import java.net.URL
  * unauthenticated — the pairing code is the credential at that moment.
  */
 object PairingApi {
-    private val json = Json { ignoreUnknownKeys = true }
+    /*
+     * encodeDefaults is required, not cosmetic.
+     *
+     * deviceType has a default of ANDROID_PIXEL_APP, and without this flag kotlinx
+     * serialization omits it from the request body. The server validates the field with a
+     * zod enum and refuses the whole call with 400 INVALID_INPUT — so pairing from the
+     * phone could never succeed, while the same call from curl worked. The other three API
+     * clients in this app already set it; this one did not.
+     */
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     @Serializable
     private data class PairRequest(

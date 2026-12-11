@@ -6,6 +6,7 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebsocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerAuthHook } from './auth-hook.js';
+import { REDACT_PATHS, serializeRequest } from './services/log-redaction.js';
 import type { TownServerContext } from './context.js';
 import { registerAgentsChatRoutes } from './routes/agents-chat.routes.js';
 import { registerAuthBootstrapRoutes } from './routes/auth-bootstrap.routes.js';
@@ -94,8 +95,21 @@ export async function buildTownApp(
   ctx: TownServerContext,
   options: BuildTownAppOptions = {},
 ): Promise<FastifyInstance> {
+  /*
+   * The request logger redacts the `req` object itself, not just headers.
+   *
+   * `/ws/town?ticket=wst_…` and the pairing routes carry a credential in the query
+   * string, and Fastify logged the URL verbatim — a live socket ticket printed in clear
+   * on every connect. Pino's `redact` paths can delete `req.url` but cannot rewrite a
+   * value inside it, and losing the URL would remove the only useful part of the line,
+   * so the serializer does the replacement.
+   */
+  const loggerOptions =
+    options.logger === true
+      ? { serializers: { req: serializeRequest }, redact: REDACT_PATHS }
+      : options.logger ?? false;
   const app = Fastify({
-    logger: options.logger ?? false,
+    logger: loggerOptions,
     bodyLimit: 32 * 1024 * 1024,
     // See TRUSTED_PROXY_HOPS: only the local reverse proxy may be believed.
     trustProxy: TRUSTED_PROXY_HOPS,

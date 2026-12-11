@@ -7,23 +7,46 @@
  * them, and the spawn ceiling counted them. Measured live: `worker-1__clone_a4964974`
  * was archived at 10:35 and still assigned task `2ee971ad` at 11:47.
  *
- * Lives in its own module because the dispatcher sits at the 800-line rail and this is
- * the kind of check other call sites will want too.
+ * The second check arrived later: an ACTION task assigned to a role that cannot execute
+ * runs, fails, and escalates. Live evidence — twenty `FAILED_ESCALATED` tasks assigned to
+ * `foundry-architect` (a ZONE_MANAGER) and two to `sentinel` (a SENTINEL) in one day.
  */
+import type { AgentRole } from '@ai-town/shared-types';
 import type { Pool } from 'pg';
 
 export type AssigneeCheck = { ok: true } | { ok: false; content: string };
 
 /**
- * Returns ok when `agentId` names an agent that exists and has not been retired.
+ * Roles an ACTION task may be assigned to.
  *
- * The message names the remedy rather than only the refusal: a caller that chose a
- * retired clone needs to know that the parent template is the right target, not just
- * that this one is wrong.
+ * `MAYOR` is included because the mayor genuinely executes direct orders in this town.
+ * The rest of the role set exists to watch, approve, route or curate — they have no
+ * execution path, so accepting the work only produces a failed task.
+ */
+const EXECUTABLE_ROLES: ReadonlySet<AgentRole> = new Set<AgentRole>(['WORKER_NPC', 'MAYOR']);
+
+/** What a refusal should tell the caller to use instead. */
+const SUGGESTED_ROLE: Partial<Record<AgentRole, string>> = {
+  SENTINEL: 'a WORKER_NPC in the target zone',
+  ZONE_MANAGER: 'a WORKER_NPC in that zone, or send the manager a message instead',
+  CURATOR: 'a WORKER_NPC; the curator reviews rather than executes',
+  AUDITOR_MECHANIC: 'a WORKER_NPC; the auditor inspects rather than executes',
+  NEXUS_CONDUCTOR: 'a WORKER_NPC; the conductor routes rather than executes',
+  SKILL_HUNTER: 'a WORKER_NPC; the hunter indexes skills rather than executing tasks',
+  MINISTRY_DIRECTOR: 'a WORKER_NPC in the target zone',
+};
+
+/**
+ * Returns ok when `agentId` names an agent that exists, is not retired, and can execute.
+ *
+ * Each refusal names the remedy rather than only the fault: a caller that picked a
+ * retired clone needs to know the parent template is the right target, and a caller that
+ * picked the sentinel needs to know which role can take the work — otherwise a model
+ * retries the same assignment with the same id.
  */
 export async function requireLiveAssignee(pool: Pool, agentId: string): Promise<AssigneeCheck> {
-  const res = await pool.query<{ archived_at: string | null }>(
-    'SELECT archived_at FROM agents WHERE agent_id = $1',
+  const res = await pool.query<{ archived_at: string | null; role: AgentRole }>(
+    'SELECT archived_at, role FROM agents WHERE agent_id = $1',
     [agentId],
   );
   const row = res.rows[0];
@@ -34,6 +57,14 @@ export async function requireLiveAssignee(pool: Pool, agentId: string): Promise<
       content:
         `ERROR: agent ${agentId} has been retired and cannot take work; ` +
         'assign the task to its parent template agent instead',
+    };
+  }
+  if (!EXECUTABLE_ROLES.has(row.role)) {
+    return {
+      ok: false,
+      content:
+        `ERROR: agent ${agentId} is a ${row.role} and cannot execute an ACTION task; ` +
+        `assign it to ${SUGGESTED_ROLE[row.role] ?? 'an executable worker'}`,
     };
   }
   return { ok: true };

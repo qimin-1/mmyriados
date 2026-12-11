@@ -81,9 +81,28 @@ class HandoffApi(private val store: CredentialStore) {
      * definition — two serializers for one body is how a field silently stops
      * being sent.
      */
-    fun sendTap(zoneId: String, xPercent: Float, yPercent: Float): String {
-        val content = "[SCREEN_TAP] zone=$zoneId x=${xPercent.toInt()}% y=${yPercent.toInt()}%"
-        return DirectiveApi(store).send("sentinel", content)
+    fun sendTap(zoneId: String, xPercent: Float, yPercent: Float, taskId: String? = null): String {
+        /*
+         * The formal tap route.
+         *
+         * This posted `[SCREEN_TAP] …` to `sentinel` through the chat API. The sentinel
+         * has no desktop control and no parked task, so the tap was a message nobody acted
+         * on; the worker waiting in SUSPENDED_HUMAN_ASSIST never saw it. The route records
+         * the coordinates on that task and dispatches its executor.
+         */
+        val body = buildString {
+            append("{\"x\":")
+            append(xPercent.coerceIn(0f, 100f))
+            append(",\"y\":")
+            append(yPercent.coerceIn(0f, 100f))
+            if (taskId != null) {
+                append(",\"taskId\":\"")
+                append(taskId)
+                append('"')
+            }
+            append('}')
+        }
+        return http.call("/api/screen/$zoneId/tap", "POST", body)
     }
 
     /** Marks the human verification finished and requeues the parked task. */

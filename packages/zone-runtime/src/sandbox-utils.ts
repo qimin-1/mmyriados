@@ -10,6 +10,20 @@ export interface BwrapSandboxOptions {
   readonly taskWorkspaceDir: string;
   readonly depotInDir?: string;
   readonly extraRoBinds?: ReadonlyArray<{ src: string; dest: string }>;
+  /**
+   * Files bound to `/dev/null` so a zone cannot read them.
+   *
+   * Read-only is not unreadable: the whole root is mounted `--ro-bind / /` so the
+   * interpreter and its libraries resolve, and that included the town's `.env` (master
+   * key, session secret, HMAC secret, upstream API keys) and `data/vault.enc`. A zone
+   * package assembled from an arbitrary repository could `cat` either one.
+   *
+   * When omitted the list is derived from `deploymentRoot`; pass an explicit list only
+   * to add to it.
+   */
+  readonly maskPaths?: readonly string[];
+  /** Deployment root the default mask list is derived from. */
+  readonly deploymentRoot?: string;
 }
 
 export interface EvictionCandidate {
@@ -91,6 +105,42 @@ export function selectLruZonesForEviction(
  * place (verified against bwrap 0.11.1). `prepareDepotMountPoint()` is what
  * creates it, and a caller that could not create it must omit `depotInDir`.
  */
+/**
+ * The credential files a sandboxed zone must not be able to read.
+ *
+ * Derived from the deployment root rather than hardcoded so a clone anywhere masks its
+ * own files. Each path is checked for existence at call time: bwrap refuses to start
+ * when a bind source is missing, and a missing mask would fail the whole zone rather
+ * than mask nothing.
+ */
+export function defaultMaskPaths(deploymentRoot: string): string[] {
+  const root = path.resolve(deploymentRoot);
+  const candidates = [
+    path.join(root, '.env'),
+    path.join(root, '.env.local'),
+    path.join(root, '.env.production'),
+    path.join(root, 'data', 'vault.enc'),
+    path.join(root, 'data', 'vault.enc.bak'),
+    path.join(root, 'config', 'town.bootstrap.yaml'),
+  ];
+  return candidates.filter((p) => {
+    try {
+      fs.accessSync(p, fs.constants.F_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** The paths this sandbox will mask, in a stable order. */
+function resolveMaskPaths(sandbox: BwrapSandboxOptions): string[] {
+  const explicit = sandbox.maskPaths ?? [];
+  const derived = sandbox.deploymentRoot ? defaultMaskPaths(sandbox.deploymentRoot) : [];
+  // De-duplicate: an explicit entry that is also derived should bind once.
+  return [...new Set([...explicit, ...derived].map((p) => path.resolve(p)))];
+}
+
 export function buildBwrapArgs(
   bin: string,
   args: readonly string[],
@@ -104,10 +154,30 @@ export function buildBwrapArgs(
     '/dev',
     '--proc',
     '/proc',
+    /*
+     * A zone gets its own PID namespace: without it, a zone could enumerate and signal
+     * the town's processes, which makes every other boundary advisory.
+     */
+    '--unshare-pid',
+  ];
+
+  /*
+   * Credentials are masked, not merely read-only.
+   *
+   * The root bind above is what makes the interpreter resolvable, and it also made
+   * `.env` and `data/vault.enc` readable by any zone package. Binding `/dev/null` over
+   * each path leaves the name in place (a program probing for it behaves normally) while
+   * every read returns EOF.
+   */
+  for (const secretPath of resolveMaskPaths(sandbox)) {
+    bwrapArgs.push('--ro-bind', '/dev/null', secretPath);
+  }
+
+  bwrapArgs.push(
     '--bind',
     path.resolve(sandbox.taskWorkspaceDir),
     path.resolve(sandbox.taskWorkspaceDir),
-  ];
+  );
 
   if (sandbox.depotInDir) {
     bwrapArgs.push('--ro-bind', path.resolve(sandbox.depotInDir), '/depot_in');

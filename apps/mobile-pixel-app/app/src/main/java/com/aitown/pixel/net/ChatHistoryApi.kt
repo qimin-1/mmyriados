@@ -38,7 +38,7 @@ internal data class ChatHistoryResponse(
 class ChatHistoryApi(private val store: CredentialStore) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    fun history(agentId: String, limit: Int = 15): List<ChatMessageDto> {
+    internal fun history(agentId: String, limit: Int = 15): List<ChatMessageDto> {
         val base = PairingApiBase.of(store.serverUrl.orEmpty())
         val credential = store.credential ?: error("未配对")
         val safeLimit = limit.coerceIn(1, 100)

@@ -1,4 +1,5 @@
 import { hashToken } from '@ai-town/vault-security';
+import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { TownServerContext } from './context.js';
 
@@ -113,7 +114,42 @@ const DEVICE_ALLOWED_PREFIXES = [
    * off a copy without losing the device.
    */
   '/api/edge/device',
+  /*
+   * The console's health strip. `TelemetryApi.kt` polls it on the pairing screen, and the
+   * device got 403 DEVICE_SCOPE on every poll while a browser saw it fine. Read-only
+   * aggregate counters — no key material, no configuration.
+   */
+  '/api/telemetry/overview',
 ];
+
+/**
+ * Screen-relay read paths, as a narrow pattern rather than a prefix.
+ *
+ * `GET /api/screen/:zoneId/latest` returns the frame the edge already pushed over the
+ * socket, so it grants the phone nothing it did not have. Matched exactly — the sibling
+ * `POST /api/screen/:zoneId/frame` is an *edge* upload and must stay closed to a phone
+ * credential, which a `'/api/screen'` prefix would have opened.
+ */
+const DEVICE_SCREEN_LATEST = /^\/api\/screen\/[^/]+\/latest$/;
+
+/**
+ * One tap on the relayed screen (`Gap 11`).
+ *
+ * The phone's whole purpose in a human-assist handoff is to look at the frame and touch
+ * it. The route records the coordinates on the parked task and dispatches its executor, so
+ * it grants no power the act of pairing did not already imply.
+ */
+const DEVICE_SCREEN_TAP = /^\/api\/screen\/[^/]+\/tap$/;
+
+/**
+ * Ending a human-assist handoff, which is the owner's action on the relay screen.
+ *
+ * The only write in this list, and it is narrow: the route itself only moves a task out
+ * of `SUSPENDED_HUMAN_ASSIST` and closes the matching approval. A phone that can watch a
+ * screen but not say "done" is a phone that cannot finish the one flow the screen exists
+ * for.
+ */
+const DEVICE_HANDOFF_DONE = /^\/api\/tasks\/[^/]+\/screen-handoff-done$/;
 
 /**
  * One agent's message channel, for the phone's chat sheet.
@@ -129,10 +165,40 @@ const DEVICE_ALLOWED_PREFIXES = [
  */
 const DEVICE_AGENT_MESSAGES = /^\/api\/agents\/[^/]+\/messages$/;
 
-function deviceMayReach(pathname: string, method?: string): boolean {
+/**
+ * Exported for the device-scope test.
+ *
+ * It is a pure predicate over the path and method, so a test can walk the whole allow list
+ * without minting a token or standing up a server — and the list is exactly the thing that
+ * has to stay closed.
+ */
+export function deviceMayReach(rawPathname: string, method?: string): boolean {
+  /*
+   * Normalise before matching.
+   *
+   * The value arrives from the raw request URL with the query removed, not from Fastify's
+   * already-normalised route, so `/api/approvals/../config` reached this function intact
+   * and passed the prefix check. `path.posix.resolve` collapses it to `/api/config`,
+   * which is then refused.
+   */
+  const pathname = path.posix.resolve('/', rawPathname);
+  const verb = (method ?? 'GET').toUpperCase();
   if (DEVICE_AGENT_MESSAGES.test(pathname)) {
-    const verb = (method ?? 'GET').toUpperCase();
     return verb === 'GET' || verb === 'POST';
+  }
+  if (DEVICE_SCREEN_LATEST.test(pathname)) {
+    // Read-only: the frame was already pushed to this device over the socket.
+    return verb === 'GET';
+  }
+  if (DEVICE_SCREEN_TAP.test(pathname)) {
+    // A tap is the owner's action on the relay; the route itself only touches a task that
+    // is already parked in SUSPENDED_HUMAN_ASSIST.
+    return verb === 'POST';
+  }
+  if (DEVICE_HANDOFF_DONE.test(pathname)) {
+    // The one write: finishing the relay is the owner's action, and it is confined to
+    // tasks sitting in SUSPENDED_HUMAN_ASSIST by the route itself.
+    return verb === 'POST';
   }
   return DEVICE_ALLOWED_PREFIXES.some(
     (prefix) => pathname === prefix || pathname.startsWith(prefix + '/'),

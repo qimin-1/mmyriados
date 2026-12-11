@@ -11,6 +11,9 @@ import {
   ingestExperienceCandidate,
 } from '@ai-town/municipal-zones';
 
+import { ingestAttachments } from '../services/chat-attachments.js';
+import { rememberFromConversation } from '../services/memory-routing.js';
+import { releaseAgent } from '../services/task-executor-repo.js';
 import { queueSidebandDirective } from '../services/sideband-directive.js';
 import { produceSidebandReply } from '../services/sideband-reply.js';
 
@@ -200,6 +203,18 @@ export function registerAgentsChatRoutes(
     const scrubbedInput = ctx.scrubber.scrub(parsed.data.content);
     const mode = parsed.data.mode;
 
+    /*
+     * Each attachment becomes a Depot artifact (content-addressed, `0444`) before the row
+     * is written. It used to be stored as base64 in `attachments_json`: up to 8MB per
+     * message, never a file, never visible to the model.
+     */
+    const ingested = await ingestAttachments(ctx.depot, parsed.data.attachments, String(agent['current_zone_id'] ?? 'zone.depot'));
+    if (!ingested.ok) {
+      return reply.code(400).send({ error: 'ATTACHMENT_REJECTED', message: ingested.reason });
+    }
+    const storedAttachments = ingested.rows;
+    const attachmentBlock = ingested.promptBlock;
+
     if (mode === 'SIDEBAND') {
       /**
        * Read-only conversational channel.
@@ -221,7 +236,7 @@ export function registerAgentsChatRoutes(
            (agent_id, sender_type, chat_mode, content, attachments_json)
          VALUES ($1, 'USER', 'SIDEBAND', $2, $3::jsonb)
          RETURNING *`,
-        [id, scrubbedInput, JSON.stringify(parsed.data.attachments)],
+        [id, scrubbedInput, JSON.stringify(storedAttachments)],
       );
       const userMessage = userMsgRes.rows[0]!;
 
@@ -344,15 +359,66 @@ export function registerAgentsChatRoutes(
             .join('\n')
         : '';
 
+      /*
+       * What this agent has learned, from the fact store.
+       *
+       * The sideband channel read core memory blocks and the task checkpoint but never
+       * `memories`, so the one surface meant for a plain conversation was the one place
+       * the agent could not recall anything it had written down. Scoped to the agent's
+       * own namespace plus the management scope when it has one, newest first — the same
+       * rows the executor injects, so the two cannot disagree.
+       */
+      const memoryNamespace = String(agent['role']) === 'MAYOR'
+        ? 'mem:mayor:global'
+        : String(agent['role']) === 'ZONE_MANAGER' || String(agent['role']) === 'MINISTRY_DIRECTOR'
+          ? 'mem:mgr:' + String(agent['current_zone_id'])
+          : 'agent:' + id;
+      const recallRes = await ctx.pool
+        .query<{ content: string }>(
+          `SELECT content FROM memories
+            WHERE namespace = $1
+            ORDER BY updated_at DESC
+            LIMIT 8`,
+          [memoryNamespace],
+        )
+        .catch(() => ({ rows: [] as Array<{ content: string }> }));
+      const recallBlock = recallRes.rows
+        .map((row) => `- ${row.content.replace(/\s+/g, ' ').slice(0, 200)}`)
+        .join('\n');
+
       const statusLine = snapshotSummary.activeTaskId
         ? `当前工单：${snapshotSummary.activeTaskId}（${snapshotSummary.taskStatus ?? 'UNKNOWN'}，第 ${snapshotSummary.stepSeq ?? 0} 步）`
         : '当前没有在跑的工单，处于空闲状态。';
+
+      /*
+       * The plan and the last conclusion, which were selected and then dropped.
+       *
+       * The checkpoint query has always fetched `plan_checklist_json` and
+       * `compacted_summary`; only `step_seq` reached the prompt. Asked "what are you
+       * working on", the agent could name a step number but not the plan behind it.
+       */
+      const rawPlan = checkpointSnapshot?.['plan_checklist_json'];
+      let planBlock = '';
+      if (rawPlan !== null && rawPlan !== undefined) {
+        const items = Array.isArray(rawPlan)
+          ? rawPlan.map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
+          : [JSON.stringify(rawPlan)];
+        planBlock = items.slice(0, 12).map((item) => `- ${item.slice(0, 160)}`).join('\n');
+      }
+      const rawSummary = checkpointSnapshot?.['compacted_summary'];
+      const summaryBlock =
+        typeof rawSummary === 'string' && rawSummary.trim().length > 0
+          ? rawSummary.trim().slice(0, 600)
+          : '';
 
       const systemPrompt = [
         persona.length > 0
           ? persona
           : `你是 ${String(agent['display_name'])}，角色是 ${String(agent['role'])}。`,
         memoryBlock.length > 0 ? `\n你长期记住的要点：\n${memoryBlock}` : '',
+        recallBlock.length > 0 ? `\n你之前记下的事实：\n${recallBlock}` : '',
+        planBlock.length > 0 ? `\n当前计划：\n${planBlock}` : '',
+        summaryBlock.length > 0 ? `\n上一段进展的结论：${summaryBlock}` : '',
         `\n你现在的位置：${snapshotSummary.currentZoneId}` +
           (snapshotSummary.currentZoneName ? `（${snapshotSummary.currentZoneName}）` : '') +
           `，状态 ${snapshotSummary.lifecycleState}。`,
@@ -373,13 +439,14 @@ export function registerAgentsChatRoutes(
           content: row.content,
         }));
 
+      // The block rides on the user turn: slot 1 would change the prefix cache per message.
       const llmRequest = {
         modelId: agent['preferred_model_id'] ? String(agent['preferred_model_id']) : undefined,
         routingTag: String(agent['routing_tag'] ?? 'tier:workhorse'),
         messages: [
           { role: 'system' as const, content: systemPrompt },
           ...historyMessages,
-          { role: 'user' as const, content: scrubbedInput },
+          { role: 'user' as const, content: scrubbedInput + attachmentBlock },
         ],
         maxTokens: 1024,
         quotaContext: {
@@ -413,6 +480,9 @@ export function registerAgentsChatRoutes(
         },
       );
       const { replyText, tokensUsed } = reply;
+
+      // Fire-and-forget: the owner must not wait on a second model call to see a reply.
+      void rememberFromConversation(ctx.factExtractor, agent, scrubbedInput, replyText);
 
       const replyMsgRes = await ctx.pool.query<Record<string, unknown>>(
         `INSERT INTO agent_chat_messages
@@ -481,7 +551,7 @@ export function registerAgentsChatRoutes(
            (agent_id, sender_type, chat_mode, content, attachments_json)
          VALUES ($1, 'USER', 'DIRECTIVE', $2, $3::jsonb)
          RETURNING *`,
-        [id, scrubbedInput, JSON.stringify(parsed.data.attachments)],
+        [id, scrubbedInput, JSON.stringify(storedAttachments)],
       );
       const userMessage = userMsgRes.rows[0]!;
 
@@ -656,17 +726,14 @@ export function registerAgentsChatRoutes(
       );
     }
 
-    await ctx.pool.query(
-      `UPDATE zone_leases SET released_at = NOW() WHERE agent_id = $1 AND released_at IS NULL`,
-      [id],
-    );
-    await ctx.pool.query(
-      `UPDATE agents
-       SET lifecycle_state = 'IDLE', active_task_id = NULL, pinned_zone_id = NULL,
-           waiting_for_zone_id = NULL, queued_since = NULL, current_zone_id = home_zone_id
-       WHERE agent_id = $1`,
-      [id],
-    );
+    /*
+     * Through `releaseAgent`, not a hand-written pair of UPDATEs.
+     *
+     * The inline version released the lease but never enqueued `ZONE_SLOT_OPENED`, so the
+     * waiter at the door slept through a slot that had just become free. `releaseAgent`
+     * does the lease, the agent row and the door wake-up in one transaction.
+     */
+    await releaseAgent(ctx.pool, id);
 
     ctx.wsHub.publishVisual('AGENT_STATE_CHANGED', { agentId: id, lifecycleState: 'IDLE' });
     return { ok: true, agentId: id, abortedTaskId: activeTaskId, cancelledInFlight: cancelled };

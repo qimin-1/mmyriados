@@ -22,6 +22,13 @@ export const SYSTEM_CONFIG_DEFAULTS = {
   'wakeup.coalesce_window_ms': 3000,
   'wakeup.resume_priority_score': 100,
   'wakeup.max_hop_depth': 8,
+  /**
+   * Model turns one task may take before the loop stops.
+   *
+   * Was a literal 8 in the executor. Clamped into the spec's 8–24 range at the
+   * call site, so a typo here cannot make a single task spin forever.
+   */
+  'executor.max_steps': 16,
   'council.war_room_max_rounds': 3,
   'workforce.max_tidal_clones': 10,
   'playbook.max_card_tokens': 180,

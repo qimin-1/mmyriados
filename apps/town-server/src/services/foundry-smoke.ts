@@ -29,15 +29,30 @@ export interface ToolsMapCheck {
   readonly errors: readonly string[];
 }
 
-/** Reads and structurally validates `tools.map.json`. */
+/**
+ * Reads and structurally validates `tools.map.json`.
+ *
+ * Specification §6.1 puts it at `adapters/tools.map.json`. The root location is still
+ * accepted, second, because packages built before this rule exist on disk — but a new
+ * package is held to the spec, and the error names the path it wanted.
+ */
 export async function validateToolsMap(zoneDir: string): Promise<ToolsMapCheck> {
-  const file = path.join(zoneDir, 'tools.map.json');
+  const candidates = [
+    path.join(zoneDir, 'adapters', 'tools.map.json'),
+    path.join(zoneDir, 'tools.map.json'),
+  ];
 
-  let raw: string;
-  try {
-    raw = await fs.readFile(file, 'utf8');
-  } catch {
-    return { ok: false, tools: [], errors: ['tools.map.json is missing'] };
+  let raw: string | null = null;
+  for (const file of candidates) {
+    raw = await fs.readFile(file, 'utf8').catch(() => null);
+    if (raw !== null) break;
+  }
+  if (raw === null) {
+    return {
+      ok: false,
+      tools: [],
+      errors: ['adapters/tools.map.json is missing (spec §6.1)'],
+    };
   }
 
   let parsed: unknown;

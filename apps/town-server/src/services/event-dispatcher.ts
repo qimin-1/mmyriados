@@ -11,6 +11,7 @@
 import type { Pool } from 'pg';
 
 import type { TaskExecutor } from './executor-lifecycle.js';
+import { metricsFromUsage, noModelMetrics, writeActivation } from './activation-log.js';
 import type { ReviewerRunner } from './reviewer-runner.js';
 import { triagePerceptionAlert } from './perception-triage.js';
 
@@ -488,20 +489,20 @@ export class EventDispatcher {
 
     // The activation log records the triage, not just the arrival: a row that says
     // "COMPLETED" without saying what was decided is the quiet no-op this replaced.
-    await this.deps.pool.query(
-      `INSERT INTO agent_activation_logs
-         (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        'sentinel',
-        'SENTINEL',
-        'PERCEPTION_ALERT',
-        'zone.perception',
-        'ACTION',
-        triage.reason.slice(0, 400),
-        triage.duplicate ? 'SKIPPED_DUPLICATE' : 'COMPLETED',
-      ],
-    );
+    await writeActivation(this.deps.pool, {
+      agentId: 'sentinel',
+      agentRole: 'SENTINEL',
+      wakeupSource: 'PERCEPTION_ALERT',
+      zoneId: 'zone.perception',
+      plane: 'ACTION',
+      summary: triage.reason.slice(0, 400),
+      status: triage.duplicate ? 'SKIPPED_DUPLICATE' : 'COMPLETED',
+      // The triage itself may call a model; its usage is reported through the same fields.
+      metrics: metricsFromUsage(
+        (triage as { usage?: unknown }).usage,
+        Number((triage as { durationMs?: number }).durationMs ?? 0),
+      ),
+    });
 
     return triage.reason;
   }
@@ -532,20 +533,16 @@ export class EventDispatcher {
 
   private async onSkillIndexRefresh(_event: QueuedEvent): Promise<string> {
     const refreshed = await this.deps.refreshSkillIndex();
-    await this.deps.pool.query(
-      `INSERT INTO agent_activation_logs
-         (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        'curator',
-        'CURATOR',
-        'SKILL_INDEX_REFRESH',
-        'zone.library',
-        'ACTION',
-        `indexed ${refreshed.indexed} skills`,
-        'COMPLETED',
-      ],
-    );
+    await writeActivation(this.deps.pool, {
+      agentId: 'curator',
+      agentRole: 'CURATOR',
+      wakeupSource: 'SKILL_INDEX_REFRESH',
+      zoneId: 'zone.library',
+      plane: 'ACTION',
+      summary: `indexed ${refreshed.indexed} skills`,
+      status: 'COMPLETED',
+      metrics: noModelMetrics(),
+    });
     return `indexed ${refreshed.indexed} skills`;
   }
 

@@ -123,8 +123,41 @@ class TownClient(
         var attempt = 0
         var socket: WebSocket? = null
         var closed = false
+        var pendingReconnect: Runnable? = null
 
-        fun connect() {
+        // Assigned just below: a local function cannot refer to a sibling declared later,
+        // and the reconnect callback needs to call startSocket.
+        var startSocket: () -> Unit = {}
+
+        /**
+         * Schedules the next attempt, or does nothing when the flow has been closed.
+         *
+         * Shared by `onFailure` and `onClosed` so the two cannot drift apart: a clean close
+         * and a network failure both mean "not connected", and the old code treated only
+         * the second one that way.
+         *
+         * The reconnect is stored on the flow's own `pendingReconnect` so `awaitClose` can
+         * cancel it; a handler callback that outlived the flow would open a socket for a
+         * screen nobody is looking at.
+         */
+        fun scheduleReconnect(reason: String) {
+            if (closed) return
+            attempt += 1
+            trySend(State.Reconnecting(attempt))
+            // Exponential backoff capped at 60s: a dead server must not spin the radio.
+            val delayMs = minOf(60_000L, 1_000L * (1 shl minOf(attempt, 6)))
+            val task = Runnable {
+                pendingReconnect = null
+                if (!closed) {
+                    android.util.Log.i("TownClient", "reconnecting after $reason, attempt $attempt")
+                    startSocket()
+                }
+            }
+            pendingReconnect = task
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(task, delayMs)
+        }
+
+        startSocket = fun() {
             val wsUrl = baseUrl.replaceFirst("https", "wss").replaceFirst("http", "ws")
             val request = Request.Builder()
                 .url("$wsUrl/ws/town?client=mobile_pixel&pulseMs=$pulseMs")
@@ -145,24 +178,33 @@ class TownClient(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (closed) return
-                    attempt += 1
-                    trySend(State.Reconnecting(attempt))
-                    // Exponential backoff capped at 60s: a dead server must not
-                    // spin the radio.
-                    val delayMs = minOf(60_000L, 1_000L * (1 shl minOf(attempt, 6)))
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-                        { if (!closed) connect() },
-                        delayMs,
-                    )
+                    scheduleReconnect("failure: ${t.message ?: t.javaClass.simpleName}")
+                }
+
+                /**
+                 * A clean close from the server.
+                 *
+                 * This was missing. `onFailure` handled a network error, but a server
+                 * restart or a gateway closing the socket normally arrives here — so the
+                 * phone kept a dead socket and showed the last frame indefinitely. Same
+                 * path as a failure, including the backoff and the attempt counter.
+                 */
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    scheduleReconnect("closed code=$code reason=$reason")
                 }
             })
         }
 
-        connect()
+        startSocket()
 
         awaitClose {
             closed = true
+            // Cancel a pending attempt: leaving the screen must not open a socket for a
+            // page nobody is looking at, and the handler would have outlived the flow.
+            pendingReconnect?.let {
+                android.os.Handler(android.os.Looper.getMainLooper()).removeCallbacks(it)
+                pendingReconnect = null
+            }
             socket?.close(1000, "screen left")
         }
     }

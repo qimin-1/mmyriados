@@ -50,11 +50,13 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
                         ),
                     )
                 }
-                context.startService(
-                    Intent(context, EdgeUploaderService::class.java).setAction(
-                        EdgeUploaderService.ACTION_DRAIN,
-                    ),
-                )
+                /*
+                 * A foreground start: an inbound SMS arrives while the app is in the
+                 * background, and Android 13-15 reject a plain `startService` from there.
+                 * This is the event the whole edge integration exists for, so it is the
+                 * last place a background-start crash is acceptable.
+                 */
+                EdgeUploaderService.startDrain(context)
             } finally {
                 pending.finish()
             }

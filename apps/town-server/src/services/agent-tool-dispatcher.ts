@@ -750,12 +750,10 @@ export class AgentToolDispatcher {
             bwrap: {
               enabled: true,
               taskWorkspaceDir: workspace,
-              /*
-               * Only bind /depot_in when the host mount point exists. bwrap
-               * cannot create it after the read-only root bind, so passing a
-               * path it cannot mount makes the whole sandbox refuse to start
-               * — which the model then reads as its own tool failing.
-               */
+              // Credential files under the deployment root are bound to /dev/null.
+              deploymentRoot: path.resolve(this.deps.dataDir, '..'),
+              // Only bind /depot_in when the mount point exists: bwrap cannot create it
+              // after the read-only root bind and the whole sandbox would refuse to start.
               ...(prepareDepotMountPoint() ? { depotInDir } : {}),
             },
           }

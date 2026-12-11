@@ -6,11 +6,9 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -52,11 +50,20 @@ fun RestrictedSettingsWizard() {
     val restrictedGranted = remember(refresh) { restrictedSettingsGranted(context) }
     val adbEnabled = remember(refresh) { Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1 }
 
+    /*
+     * No scroll modifier here, and no fillMaxSize.
+     *
+     * The permission tab wraps this wizard in a Column(Modifier.verticalScroll), and a
+     * nested verticalScroll inside it is measured with an infinite max height — Compose
+     * throws 'Vertically scrollable component was measured with an infinity maximum
+     * height constraints' and the tab crashed on open. The parent already scrolls, so
+     * this follows it.
+     */
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        modifier = Modifier.fillMaxWidth().padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("受限设置解锁向导（3 步）", color = Color.White, style = MaterialTheme.typography.titleMedium)
+        Text("权限与保活向导（5 步）", color = Color.White, style = MaterialTheme.typography.titleMedium)
         Text(
             if (restrictedGranted) "受限设置：已允许" else "受限设置：未允许",
             color = if (restrictedGranted) Color(0xFF22C55E) else Color(0xFFF59E0B),
@@ -112,6 +119,62 @@ fun RestrictedSettingsWizard() {
             done = adbEnabled,
         ) {
             WirelessAdbForm(context = context)
+        }
+
+        /*
+         * The two steps that matter on a Chinese ROM.
+         *
+         * Restricted settings is a Google-protected permission; on MIUI, ColorOS,
+         * OriginOS and EMUI the uploader usually dies for a different reason — the vendor
+         * auto-start switch is off, or the battery policy sleeps the app within minutes.
+         * Both are outside the Android permission model, so neither shows up anywhere else.
+         */
+        val rom = remember { RomFamily.detect() }
+        stepCard(
+            index = 4,
+            title = "允许自启动（" + rom.label + "）",
+            body = when (rom) {
+                RomFamily.MIUI -> "手机管家 → 应用管理 → 权限 → 自启动 → 打开 AI Town Pixel"
+                RomFamily.COLOR_OS -> "手机管家 → 权限隐私 → 自启动管理 → 允许 AI Town Pixel"
+                RomFamily.ORIGIN_OS -> "i管家 → 应用管理 → 权限管理 → 自启动 → 允许 AI Town Pixel"
+                RomFamily.EMUI -> "手机管家 → 应用启动管理 → AI Town Pixel → 手动管理（三项全开）"
+                RomFamily.ONE_UI -> "设置 → 电池 → 后台使用限制 → 从「休眠应用」中移除 AI Town Pixel"
+                RomFamily.OTHER -> "在系统设置里找到「自启动 / 后台启动」并把 AI Town Pixel 设为允许"
+            },
+            done = false,
+        ) {
+            OutlinedButton(
+                onClick = { openVendorSettings(context, rom, VendorPage.AUTOSTART) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("打开自启动页") }
+        }
+
+        stepCard(
+            index = 5,
+            title = "电池策略设为「不限制」",
+            body = "把 AI Town Pixel 的省电策略改为「无限制 / 不优化」，否则服务会被系统在几分钟内休眠。",
+            done = false,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { openVendorSettings(context, rom, VendorPage.BATTERY) },
+                    modifier = Modifier.weight(1f),
+                ) { Text("打开电池页") }
+                OutlinedButton(
+                    onClick = {
+                        // The AOSP dialog: one intent, honoured on every ROM that keeps it.
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:" + context.packageName),
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("忽略电池优化") }
+            }
         }
 
         Button(onClick = { refresh += 1 }, modifier = Modifier.fillMaxWidth()) {
@@ -187,6 +250,162 @@ private fun WirelessAdbForm(context: Context) {
         }
     }
 }
+
+/**
+ * The ROM families whose power management kills a background service.
+ *
+ * Detected by build fingerprint rather than by a permission: the settings page differs per
+ * vendor and there is no API that tells the app which one it is on.
+ */
+private enum class RomFamily(val label: String) {
+    MIUI("小米 / Redmi（MIUI、HyperOS）"),
+    COLOR_OS("OPPO / 一加 / realme（ColorOS）"),
+    ORIGIN_OS("vivo / iQOO（OriginOS）"),
+    EMUI("华为 / 荣耀（EMUI、MagicOS）"),
+    ONE_UI("三星（One UI）"),
+    OTHER("其他"),
+    ;
+
+    companion object {
+        fun detect(): RomFamily {
+            val brand = (android.os.Build.BRAND + " " + android.os.Build.MANUFACTURER).lowercase()
+            val fingerprint = android.os.Build.DISPLAY.lowercase()
+            return when {
+                brand.contains("xiaomi") || brand.contains("redmi") || fingerprint.contains("miui") -> MIUI
+                brand.contains("oppo") || brand.contains("oneplus") || brand.contains("realme") -> COLOR_OS
+                brand.contains("vivo") || brand.contains("iqoo") -> ORIGIN_OS
+                brand.contains("huawei") || brand.contains("honor") -> EMUI
+                brand.contains("samsung") -> ONE_UI
+                else -> OTHER
+            }
+        }
+    }
+}
+
+/**
+ * Opens the vendor's auto-start page, or the app detail page when the vendor page is gone.
+ *
+ * Every one of these component names is an internal detail that a ROM update can rename or
+ * remove, so a failure is expected rather than exceptional: the fallback is the app detail
+ * page, which always exists, and the step text names the path to walk by hand.
+ */
+private fun openVendorSettings(context: Context, family: RomFamily, which: VendorPage): Boolean {
+    val candidates: List<Intent> = when (family) {
+        RomFamily.MIUI -> when (which) {
+            VendorPage.AUTOSTART -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.autostart.AutoStartManagementActivity",
+                    ),
+                ),
+            )
+            VendorPage.BATTERY -> listOf(
+                Intent("miui.intent.action.APP_PERM_EDITOR").setComponent(
+                    android.content.ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.permissions.PermissionsEditorActivity",
+                    ),
+                ).putExtra("extra_pkgname", context.packageName),
+            )
+        }
+        RomFamily.COLOR_OS -> when (which) {
+            VendorPage.AUTOSTART -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.coloros.safecenter",
+                        "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+                    ),
+                ),
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.oplus.safecenter",
+                        "com.oplus.safecenter.startupapp.StartupAppListActivity",
+                    ),
+                ),
+            )
+            VendorPage.BATTERY -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.coloros.oppoguardelf",
+                        "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity",
+                    ),
+                ),
+            )
+        }
+        RomFamily.ORIGIN_OS -> when (which) {
+            VendorPage.AUTOSTART -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.vivo.permissionmanager",
+                        "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+                    ),
+                ),
+            )
+            VendorPage.BATTERY -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.iqoo.secure",
+                        "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
+                    ),
+                ),
+            )
+        }
+        RomFamily.EMUI -> when (which) {
+            VendorPage.AUTOSTART -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.huawei.systemmanager",
+                        "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                    ),
+                ),
+            )
+            VendorPage.BATTERY -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.huawei.systemmanager",
+                        "com.huawei.systemmanager.optimize.process.ProtectActivity",
+                    ),
+                ),
+            )
+        }
+        RomFamily.ONE_UI -> when (which) {
+            VendorPage.AUTOSTART -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.samsung.android.lool",
+                        "com.samsung.android.sm.ui.battery.BatteryActivity",
+                    ),
+                ),
+            )
+            VendorPage.BATTERY -> listOf(
+                Intent().setComponent(
+                    android.content.ComponentName(
+                        "com.samsung.android.lool",
+                        "com.samsung.android.sm.ui.battery.BatteryActivity",
+                    ),
+                ),
+            )
+        }
+        RomFamily.OTHER -> emptyList()
+    }
+
+    for (intent in candidates) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(intent) }.isSuccess) return true
+    }
+    return runCatching {
+        context.startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+    }.isSuccess
+}
+
+/** Which vendor page a step wants. */
+private enum class VendorPage { AUTOSTART, BATTERY }
 
 /**
  * Reads whether this app may change restricted settings.

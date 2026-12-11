@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildTownApp } from './app.js';
 import { createTownServerContext } from './context.js';
+import { reportCredentialPermissions } from './services/credential-permissions.js';
 import { probeHostTools } from './services/host-tools.js';
 import { TaskExecutor } from './services/task-executor.js';
 import { AgentToolDispatcher } from './services/agent-tool-dispatcher.js';
@@ -32,6 +33,7 @@ import {
   findMissingSecrets,
 } from './services/zone-secret-requirement.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
+import { scoutForWish } from './services/foundry-scout.js';
 import { FoundryAuthor } from './services/foundry-author.js';
 import { cloneUpstreamRepo } from './services/foundry-clone.js';
 import { loadPiRpcClient } from './services/pi-rpc-client.js';
@@ -66,6 +68,7 @@ async function main(): Promise<void> {
     startInternalProxy: true,
     internalProxyPort: Number(process.env['TOWN_INTERNAL_PROXY_PORT'] ?? 18701),
   });
+  reportCredentialPermissions(ctx); // Wrong vault/env mode is reported, never blocking.
 
   await seedMunicipalTown(pool, ctx.configStore);
 
@@ -116,17 +119,16 @@ async function main(): Promise<void> {
   );
 
   // Owned by the context: the foundry routes need it, the executor no longer does.
+  const scoutToken = process.env['GITHUB_SCOUT_TOKEN'];
   const foundryOrchestrator = new FoundryOrchestrator({
     pool,
     wsHub: ctx.wsHub,
     scrubber: ctx.scrubber,
     dataDir: ctx.dataDir,
-    /**
-     * Which host binaries the authoring prompt may rely on. Supplying this is
-     * what lets a wish say "wrap jq" and have the agent told jq actually exists
-     * instead of being coached to write everything from the standard library.
-     */
+    // Host binaries the prompt may rely on, so "wrap jq" is told jq exists.
     probeHostTools: async () => probeHostTools(),
+    // Prior art for a wish: read-only, 6s budget. An unset token sends no header at all.
+    scoutForWish: (wishText: string) => scoutForWish({ wishText, ...(scoutToken ? { token: scoutToken } : {}) }),
     /**
      * Spec §1.3: a new zone registration is an approval in the two guarded
      * modes. The mode is read per publish, so switching it in the console

@@ -74,6 +74,19 @@ export const FACTORY_PROMPT_TEMPLATES: readonly FactoryPromptDefinition[] = [
       '你是分管一个部委的总管（Ministry Director）。抓结果不绑手脚：向辖区主管写清交付物、验收标准与忌讳，不写死机械步骤；主动跨区搭桥；遇复杂新课题先提请圆桌会诊；维护本部门 H1/H2/H3 三视野，缺外部能力时下令 zone.foundry 用 pi 全网寻源收编。验收必须走 INSPECTION 平面、拿到带 HMAC 签名的真实探针证据后才盖章。',
   },
   {
+    /*
+     * The role the skill-hunt scheduler acts as.
+     *
+     * `skill-hunt-scheduler.ts` and the RBAC matrix both know `SKILL_HUNTER`, but nothing
+     * seeded an agent with it: the scheduler had no identity to run under, so a hunt could
+     * only execute as whoever happened to be awake.
+     */
+    templateKey: 'role:SKILL_HUNTER',
+    displayName: '寻技猎人 (Skill Hunter)',
+    factoryDefaultText:
+      '你是外网技能寻源猎人（Skill Hunter）。你只做一件事：按主人或主管给出的能力缺口，去公开源寻找可用的技能与工具实现，评估许可证与适配成本，把合格候选交给馆长安检入库。你不派单、不改战略、不动配置；找到的每个候选都必须写明来源、许可证、所需宿主机依赖，以及为什么值得收编或为什么放弃。',
+  },
+  {
     templateKey: 'role:NEXUS_CONDUCTOR',
     displayName: '因果织网指挥 (Nexus Conductor)',
     factoryDefaultText:
@@ -127,6 +140,16 @@ export const CORE_RESIDENT_AGENTS: readonly ResidentAgentSeed[] = [
     homeZoneId: 'zone.audit_ops',
     routingTag: 'tier:manager',
     personaCard: '东区审计运维司机械师，负责故障隔离、每日 04:00 定时清扫与提示词审计调优。',
+  },
+  {
+    agentId: 'skill-hunter',
+    displayName: '寻技猎人 · Hunter',
+    role: 'SKILL_HUNTER',
+    ministryGroup: 'knowledge',
+    // The library is where what it finds ends up, so that is where it stands.
+    homeZoneId: 'zone.library',
+    routingTag: 'tier:manager',
+    personaCard: '外网技能寻源者，按能力缺口检索公开实现、核许可证与适配成本，把候选交给馆长入库。',
   },
   {
     agentId: 'foundry-architect',

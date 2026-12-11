@@ -1,8 +1,17 @@
 package com.aitown.pixel.sensor
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.aitown.pixel.MainActivity
 import com.aitown.pixel.pairing.CredentialStore
 import com.aitown.pixel.queue.PendingEvent
 import com.aitown.pixel.queue.TownDatabaseProvider
@@ -57,6 +66,9 @@ class EdgeUploaderService : Service() {
     /** Consecutive failed attempts; drives the backoff below. */
     private var attempt = 0
 
+    /** `startForeground` runs once; calling it again just churns the notification. */
+    private var foregroundStarted = false
+
     /** Reconnect delay, doubling per failure up to [MAX_BACKOFF_MS]. */
     private var nextDelayMs = BACKOFF_BASE_MS
 
@@ -71,6 +83,16 @@ class EdgeUploaderService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        /*
+         * `startForeground` first, and unconditionally.
+         *
+         * Android 13–15 refuse a background-started service outright, and Android 14
+         * throws on `startForeground` itself when the type is not declared. Posting the
+         * notification before anything that can throw means a failure below is a logged
+         * reconnect problem, not a crash that takes the queue with it.
+         */
+        ensureForeground()
+
         if (intent?.action == ACTION_DRAIN) {
             scope.launch { drainOnce() }
             return START_STICKY
@@ -82,6 +104,79 @@ class EdgeUploaderService : Service() {
         }
         if (socket == null) connect()
         return START_STICKY
+    }
+
+    /**
+     * The persistent notification that makes this a legal foreground service.
+     *
+     * Silent and low priority: it exists because the platform requires one, not because
+     * the owner needs to be told the queue is draining. Tapping it opens the town screen,
+     * which is where the reason for the service is visible anyway.
+     */
+    private fun ensureForeground() {
+        if (foregroundStarted) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "边缘上传",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "保持与小镇的连接并上传排队的短信与通知"
+                setShowBadge(false)
+            }
+            manager.createNotificationChannel(channel)
+        }
+
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("AI Town Pixel")
+            .setContentText("边缘上传运行中")
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(open)
+            .build()
+
+        /*
+         * `dataSync` matches the manifest declaration. On API 34 a mismatch throws
+         * `MissingForegroundServiceTypeException`; on older versions the two-argument form
+         * is what exists, so both branches are real.
+         */
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        foregroundStarted = true
+    }
+
+    /** One heads-up notification, for a frame the owner should see now. */
+    private fun postHeadsUp(title: String, body: String) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val open = PendingIntent.getActivity(
+            this,
+            ALERT_NOTIFICATION_ID,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        manager.notify(
+            ALERT_NOTIFICATION_ID,
+            NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(body.take(160))
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(open)
+                .build(),
+        )
     }
 
     private fun connect() {
@@ -129,11 +224,47 @@ class EdgeUploaderService : Service() {
                 attempt = 0
                 nextDelayMs = BACKOFF_BASE_MS
                 val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
-                if (frame.optString("type") == "EDGE_ACK") {
-                    val id = frame.optString("idempotencyId")
-                    if (id.isNotBlank()) {
-                        scope.launch {
-                            TownDatabaseProvider.get(applicationContext).pendingEvents().ack(id)
+                when (frame.optString("type")) {
+                    "EDGE_ACK" -> {
+                        val id = frame.optString("idempotencyId")
+                        if (id.isNotBlank()) {
+                            scope.launch {
+                                TownDatabaseProvider.get(applicationContext).pendingEvents().ack(id)
+                            }
+                        }
+                    }
+                    /*
+                     * An approval is waiting for a person on the phone.
+                     *
+                     * This frame was ignored, so the server queued a push that no device
+                     * ever showed: the approval tab only refreshed if the owner happened to
+                     * open it. Posted as a heads-up notification that deep-links to the
+                     * town screen, where the approval tab lives.
+                     */
+                    "EDGE_APPROVAL_PUSH" -> {
+                        val reason = frame.optString("reason").ifBlank { "有一项审批在等你" }
+                        postHeadsUp("待审批", reason)
+                    }
+                    /*
+                     * The server is asking the device to do something now.
+                     *
+                     * Answering with the current queue depth is what the server waits for;
+                     * dropping the frame left it retrying against a device that was in fact
+                     * listening.
+                     */
+                    "EDGE_CMD_REQ" -> {
+                        val requestId = frame.optString("requestId")
+                        val command = frame.optString("command")
+                        if (command == "drain") scope.launch { drainOnce() }
+                        if (requestId.isNotBlank()) {
+                            webSocket.send(
+                                JSONObject()
+                                    .put("type", "EDGE_CMD_ACK")
+                                    .put("deviceId", deviceId)
+                                    .put("requestId", requestId)
+                                    .put("command", command)
+                                    .toString(),
+                            )
                         }
                     }
                 }
@@ -243,6 +374,10 @@ class EdgeUploaderService : Service() {
             .toString()
 
     override fun onDestroy() {
+        if (foregroundStarted) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+        }
         telemetryJob?.cancel()
         telemetryJob = null
         socket?.close(1000, "service stopped")
@@ -254,6 +389,9 @@ class EdgeUploaderService : Service() {
 
     companion object {
         const val ACTION_DRAIN = "com.aitown.pixel.DRAIN"
+        private const val CHANNEL_ID = "edge_uploader"
+        private const val NOTIFICATION_ID = 0xED6E
+        private const val ALERT_NOTIFICATION_ID = 0xED6F
         private const val VERSION = "0.2.0"
         private const val TELEMETRY_INTERVAL_MS = 30_000L
 
@@ -263,8 +401,26 @@ class EdgeUploaderService : Service() {
         /** Ceiling, so a permanently offline server costs one attempt a minute. */
         private const val MAX_BACKOFF_MS = 60_000L
 
-        fun start(context: android.content.Context) {
-            context.startService(Intent(context, EdgeUploaderService::class.java))
+        /**
+         * Starts the uploader legally from anywhere.
+         *
+         * `startService` from a broadcast receiver is what Android 13–15 rejects; the
+         * compat call promotes it to a foreground start, and the service then posts its
+         * own notification. The two have to agree, so there is one entry point.
+         */
+        fun start(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, EdgeUploaderService::class.java),
+            )
+        }
+
+        /** Starts the service and asks it to push the queue now. */
+        fun startDrain(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, EdgeUploaderService::class.java).setAction(ACTION_DRAIN),
+            )
         }
     }
 }

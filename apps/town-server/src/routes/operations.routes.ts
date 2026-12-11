@@ -31,6 +31,7 @@ function readFrame(zoneId: string): { mime: string; data: string; ageMs: number 
   return { mime: entry.mime, data: entry.data, ageMs: age };
 }
 import { decideApprovalTx } from '../services/approval-decision.js';
+import { registerScreenTap } from '../services/screen-tap.js';
 import { approvalDeps } from '../services/approval-deps.js';
 import { readInjectedPlaybooks } from '../services/tool-repo-memory.js';
 
@@ -438,6 +439,49 @@ export function registerOperationsRoutes(
    * Answers `{ frame: null }` rather than 404 when there is nothing recent: an
    * empty relay is a normal state the panel renders, not an error.
    */
+  /**
+   * Records one tap on a relayed screen.
+   *
+   * The tap used to be posted as a chat message to `sentinel`, which cannot touch a
+   * desktop: the worker parked in `SUSPENDED_HUMAN_ASSIST` never learned the owner had
+   * clicked. This route finds that task, appends the coordinates to its handoff queue and
+   * dispatches the executor.
+   */
+  app.post('/api/screen/:zoneId/tap', async (request, reply) => {
+    const { zoneId } = request.params as { zoneId: string };
+    const parsed = z
+      .object({
+        x: z.number().min(0).max(100),
+        y: z.number().min(0).max(100),
+        taskId: z.string().uuid().optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    }
+
+    const result = await registerScreenTap(
+      ctx.pool,
+      (frame) => ctx.eventQueue.enqueueEvent(ctx.pool, frame),
+      {
+        zoneId,
+        xPercent: parsed.data.x,
+        yPercent: parsed.data.y,
+        ...(parsed.data.taskId ? { taskId: parsed.data.taskId } : {}),
+      },
+    );
+    if (!result.ok) {
+      return reply.code(409).send({ error: 'NO_HANDOFF', message: result.reason });
+    }
+    ctx.wsHub.publishScreen('SCREEN_TAP', {
+      zoneId,
+      x: parsed.data.x,
+      y: parsed.data.y,
+      taskId: result.taskId ?? null,
+    });
+    return { zoneId, ...result };
+  });
+
   app.get('/api/screen/:zoneId/latest', async (request) => {
     const { zoneId } = request.params as { zoneId: string };
     const frame = readFrame(zoneId);

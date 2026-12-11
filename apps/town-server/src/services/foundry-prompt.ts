@@ -18,6 +18,14 @@ import { UiWidgetKindSchema } from '@ai-town/shared-types';
 const UI_WIDGET_KINDS: readonly string[] = UiWidgetKindSchema.options;
 
 export interface PromptTask {
+  /**
+   * Prior art the scout found, as lines the author may reuse.
+   *
+   * Not a clone: the author decides how much of it to wrap. A wish with three maintained
+   * implementations should not be built from a blank page, and that is what every wish was
+   * built from before the scout existed.
+   */
+  readonly priorArt?: string;
   readonly title: string;
   readonly wishText: string;
   readonly zoneSlug: string;
@@ -37,6 +45,9 @@ export function authoringPrompt(task: PromptTask): string {
   lines.push(
     `你要在目录 ${task.zoneDir} 内交付一个可运行的 .zone 包（zone_id 必须是 "${zoneId}"）。`,
     '',
+    task.priorArt
+      ? `先看一眼现成实现（只读侦察结果，可以借鉴思路，也可以直接封装其中的命令行）：\n${task.priorArt}\n`
+      : '',
     '硬性要求，缺一不可：',
     '',
     `1. zone.manifest.json：zone_id = "${zoneId}"，display_name = "${task.title}"，`,
@@ -49,7 +60,12 @@ export function authoringPrompt(task: PromptTask): string {
       ? `   宿主机可用工具：${task.hostTools.join(', ')}。优先只用这些，避免装依赖。`
       : '   不要依赖需要联网安装的第三方包，只用标准库。',
     '',
-    `3. 根目录写 tools.map.json，必须是这个形状：`,
+    /*
+     * Spec §6.1 puts the tool map under `adapters/`. The generator used to be told to
+     * write it at the zone root, and every package it produced was therefore non-compliant
+     * even though the loader accepted the root location.
+     */
+    `3. 写 adapters/tools.map.json（注意是 adapters/ 目录下，不是根目录），必须是这个形状：`,
     '   {"tools":[{"name":"<snake_case>","description":"<一句用途>",',
     '   "inputSchema":{"type":"object","properties":{...},"required":[...]},',
     '   "adapter":"LOCAL_CLI","bin":"adapters/<你的适配器文件>"}]}',

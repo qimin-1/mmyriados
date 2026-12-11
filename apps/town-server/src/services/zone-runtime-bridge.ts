@@ -154,6 +154,8 @@ async function buildZoneSandbox(
     enabled: true,
     bwrapBin: 'bwrap',
     taskWorkspaceDir: workspace,
+    // Same derivation as the CLI path: mask the deployment's credential files.
+    deploymentRoot: path.resolve(zoneDir, '..', '..', '..'),
     ...(depotInDir ? { depotInDir } : {}),
     ...(roBinds.length > 0 ? { extraRoBinds: roBinds } : {}),
   };

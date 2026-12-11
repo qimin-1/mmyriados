@@ -28,10 +28,35 @@ import { assistantTurn, systemTurn, toolResultTurn, userTurn } from './executor-
 import { KERNEL_TOOL_DEFINITIONS } from './kernel-tools.js';
 import type { PersistedTurn } from './task-checkpoint-turns.js';
 import { canCallTool } from './tool-rbac.js';
+import {
+  RepeatedCallBreaker,
+  TokenRateWindow,
+  resolveMaxSteps,
+  toolCallRoute,
+} from './loop-guards.js';
 import { stepCeilingSummary, stepStageLabel } from './task-executor-support.js';
 
-/** Hard ceiling on tool round trips (spec 2.3 hop-depth discipline). */
-const MAX_STEPS = 8;
+/**
+ * Hard ceiling on tool round trips (spec 2.3 hop-depth discipline).
+ *
+ * Was a literal 8: a task that needed nine hops failed at the ceiling and a trivial one
+ * was still allowed eight. Resolved per task from `executor.max_steps`, with a larger
+ * token allowance lifting it and the spec's 8–24 range as the absolute bound.
+ */
+const DEFAULT_MAX_STEPS = cfg('executor.max_steps');
+/**
+ * A token estimate for a piece of text.
+ *
+ * Four characters per token is the rule of thumb for mixed Chinese/ASCII, and it is used
+ * here rather than imported because this number only drives a UI rate display — being
+ * slightly off costs a slightly wrong pixel, while pulling a real tokeniser into the hot
+ * loop would cost real milliseconds per hop.
+ */
+function estimateTokens(text: string): number {
+  if (text.length === 0) return 0;
+  return Math.max(1, Math.round(text.length / 4));
+}
+
 /** Default completion budget per hop. */
 // A marker-style tool call is a multi-line XML block with JSON arguments, so a
 // hop needs enough room to finish one. At 800 the call was truncated mid-marker,
@@ -61,8 +86,12 @@ function orbRoute(orbType: string, targetZoneId: string): { from: string; to: st
       return { from: 'zone.perception', to: 'zone.citadel' };
     case 'TOOL_CALL':
     default:
-      // Local execution stays inside the zone; the pulse still marks the call.
-      return { from: targetZoneId, to: targetZoneId };
+      /*
+       * Resolved by `toolCallRoute` at the call site, which knows the tool name. This
+       * default was `{ from: targetZoneId, to: targetZoneId }` for every tool, so the
+       * renderer built a zero-length bezier and each orb bobbed in place.
+       */
+      return { from: targetZoneId, to: 'zone.citadel' };
   }
 }
 
@@ -141,6 +170,14 @@ export interface LoopDeps {
     replyText: string;
     tokensUsed: number;
     agentRole: string;
+    /**
+     * Wall-clock time this run held the agent.
+     *
+     * Optional so an existing caller of `runToolLoop` in a test keeps compiling; when it
+     * is absent the activation row records zero, which is the honest answer for a caller
+     * that did not time the run.
+     */
+    durationMs?: number;
   }) => Promise<void>;
   /**
    * The run's spend, reported after every hop.
@@ -159,6 +196,8 @@ export async function runToolLoop(
   task: TaskIdentityRow,
   agent: AgentIdentityRow,
 ): Promise<LoopOutcome> {
+  // The activation row needs elapsed time, and this is the only point that knows it.
+  const runStartedAt = Date.now();
   const objective = deps.scrubber.scrub(JSON.stringify(task.objective_spec).slice(0, 1200));
 
   /*
@@ -268,7 +307,26 @@ export async function runToolLoop(
   const taskBudget = Number(task.virtual_token_limit ?? 0);
   const spentBefore = Number(task.tokens_consumed ?? 0);
 
-  for (let step = 0; step < MAX_STEPS; step += 1) {
+  const maxSteps = resolveMaxSteps({
+    configured: DEFAULT_MAX_STEPS,
+    tokenBudget: Number(task.virtual_token_limit ?? 0),
+  });
+  /*
+   * A model that re-asks for the call it just made burns the whole budget producing
+   * identical output. The window and the breaker live in `loop-guards` so both are
+   * testable without a model or a socket.
+   */
+  const rateWindow = new TokenRateWindow();
+  const repeatBreaker = new RepeatedCallBreaker();
+  /*
+   * The previous hop's measured output. Declared here because the thinking pulse is
+   * published *before* the hop it describes: the numbers it carries are the ones the last
+   * hop produced, which is the only honest reading available at that point.
+   */
+  let lastReasoningDelta = 0;
+  let lastRateTps = 0;
+
+  for (let step = 0; step < maxSteps; step += 1) {
     if (deps.isEmergencyStopped()) break;
 
     if (budgetExhausted(spentBefore + tokensUsed, taskBudget)) {
@@ -285,14 +343,21 @@ export async function runToolLoop(
       throw blocked;
     }
 
+    /*
+     * The pulse carries the previous hop's real numbers.
+     *
+     * `reasoningTokensDelta: 0, rateTps: 0` were literals, so the console's waterfall drew
+     * a flat line for a model that was visibly thinking. The delta comes from the hop's
+     * usage (recorded below) and the rate from a 5s sliding window.
+     */
     deps.publishPulse({
       kind: 'THINKING' as const,
       data: {
         agentId: agent.agent_id,
         zoneId: task.target_zone_id,
         stageText: step === 0 ? '执行工单中' : stepStageLabel(step),
-        reasoningTokensDelta: 0,
-        rateTps: 0,
+        reasoningTokensDelta: lastReasoningDelta,
+        rateTps: lastRateTps,
       },
     });
 
@@ -335,6 +400,18 @@ export async function runToolLoop(
     // Seed the recovered call ids with task+step so they are stable per hop.
     let hop = readHopResponse(raw, `${task.task_id}-s${step}`);
 
+    /*
+     * Turn this hop's spend into the numbers the next pulse reports.
+     *
+     * The provider's usage block gives a total, not a reasoning/visible split, so the
+     * delta is estimated from the reasoning text the model returned — the only
+     * per-hop figure available that is actually about thinking. The rate is a 5-second
+     * sliding window, because `delta / elapsed` on a single frame reports an absurd
+     * number whenever a hop lands in one burst.
+     */
+    lastReasoningDelta = estimateTokens(hop.reasoning ?? '');
+    lastRateTps = rateWindow.record(lastReasoningDelta);
+
     // The entry is built after the calls run, so it can carry both what was asked
     // for and what came back. A crash between the two still leaves the console
     // line written below.
@@ -356,8 +433,8 @@ export async function runToolLoop(
           agentId: agent.agent_id,
           zoneId: task.target_zone_id,
           stageText: '工具调用被截断，加预算重试',
-          reasoningTokensDelta: 0,
-          rateTps: 0,
+          reasoningTokensDelta: lastReasoningDelta,
+          rateTps: lastRateTps,
         },
       });
       raw = await deps.modelRouter.chatCompletion({
@@ -397,6 +474,68 @@ export async function runToolLoop(
     // trace between hops makes some providers reject the next turn.
     messages.push(assistantTurn(hop.content, hop.toolCalls, hop.reasoning));
 
+    /*
+     * A model that repeats the same call burns the step budget producing identical
+     * output. Three in a row injects a corrective turn; four stops the loop and parks
+     * the task, because at that point the model is not going to explore on its own.
+     */
+    const breakerVerdict = repeatBreaker.observe(
+      hop.toolCalls.map((call) => ({
+        name: call.function.name,
+        args: call.function.arguments ?? '',
+      })),
+    );
+    if (breakerVerdict !== 'continue') {
+      deps.publishPulse({
+        kind: 'THINKING' as const,
+        data: {
+          agentId: agent.agent_id,
+          zoneId: task.target_zone_id,
+          stageText:
+            breakerVerdict === 'warn'
+              ? '检测到重复工具调用，注入纠正提示'
+              : '重复工具调用达到上限，转人工',
+          reasoningTokensDelta: lastReasoningDelta,
+          rateTps: lastRateTps,
+        },
+      });
+    }
+    if (breakerVerdict === 'stop') {
+      await deps
+        .persistTurns?.([
+          {
+            turnIndex: step,
+            role: 'assistant',
+            content: deps.scrubber.scrub(hop.content),
+            tool_calls: hop.toolCalls,
+            ...(hop.reasoning ? { reasoning_content: hop.reasoning } : {}),
+          },
+        ])
+        .catch(() => undefined);
+      replyText =
+        `连续 ${repeatBreaker.count} 次调用相同工具与参数，已停止以免空烧预算；` +
+        '当前进展已写入检查点，等待人工接手。';
+      deps.publishVisual('ENERGY_ORB_FIRED', {
+        orbType: 'INSPECTION',
+        fromZoneId: task.target_zone_id,
+        toZoneId: 'zone.citadel',
+        label: 'repeated-call breaker',
+      });
+      return {
+        replyText,
+        tokensUsed,
+        suspended: true,
+      };
+    }
+    if (breakerVerdict === 'warn') {
+      messages.push(
+        userTurn(
+          '系统提示：你已经连续多次用完全相同的参数调用同一个工具。' +
+            '换一种做法，或直接说明为什么做不到——重复同样的调用不会有新结果。',
+        ),
+      );
+    }
+
     let suspended = false;
     let parkedAsync = false;
     const resultPreviews: string[] = [];
@@ -417,7 +556,19 @@ export async function runToolLoop(
 
       // Orb only for real execution: an errored or no-op tool reports none.
       if (outcome.orbType) {
-        const route = orbRoute(outcome.orbType, task.target_zone_id);
+        /*
+         * A tool call is an outbound action, so its orb starts where the agent stands and
+         * lands where the tool lives. The old mapping returned the target zone for both
+         * ends, which made the bezier zero-length.
+         */
+        const route =
+          outcome.orbType === 'TOOL_CALL'
+            ? toolCallRoute({
+                toolName: call.function.name,
+                targetZoneId: task.target_zone_id,
+                ...(agent.current_zone_id ? { agentZoneId: String(agent.current_zone_id) } : {}),
+              })
+            : orbRoute(outcome.orbType, task.target_zone_id);
         deps.publishVisual('ENERGY_ORB_FIRED', {
           orbType: outcome.orbType,
           fromZoneId: route.from,
@@ -480,10 +631,15 @@ export async function runToolLoop(
   // summary should name what the steps actually did.
   if (!replyText) {
     console.log('[executor] ' + task.task_id + ' trace: ' + describeTrace(trace));
-    replyText = stepCeilingSummary(MAX_STEPS) + ' (' + describeTrace(trace) + ')';
+    replyText = stepCeilingSummary(maxSteps) + ' (' + describeTrace(trace) + ')';
   }
 
-  await deps.settle({ replyText, tokensUsed, agentRole: agent.role });
+  await deps.settle({
+    replyText,
+    tokensUsed,
+    agentRole: agent.role,
+    durationMs: Math.max(0, Date.now() - runStartedAt),
+  });
   return { replyText, tokensUsed, suspended: false };
 }
 

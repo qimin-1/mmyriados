@@ -10,6 +10,8 @@
  */
 import type { Pool } from 'pg';
 
+import { noModelMetrics, writeActivation } from './activation-log.js';
+
 import { recordScoutBrief } from './scout-brief.js';
 
 export interface WakeDeps {
@@ -171,20 +173,18 @@ export async function runScheduledWake(
   // town deserves attention; without a model the wake reports itself as a noop
   // rather than pretending to have done work.
   if (!deps.modelRouter) {
-    await deps.pool.query(
-      `INSERT INTO agent_activation_logs
-         (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        input.agentId,
-        agentRole,
-        input.kind,
-        input.zoneId,
-        'ACTION',
-        deps.scrubber.scrub(`patrol: ${input.wakeReason}`).slice(0, 300),
-        'COMPLETED',
-      ],
-    );
+    // No model ran, so the cost is genuinely zero — but it has to be written as zero
+    // rather than left out, or the report reads it as "unknown" forever.
+    await writeActivation(deps.pool, {
+      agentId: input.agentId,
+      agentRole,
+      wakeupSource: input.kind,
+      zoneId: input.zoneId,
+      plane: 'ACTION',
+      summary: deps.scrubber.scrub(`patrol: ${input.wakeReason}`).slice(0, 300),
+      status: 'COMPLETED',
+      metrics: noModelMetrics(),
+    });
     return { productive: false, summary: 'patrol with no model configured' };
   }
 
@@ -197,11 +197,74 @@ export async function runScheduledWake(
    * before a tool call could be written. A manager pulse that cannot act is a
    * heartbeat, not a patrol.
    */
+  /*
+   * The context an executor hop gets, assembled for a wake too.
+   *
+   * This was three literal lines: no role prompt from `prompt_templates`, no core memory
+   * blocks, no facts, no world digest. A scheduled wake was the one place an agent woke up
+   * without knowing who it was — the executor assembles all four and the wake path
+   * assembled none. Every read below is best-effort: a missing table degrades to the old
+   * three-line prompt rather than stopping the patrol.
+   */
+  const roleKey = 'role:' + agentRole;
+  const [rolePrompt, coreBlocks, facts, digest] = await Promise.all([
+    deps.pool
+      .query<{ active_prompt_text: string }>(
+        `SELECT active_prompt_text FROM prompt_templates
+          WHERE template_key = $1 ORDER BY updated_at DESC LIMIT 1`,
+        [roleKey],
+      )
+      .then((res) => (res.rows[0]?.active_prompt_text ?? '').trim())
+      .catch(() => ''),
+    deps.pool
+      .query<{ block_label: string; block_content: string }>(
+        `SELECT block_label, block_content FROM agent_core_memory_blocks
+          WHERE agent_id = $1 ORDER BY block_label ASC LIMIT 6`,
+        [input.agentId],
+      )
+      .then((res) =>
+        res.rows.map((row) => `- ${row.block_label}: ${row.block_content}`).join('\n'),
+      )
+      .catch(() => ''),
+    deps.pool
+      .query<{ content: string }>(
+        `SELECT content FROM memories WHERE namespace = $1
+          ORDER BY updated_at DESC LIMIT 6`,
+        [
+          agentRole === 'MAYOR'
+            ? 'mem:mayor:global'
+            : agentRole === 'ZONE_MANAGER' || agentRole === 'MINISTRY_DIRECTOR'
+              ? `mem:mgr:${input.zoneId}`
+              : `agent:${input.agentId}`,
+        ],
+      )
+      .then((res) =>
+        res.rows.map((row) => `- ${row.content.replace(/\s+/g, ' ').slice(0, 180)}`).join('\n'),
+      )
+      .catch(() => ''),
+    deps.pool
+      .query<{ summary_text: string }>(
+        `SELECT summary_text FROM archive_events
+          WHERE event_category IN ('TASK_APPROVED', 'TASK_COMPLETED', 'ZONE_SLOT_OPENED')
+          ORDER BY created_at DESC LIMIT 5`,
+      )
+      .then((res) =>
+        res.rows.map((row) => `- ${row.summary_text.slice(0, 160)}`).join('\n'),
+      )
+      .catch(() => ''),
+  ]);
+
   const systemPrompt = [
+    rolePrompt.length > 0 ? rolePrompt : '',
     '你正在做例行巡镇。你可以调用工具查看状态、滚动战略视野、建立回访闹钟或派发工单。',
     '先看清楚再动手：只处理真正需要处理的事，不要为了有产出而制造工作。',
     '如果确实无事，只回答 [NOOP]。',
-  ].join('\n');
+    coreBlocks.length > 0 ? `\n你长期记住的要点：\n${coreBlocks}` : '',
+    facts.length > 0 ? `\n你记下的事实：\n${facts}` : '',
+    digest.length > 0 ? `\n最近镇上发生的事：\n${digest}` : '',
+  ]
+    .filter((part) => part.length > 0)
+    .join('\n');
 
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: systemPrompt },
@@ -238,6 +301,7 @@ export async function runScheduledWake(
 
     const message = res.message as {
       content?: string | null;
+      reasoning_content?: string | null;
       tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
     };
     const text = deps.scrubber.scrub(message.content ?? '').trim();
@@ -248,10 +312,22 @@ export async function runScheduledWake(
 
     // The assistant turn has to be echoed before the tool results, or the next
     // request is malformed and the model re-asks for the same call forever.
+    /*
+     * The assistant turn is echoed back with its reasoning intact.
+     *
+     * `reasoning_content` was dropped, so a thinking model re-derived its reasoning every
+     * round, and a provider that treats reasoning as part of the turn rejected the
+     * message. Carried through when the model returned one — the field is optional and
+     * most non-thinking models never set it.
+     */
+    const reasoning = (message as { reasoning_content?: string | null }).reasoning_content;
     messages.push({
       role: 'assistant',
       content: message.content ?? '',
       tool_calls: calls,
+      ...(typeof reasoning === 'string' && reasoning.length > 0
+        ? { reasoning_content: reasoning }
+        : {}),
     });
 
     for (const call of calls) {
