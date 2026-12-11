@@ -17,7 +17,7 @@ describe('detectCorrection', () => {
   });
 
   it('flags a "remember this" instruction', () => {
-    const result = detectCorrection('记住，这个项目的部署路径是 /opt/ai-town-os，别再问我了。');
+    const result = detectCorrection('记住，这个项目的部署路径是 /srv/myriad，别再问我了。');
     expect(result.isCorrection).toBe(true);
   });
 

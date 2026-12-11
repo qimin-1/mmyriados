@@ -85,7 +85,10 @@ try {
    * The account is minted for this run and thrown away after it.
    */
   const minted = spawnSync('node', ['apps/town-server/src/live/mint_gate_user.mjs'], {
-    cwd: '/opt/ai-town-os',
+    // Resolved from this file's location so a clone anywhere runs it: the gates are
+    // run from the repository root, and naming that path outright tied them to one
+    // machine.
+    cwd: new URL('../../..', import.meta.url).pathname,
     encoding: 'utf8',
   });
   if (minted.status !== 0) {

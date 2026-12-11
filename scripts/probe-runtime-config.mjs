@@ -8,12 +8,14 @@
  */
 import pg from 'pg';
 
-const shared = await import('/opt/ai-town-os/packages/shared-types/dist/index.js');
+// Resolved from this script's location so a clone anywhere works.
+const root = new URL('..', import.meta.url).pathname;
+const shared = await import(`${root}packages/shared-types/dist/index.js`);
 let kernel;
 try {
-  kernel = await import('/opt/ai-town-os/packages/kernel-core/dist/index.js');
+  kernel = await import(`${root}packages/kernel-core/dist/index.js`);
 } catch {
-  kernel = await import('/opt/ai-town-os/packages/kernel-core/dist/db/config-store.js');
+  kernel = await import(`${root}packages/kernel-core/dist/db/config-store.js`);
 }
 
 const { cfg } = shared;

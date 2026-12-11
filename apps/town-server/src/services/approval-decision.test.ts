@@ -40,7 +40,8 @@ const parkedZoneApproval = {
   frozen_call_args: {
     action: 'NEW_ZONE_INSTALL',
     displayName: 'JQ Wrapper',
-    stagedDir: '/opt/ai-town-os/data/zones-workspaces/zone.foundry/tasks/abc/staged',
+    // Resolved the way the server resolves it; the value is opaque to this test.
+    stagedDir: '/tmp/ai-town-test/zones-workspaces/zone.foundry/tasks/abc/staged',
   },
 };
 

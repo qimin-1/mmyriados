@@ -223,7 +223,7 @@ export async function ensureZoneHttpAwake(input: {
      *
      * `ProcessSupervisor` has always supported this (`spec.bwrap` →
      * `buildBwrapArgs`); no caller ever set it, so every HTTP zone ran as the
-     * server's uid with `/opt/ai-town-os/.env` readable. The whole root stays
+     * server's uid with the deployment's `.env` readable. The whole root stays
      * visible read-only so the interpreter and its libraries still resolve, the
      * zone's own runtime dir is read-only too (its `.venv` must be usable but not
      * writable), and only the task workspace is mounted read-write.

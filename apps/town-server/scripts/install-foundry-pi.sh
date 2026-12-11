@@ -4,7 +4,8 @@
 #   $RUNTIME_ROOT/node_modules/@earendil-works/pi-coding-agent/dist/cli.js
 # Idempotent: re-running upgrades in place.
 set -eu
-RUNTIME_ROOT="${1:-/opt/ai-town-os/data/zones/zone.foundry/runtime}"
+# Relative to the working directory, which is the repository root.
+RUNTIME_ROOT="${1:-data/zones/zone.foundry/runtime}"
 VERSION="${2:-${PI_CODING_AGENT_VERSION:-1.8.0}}"
 REGISTRY="${PI_NPM_REGISTRY:-https://registry.npmmirror.com}"
 if [ ! -d "$RUNTIME_ROOT" ]; then

@@ -14,6 +14,14 @@
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 
+/*
+ * This is a Node program that also runs code inside the page. The browser globals
+ * below are only touched from inside `page.evaluate` callbacks, which execute in the
+ * page's own realm; declaring them here keeps the Node-only lint profile honest
+ * instead of relaxing it for every gate script.
+ */
+/* global window, document */
+
 const require = createRequire(import.meta.url);
 const { chromium } = require('/root/m4deps/node_modules/playwright');
 
@@ -22,7 +30,12 @@ const BASE = 'http://127.0.0.1:18700';
 function mintUser() {
   const out = execFileSync(
     'bash',
-    ['-lc', 'cd /opt/ai-town-os && set -a && . ./.env && set +a && node apps/town-server/src/live/mint_gate_user.mjs'],
+    [
+      '-lc',
+      // The repository root comes from the environment the gate runs in, so no
+      // absolute install path is committed.
+      'set -a && . ./.env && set +a && node apps/town-server/src/live/mint_gate_user.mjs',
+    ],
     { encoding: 'utf8' },
   );
   const start = out.indexOf('{');

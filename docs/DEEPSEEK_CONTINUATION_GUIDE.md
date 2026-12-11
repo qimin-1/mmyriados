@@ -6,7 +6,7 @@
 
 ## 一、已完成并验证的基座资产（M1–M4 Base）
 
-以下模块已在 `/opt/ai-town-os` 落盘且可通过 `pnpm check` 与 `tests/architecture-rails.test.ts` 验证：
+以下模块已在仓库内落盘，可通过 `pnpm check` 与 `tests/architecture-rails.test.ts` 验证：
 
 1. **契约与数据库基座（M1）**
    - `packages/shared-types`：9 态状态机与合法跳转表、Zone Manifest & UI Schema、WS 5 通道信封、`EdgeFrame`、`CodingDriverPort`、`SYSTEM_CONFIG_DEFAULTS`。
