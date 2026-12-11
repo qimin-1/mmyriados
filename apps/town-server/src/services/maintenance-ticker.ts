@@ -120,6 +120,16 @@ export interface MaintenanceTickerDeps {
    * agents blocked overnight.
    */
   sweepOrphanedAsyncParents?: () => Promise<{ woken: number }>;
+  /**
+   * Re-dispatches tasks sitting in QUEUED with no event behind them.
+   *
+   * The boot-time recovery sweep covers this shape exactly once. A task that reaches
+   * QUEUED later — woken from WAITING_ASYNC, released from a quota park, re-queued by
+   * a heal — has no periodic consumer, so a dispatch that never landed leaves it
+   * invisible forever. Measured live: a planted row sat that way across a full ticker
+   * interval with nothing noticing.
+   */
+  redispatchStrandedQueued?: () => Promise<{ redispatched: number }>;
 }
 
 interface DigestWindow {
@@ -201,6 +211,7 @@ export class MaintenanceTicker {
       await this.releaseStaleEvents();
       await this.sweepSilentRunning();
       await this.sweepOrphanedAsync();
+      await this.redispatchQueued();
       await this.retireClones();
       await this.maybeSendDigest();
       await this.runErrandSweep();
@@ -253,6 +264,26 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'silent running sweep failed',
+      });
+    }
+  }
+
+  /** A task in QUEUED with nothing queued to run it. */
+  private async redispatchQueued(): Promise<void> {
+    if (!this.deps.redispatchStrandedQueued) return;
+    try {
+      const result = await this.deps.redispatchStrandedQueued();
+      if (result.redispatched > 0) {
+        this.deps.wsHub.publishVisual('STRANDED_QUEUED_REDISPATCHED', {
+          count: result.redispatched,
+        });
+      }
+    } catch (err) {
+      // Logged as well as published: a broken sweep must not look like a quiet one.
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error('[queued-redispatch]', reason);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: 'stranded-queued sweep failed: ' + reason.slice(0, 200),
       });
     }
   }

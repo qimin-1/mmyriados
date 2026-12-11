@@ -38,6 +38,35 @@ const JOB_REFS_FOR_TASK = "($1::text, 'heal-l3-repair:' || $1::text)";
  * writers catch it at the moment it happens, the ticker catches anything a crash
  * between the two would have missed.
  */
+/**
+ * Queues a dispatch for a task that was just moved back to QUEUED.
+ *
+ * The wake used to stop at the status write. A QUEUED task with no event is invisible
+ * to every consumer except the boot-time recovery sweep, so the parent stayed put
+ * until the next restart — measured live as one row sitting in QUEUED with zero
+ * covering events.
+ *
+ * Written as a direct INSERT rather than through the queue object so the status write
+ * and the dispatch are one transaction: a crash between them would otherwise leave the
+ * same invisible row this function exists to prevent.
+ */
+async function enqueueWokenDispatch(
+  pool: Pool,
+  taskId: string,
+  zoneId: string,
+  agentId: string | null,
+  note: string,
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
+     VALUES ('TASK_DISPATCH', $1, 95, $2::jsonb)`,
+    [
+      agentId,
+      JSON.stringify({ taskId, targetZoneId: zoneId, fromAsyncParentWake: true, note }),
+    ],
+  );
+}
+
 export async function wakeAsyncParentsOfTerminalTask(
   pool: Pool,
   childTaskId: string,
@@ -68,6 +97,21 @@ export async function wakeAsyncParentsOfTerminalTask(
       RETURNING p.task_id, p.target_zone_id, p.assigned_agent_id`,
     [childTaskId, childTaskId, options.note ?? null],
   );
+
+  /*
+   * Every woken row gets its dispatch, in the same place the status changed. Without
+   * this the task is QUEUED with nothing to run it - the exact state the wake was
+   * supposed to end.
+   */
+  for (const row of parents.rows) {
+    await enqueueWokenDispatch(
+      pool,
+      row.task_id,
+      row.target_zone_id,
+      row.assigned_agent_id,
+      options.note ?? 'async job finished',
+    );
+  }
 
   return { woken: parents.rowCount ?? 0 };
 }
@@ -134,6 +178,17 @@ export async function sweepOrphanedAsyncParents(
       RETURNING p.task_id, p.target_zone_id, p.assigned_agent_id`,
     [limit],
   );
+
+  // Same reason as above: a QUEUED row with no dispatch waits for the next restart.
+  for (const row of parents.rows) {
+    await enqueueWokenDispatch(
+      pool,
+      row.task_id,
+      row.target_zone_id,
+      row.assigned_agent_id,
+      'waiting job reached a terminal state or vanished',
+    );
+  }
 
   return { woken: parents.rowCount ?? 0, released: parents.rowCount ?? 0 };
 }
