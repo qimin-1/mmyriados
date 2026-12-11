@@ -142,6 +142,15 @@ export interface LoopDeps {
     tokensUsed: number;
     agentRole: string;
   }) => Promise<void>;
+  /**
+   * The run's spend, reported after every hop.
+   *
+   * The loop only settles on the clean path; a throw takes the accumulator with it
+   * and the task row stays at zero. That both silences the soft budget for a task
+   * stuck in the healing ladder and reports zero usage for real upstream spend.
+   * Reporting per hop means the executor always holds a number worth charging.
+   */
+  onSpend?: (tokensSoFar: number) => void;
   ownerTimezone?: string;
 }
 
@@ -364,6 +373,8 @@ export async function runToolLoop(
       hop = readHopResponse(raw, `${task.task_id}-s${step}-retry`);
     }
     tokensUsed += hop.tokens;
+    // Kept current for the failure path: settlement never runs when a hop throws.
+    deps.onSpend?.(tokensUsed);
 
     if (hop.toolCalls.length === 0) {
       replyText = deps.scrubber.scrub(hop.content);

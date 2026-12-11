@@ -109,8 +109,27 @@ export async function markAgentWaiting(
   );
 }
 
-export async function claimTask(pool: Pool, taskId: string): Promise<void> {
-  await pool.query('UPDATE tasks SET status = $2 WHERE task_id = $1', [taskId, 'RUNNING']);
+/**
+ * Claims a task for execution, atomically.
+ *
+ * Returns false when another executor already claimed it. The caller must stop
+ * in that case: the whole point is that exactly one run owns the task.
+ *
+ * Why the transition is in the WHERE clause: `runTask` reads the status, decides
+ * whether to proceed, and only then claims. Two dispatches arriving together both
+ * read QUEUED and both decided to run — measured live as two concurrent loops on
+ * one task, each re-reading the campaign blackboard and neither settling. A
+ * conditional update makes the database, not a prior read, the arbiter.
+ */
+export async function claimTask(pool: Pool, taskId: string): Promise<boolean> {
+  const res = await pool.query(
+    `UPDATE tasks SET status = 'RUNNING'
+      WHERE task_id = $1
+        AND status IN ('QUEUED', 'DISPATCHED')
+      RETURNING task_id`,
+    [taskId],
+  );
+  return (res.rowCount ?? 0) > 0;
 }
 
 export async function enterZone(

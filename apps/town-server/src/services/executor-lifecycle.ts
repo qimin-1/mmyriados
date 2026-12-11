@@ -274,8 +274,23 @@ export class TaskExecutor {
     this.deps.activeAbortControllers.set(agent.agent_id, abortController);
 
     let nextState = 'IDLE';
+    /*
+     * The loop reports its running total after every hop. `settleTask` credits it on
+     * the clean path; every other exit has to charge it here, or the row stays at
+     * zero and the soft budget never trips for a task that keeps failing.
+     */
+    let spentThisRun = 0;
     try {
-      await claimTask(this.deps.pool, task.task_id);
+      // A second dispatch for the same task must not run it twice: the claim is
+      // where that is decided, not the earlier status read.
+      if (!(await claimTask(this.deps.pool, task.task_id))) {
+        this.deps.wsHub.publishVisual('TASK_CLAIM_LOST', {
+          agentId: agent.agent_id,
+          taskId: task.task_id,
+        });
+        nextState = 'IDLE';
+        return;
+      }
       await enterZone(this.deps.pool, agent.agent_id, task.target_zone_id, task.task_id);
       this.deps.wsHub.publishVisual('SESSION_CONNECTING', {
         agentId: agent.agent_id,
@@ -306,12 +321,16 @@ export class TaskExecutor {
         task,
         agent,
         abortController.signal,
+        (soFar) => {
+          spentThisRun = soFar;
+        },
       );
 
       if (outcome.suspended) {
         // The run's spend belongs to the task even though it did not settle: a
         // parked task that reports zero usage resumes with its whole budget back.
         await recordTaskTokens(this.deps.pool, task.task_id, outcome.tokensUsed);
+        spentThisRun = 0;
         // Two different parks: a person (short lease, captcha) or a background
         // job (slot released, woken by ZONE_JOB_FINISHED).
         nextState = outcome.parkedAsync ? 'WAITING_ASYNC' : 'SUSPENDED_HUMAN_ASSIST';
@@ -332,6 +351,7 @@ export class TaskExecutor {
         // nothing and resumed with a full budget.
         if (typeof err.tokensSpent === 'number') {
           await recordTaskTokens(this.deps.pool, task.task_id, err.tokensSpent);
+          spentThisRun = 0;
         }
         await suspendTaskForQuota(this.deps.pool, task.task_id, agent.agent_id);
         // `disconnectZone` writes whatever `nextState` says, unconditionally. It
@@ -390,6 +410,14 @@ export class TaskExecutor {
     } finally {
       heartbeat.stop();
       this.deps.activeAbortControllers.delete(agent.agent_id);
+      /*
+       * Anything settlement and the quota path did not already credit. Both clear
+       * the accumulator, so this charges a run exactly once and only when it ended
+       * without either of them.
+       */
+      if (spentThisRun > 0) {
+        await recordTaskTokens(this.deps.pool, task.task_id, spentThisRun).catch(() => null);
+      }
 
       // Internal zones hold no lease, so there is nothing to release and no
       // waiter to wake; the bridge still has to close.
@@ -466,7 +494,7 @@ export class TaskExecutor {
         ? declaredSlug.trim().toLowerCase()
         : 'wish-' + task.task_id.slice(0, 8);
 
-    await claimTask(this.deps.pool, task.task_id);
+    if (!(await claimTask(this.deps.pool, task.task_id))) return;
     await markAgentRunning(this.deps.pool, agent.agent_id, task.task_id, task.target_zone_id);
     this.deps.wsHub.publishVisual('SESSION_CONNECTING', {
       agentId: agent.agent_id,

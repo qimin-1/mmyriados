@@ -599,7 +599,7 @@ async function main(): Promise<void> {
         priority: 70,
         payload: { taskId, fromLifeErrand: itemId },
       }),
-    modelParkQueue: ctx.eventQueue,
+    modelParkQueue: ctx.eventQueue, liveAgentIds: () => new Set(activeAbortControllers.keys()),
   });
   maintenanceTicker.start();
 

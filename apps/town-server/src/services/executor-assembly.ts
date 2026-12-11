@@ -137,6 +137,9 @@ export async function runAssembledLoop(
   task: TaskIdentityRow,
   agent: AgentIdentityRow,
   signal?: AbortSignal,
+  onSpend?: (tokensSoFar: number) => void,
 ): Promise<Awaited<ReturnType<typeof runToolLoop>>> {
-  return runToolLoop(assembleLoopDeps(deps, task, agent, signal), task, agent);
+  const loopDeps = assembleLoopDeps(deps, task, agent, signal);
+  if (onSpend) loopDeps.onSpend = onSpend;
+  return runToolLoop(loopDeps, task, agent);
 }

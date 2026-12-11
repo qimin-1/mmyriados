@@ -446,6 +446,42 @@ function campaignIdOf(args: Record<string, unknown>): { id: string } | { error: 
   return { id: raw };
 }
 
+/**
+ * Confirms the campaign exists, or explains which ones do.
+ *
+ * A UUID that parses is not a campaign. The write path used to fail on the foreign
+ * key and the read path returned `[]` — both of which look to the model like a
+ * board with nothing on it, so it retried with another key until the step ceiling.
+ * Naming the real ids is the difference between a retryable error and a dead end.
+ */
+async function requireCampaign(
+  deps: MunicipalDeps,
+  campaignId: string,
+): Promise<{ ok: true } | { ok: false; content: string }> {
+  const exists = await deps.pool.query(
+    'SELECT 1 FROM campaigns WHERE campaign_id = $1',
+    [campaignId],
+  );
+  if ((exists.rowCount ?? 0) > 0) return { ok: true };
+
+  const known = await deps.pool.query<{ campaign_id: string; title: string }>(
+    `SELECT campaign_id, title FROM campaigns
+      WHERE status <> 'ARCHIVED'
+      ORDER BY created_at DESC LIMIT 5`,
+  );
+  const list =
+    known.rows.length === 0
+      ? 'there are no campaigns at all'
+      : 'known campaigns: ' +
+        known.rows.map((r) => `${r.campaign_id} (${r.title})`).join('; ');
+  return {
+    ok: false,
+    content:
+      `ERROR: campaign ${campaignId} does not exist; ${list}. ` +
+      'Read a campaign id from this list instead of constructing one.',
+  };
+}
+
 async function readBlackboard(
   deps: MunicipalDeps,
   args: Record<string, unknown>,
@@ -453,6 +489,9 @@ async function readBlackboard(
   const parsed = campaignIdOf(args);
   if ('error' in parsed) return { content: parsed.error, productive: false };
   const campaignId = parsed.id;
+
+  const campaign = await requireCampaign(deps, campaignId);
+  if (!campaign.ok) return { content: campaign.content, productive: false };
 
   const board = new CampaignBlackboardService();
   const entryKey = args['entryKey'] ? String(args['entryKey']) : '';
@@ -490,6 +529,9 @@ async function writeBlackboard(
       productive: false,
     };
   }
+
+  const campaign = await requireCampaign(deps, campaignId);
+  if (!campaign.ok) return { content: campaign.content, productive: false };
 
   const board = new CampaignBlackboardService();
   const entry = await board.upsertEntry(deps.pool, {

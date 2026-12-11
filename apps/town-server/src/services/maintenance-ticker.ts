@@ -96,6 +96,20 @@ export interface MaintenanceTickerDeps {
    * only a clock-driven caller asks.
    */
   resumeModelParked?: () => Promise<number>;
+  /**
+   * Re-dispatches tasks left `RUNNING` by a dispatch that refused to run them.
+   *
+   * A restart leaves the status RUNNING while the carrying event is reprocessed;
+   * `runTask` then takes its idempotency guard and returns, the drain marks the
+   * event done, and no row in the system references the task again. Boot
+   * recovery cannot see it (the event is still PENDING at that moment), so the
+   * check has to be on the clock. See `running-task-sweep.ts`.
+   */
+  sweepSilentRunning?: () => Promise<{
+    requeued: number;
+    orphansReleased: number;
+    agentsFreed: number;
+  }>;
 }
 
 interface DigestWindow {
@@ -175,6 +189,7 @@ export class MaintenanceTicker {
       await this.sweepOtpGrants();
       await this.reapExpiredLeases();
       await this.releaseStaleEvents();
+      await this.sweepSilentRunning();
       await this.retireClones();
       await this.maybeSendDigest();
       await this.runErrandSweep();
@@ -212,6 +227,21 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'stale event sweep failed',
+      });
+    }
+  }
+
+  /** Ends the leak: a task claiming to be running with nothing behind it. */
+  private async sweepSilentRunning(): Promise<void> {
+    if (!this.deps.sweepSilentRunning) return;
+    try {
+      const result = await this.deps.sweepSilentRunning();
+      if (result.requeued > 0 || result.orphansReleased > 0) {
+        this.deps.wsHub.publishVisual('SILENT_RUNNING_RECOVERED', { ...result });
+      }
+    } catch (err) {
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: err instanceof Error ? err.message : 'silent running sweep failed',
       });
     }
   }

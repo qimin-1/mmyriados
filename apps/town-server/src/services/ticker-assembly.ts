@@ -14,6 +14,7 @@ import { createErrandSweep } from './errand-wiring.js';
 import { resumeQuotaOnDayRoll } from './quota-lifecycle.js';
 import { releaseStaleProcessingEvents } from './stale-events.js';
 import { createModelResumeHook } from './model-resume-wiring.js';
+import { sweepSilentRunningTasks } from './running-task-sweep.js';
 import type { ModelParkQueue } from './model-park.js';
 
 export interface TickerAssemblyDeps {
@@ -44,6 +45,14 @@ export interface TickerAssemblyDeps {
   }) => Promise<unknown>;
   /** Queue surface for the model-parked resume pass. Absent leaves it off. */
   readonly modelParkQueue?: ModelParkQueue;
+  /**
+   * Agents this process is executing right now.
+   *
+   * The sweep's database tests cannot see an in-memory hop, so the executor
+   * passes its own abort-controller map here: a task this process owns is
+   * never touched, whatever the rows say.
+   */
+  readonly liveAgentIds?: () => ReadonlySet<string>;
 }
 
 /** Builds the ticker with every wall-clock duty the spec names. */
@@ -85,5 +94,18 @@ export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTi
     // Nothing else watches that condition: the model route only fires on an edit,
     // and a cooldown expiring is not an edit.
     ...(deps.modelParkQueue ? { resumeModelParked: createModelResumeHook(deps.pool, deps.modelParkQueue) } : {}),
+    /*
+     * A task RUNNING with no lease, no checkpoint and no queued event is not
+     * waiting on a slow model — it is waiting on nothing. Measured live: two
+     * such tasks for eight hours with zero tokens.
+     */
+    ...(deps.modelParkQueue
+      ? {
+          sweepSilentRunning: () =>
+            sweepSilentRunningTasks(deps.pool, deps.modelParkQueue!, {
+              ...(deps.liveAgentIds ? { liveAgentIds: deps.liveAgentIds() } : {}),
+            }),
+        }
+      : {}),
   });
 }
