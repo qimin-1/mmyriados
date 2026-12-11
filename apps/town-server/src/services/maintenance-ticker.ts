@@ -110,6 +110,16 @@ export interface MaintenanceTickerDeps {
     orphansReleased: number;
     agentsFreed: number;
   }>;
+  /**
+   * Re-queues WAITING_ASYNC parents whose child already finished or vanished.
+   *
+   * A parent parks on a job reference and nothing else looks at it. The terminal
+   * writer wakes it in the normal case; this catches a crash between the child's
+   * status write and that notification, plus a reference to a task that no longer
+   * exists. Measured live: five parked tasks, four children already terminal, two
+   * agents blocked overnight.
+   */
+  sweepOrphanedAsyncParents?: () => Promise<{ woken: number }>;
 }
 
 interface DigestWindow {
@@ -190,6 +200,7 @@ export class MaintenanceTicker {
       await this.reapExpiredLeases();
       await this.releaseStaleEvents();
       await this.sweepSilentRunning();
+      await this.sweepOrphanedAsync();
       await this.retireClones();
       await this.maybeSendDigest();
       await this.runErrandSweep();
@@ -242,6 +253,30 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'silent running sweep failed',
+      });
+    }
+  }
+
+  /** A parent waiting on a child that will never report back. */
+  private async sweepOrphanedAsync(): Promise<void> {
+    if (!this.deps.sweepOrphanedAsyncParents) return;
+    try {
+      const result = await this.deps.sweepOrphanedAsyncParents();
+      if (result.woken > 0) {
+        this.deps.wsHub.publishVisual('ASYNC_PARENT_WOKEN', { count: result.woken });
+      }
+    } catch (err) {
+      /*
+       * Logged as well as published. The first version of this sweep put LIMIT at
+       * the end of an UPDATE, PostgreSQL rejected the syntax, and the only trace was
+       * a socket frame nobody was watching — so the fix looked deployed while the
+       * five parked tasks stayed parked. A failure here has to be readable after the
+       * fact, not only live.
+       */
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error('[async-parent-sweep]', reason);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: 'orphaned-async sweep failed: ' + reason.slice(0, 200),
       });
     }
   }

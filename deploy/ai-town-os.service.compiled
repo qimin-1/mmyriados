@@ -1,0 +1,30 @@
+[Unit]
+Description=AI Town OS (Fastify town server, internal port 18700)
+Documentation=file:///opt/ai-town-os/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+# Least privilege: the compiled server needs no root for anything it does. A
+# LOCAL_HTTP_SERVICE zone runs under bwrap with the whole root mounted read-only,
+# and the server itself only writes data/, the depot and its log.
+User=town-worker
+Group=town-worker
+WorkingDirectory=/opt/ai-town-os
+Environment=PATH=/usr/local/node-v24.19.0-linux-x64/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NODE_ENV=production
+EnvironmentFile=/opt/ai-town-os/.env
+ExecStartPre=/usr/local/bin/ai-town-wait-ports
+# Compiled ES modules, not tsx: no dev-time transpiler in the production path.
+ExecStart=/usr/local/node-v24.19.0-linux-x64/bin/node apps/town-server/dist/index.js
+KillMode=control-group
+TimeoutStopSec=25
+Restart=always
+RestartSec=8
+StandardOutput=append:/var/log/ai-town-os.log
+StandardError=append:/var/log/ai-town-os.log
+
+[Install]
+WantedBy=multi-user.target

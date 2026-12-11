@@ -72,12 +72,28 @@ export interface QuotaToolDeps {
  * has a signing secret, because "a supervisor checked and approved this" is what
  * distinguishes reserve budget from an agent extending its own allowance.
  */
+/**
+ * Which task the grant funds.
+ *
+ * Defaults to the caller's own task (a worker topping itself up after an
+ * inspection) and is named explicitly when a supervisor grants for a parked worker.
+ * Before this parameter existed the grant always applied to `agent.taskId`, so a
+ * supervisor's approval verified the receipt against the *inspection* task, spent
+ * one of the inspection's two limited grants, and raised the inspection's budget —
+ * the worker stayed parked no matter what was approved.
+ */
+function targetTaskIdOf(args: Record<string, unknown>, agent: { taskId: string }): string {
+  const named = String(args['targetTaskId'] ?? args['taskId'] ?? '').trim();
+  return named.length > 0 ? named : agent.taskId;
+}
+
 export async function grantReserveQuotaTool(
   deps: QuotaToolDeps,
   args: Record<string, unknown>,
   agent: { taskId: string },
 ): Promise<QuotaToolResult> {
   const scopeType = String(args['scopeType'] ?? 'ZONE').toUpperCase();
+  const targetTaskId = targetTaskIdOf(args, agent);
   const zoneId = String(args['scopeId'] ?? args['zoneId'] ?? '');
   const extraTokens = Number(args['topupTokens'] ?? args['extraTokens'] ?? 0);
   if (scopeType !== 'ZONE') {
@@ -109,7 +125,9 @@ export async function grantReserveQuotaTool(
       };
     }
     const verified = verifyInspectionEvidence(deps.hmacSecret, evidenceRef, {
-      taskId: agent.taskId,
+      // The receipt is issued for the task being funded, which may be a parked
+      // worker's task rather than the inspector's own.
+      taskId: targetTaskId,
       // The grant is authorised by a supervisor, and the receipt names who did it.
       reviewerAgentId: String(args['approverAgentId'] ?? 'mayor'),
       zoneId,
@@ -126,9 +144,13 @@ export async function grantReserveQuotaTool(
     receiptNote = '; receipt NOT checked (no signing secret configured)';
   }
 
-  const granted = await claimReserveGrant(deps.pool, agent.taskId);
+  const granted = await claimReserveGrant(deps.pool, targetTaskId);
   if (!granted) {
-    return { content: 'ERROR: reserve grants exhausted for this task (max 2)', productive: false };
+    return {
+      content:
+        `ERROR: reserve grants exhausted for task ${targetTaskId} (max 2); nothing was granted`,
+      productive: false,
+    };
   }
 
   const timezone = (await deps.getOwnerTimezone?.()) ?? 'Asia/Shanghai';
@@ -156,13 +178,18 @@ export async function grantReserveQuotaTool(
    * its personal limit and re-parked on the next dispatch: the zone ledger was
    * bigger, the comparison it failed was unchanged.
    */
-  const raised = await raiseTaskBudget(deps.pool, agent.taskId, extraTokens).catch(() => null);
+  const raised = await raiseTaskBudget(deps.pool, targetTaskId, extraTokens).catch(() => null);
   const budgetNote = raised
     ? `; task budget now ${String(raised.virtualTokenLimit)} (spent ${String(raised.tokensConsumed)})`
     : '; task budget unchanged (task closed or missing)';
 
-  // Wake anything the extra budget can now resume (chain #2).
-  const suspended = await suspendedAgentIds(deps.pool);
+  /*
+   * Resume the funded task itself. Waking every suspended agent instead — the old
+   * behaviour — resumed work nobody had granted budget for, while the one task that
+   * *had* been funded stayed parked if it was not the caller's own.
+   */
+  const woken = await enqueueGrantedTask(deps.pool, targetTaskId).catch(() => false);
+  const suspended = woken ? [] : await suspendedAgentIds(deps.pool);
   for (const agentId of suspended) {
     await resumeAgent(deps.pool, agentId);
   }
@@ -170,10 +197,36 @@ export async function grantReserveQuotaTool(
   return {
     content:
       `granted ${extraTokens} tokens to ${zoneId}${budgetNote}${receiptNote}; ` +
-      `${suspended.length} suspended agent(s) resumed; reserve remaining ${draw.remaining}`,
+      (woken
+        ? `parked task ${targetTaskId} re-queued`
+        : `${String(suspended.length)} suspended agent(s) resumed`) +
+      `; reserve remaining ${draw.remaining}`,
     orbType: 'TOOL_CALL',
     productive: true,
   };
+}
+
+/**
+ * Re-queues a task whose budget was just raised, and queues its dispatch.
+ *
+ * Returning true tells the caller not to fall back to waking every suspended agent:
+ * the funded task is on its way back, and waking others spends budget nobody
+ * granted. Only a task that is actually parked is moved.
+ */
+async function enqueueGrantedTask(pool: Pool, taskId: string): Promise<boolean> {
+  const moved = await pool.query(
+    `UPDATE tasks SET status = 'QUEUED'
+      WHERE task_id = $1 AND status = 'SUSPENDED_QUOTA'
+      RETURNING task_id`,
+    [taskId],
+  );
+  if ((moved.rowCount ?? 0) === 0) return false;
+  await pool.query(
+    `INSERT INTO event_queue (event_type, priority, payload_json)
+     VALUES ('TASK_DISPATCH', 95, $1::jsonb)`,
+    [JSON.stringify({ taskId, fromReserveGrant: true })],
+  );
+  return true;
 }
 
 /**

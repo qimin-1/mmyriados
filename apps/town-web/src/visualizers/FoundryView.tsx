@@ -35,6 +35,16 @@ function stepIndexOf(status: string): number {
 export function FoundryView() {
   const addToast = useTownStore((s) => s.addToast);
   const refreshZonesAndAgents = useTownStore((s) => s.refreshZonesAndAgents);
+  /*
+   * The build's own output stream.
+   *
+   * `MATRIX_STREAM_BATCH` frames already carry `lane: 'CODE_FLOW'` lines and the
+   * store keeps them; this panel was the only consumer missing. A five-step bar
+   * cannot distinguish "stuck at step 3" from "working at step 3" — the stream can.
+   */
+  const codeFlow = useTownStore((s) =>
+    s.cyberpulseLines.filter((l) => l.lane === 'CODE_FLOW').slice(-40),
+  );
 
   const [wish, setWish] = useState('');
   const [repoUrl, setRepoUrl] = useState('');
@@ -247,6 +257,34 @@ export function FoundryView() {
                 </li>
               ))}
           </ul>
+        </section>
+      ) : null}
+
+      {/*
+        The live code flow.
+        Rendered only while a build is in flight or the stream still has content, so
+        an idle foundry stays quiet instead of showing an empty box.
+      */}
+      {codeFlow.length > 0 ? (
+        <section className="rounded-xl border border-white/10 bg-black/40 p-3">
+          <div className="flex items-center justify-between">
+            <div className="text-[11px] font-semibold text-slate-300">代码流</div>
+            <div className="text-[10px] text-slate-500">{codeFlow.length} 行</div>
+          </div>
+          <ol className="mt-2 max-h-48 space-y-0.5 overflow-y-auto font-mono text-[10px] leading-relaxed">
+            {codeFlow.map((line) => (
+              <li
+                key={line.id}
+                className={
+                  line.level === 'ERROR' || line.level === 'WARN'
+                    ? 'whitespace-pre-wrap break-all text-rose-300/90'
+                    : 'whitespace-pre-wrap break-all text-emerald-200/80'
+                }
+              >
+                {line.text}
+              </li>
+            ))}
+          </ol>
         </section>
       ) : null}
     </div>

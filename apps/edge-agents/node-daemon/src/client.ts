@@ -21,10 +21,36 @@ export interface EdgeClientOptions {
   onClose: (code: number, reason: string) => void;
 }
 
+/**
+ * Close codes that mean "this credential will never work".
+ *
+ * 4001 is a missing credential and 4003 a rejected one. Retrying either is pointless
+ * — the fix is re-pairing the device — and retrying fast is what produced 70
+ * requests a second against the town server.
+ */
+const FATAL_AUTH_CODES = new Set([4001, 4003]);
+
+/**
+ * How long a connection must survive before its success counts.
+ *
+ * `open` fires on the HTTP 101, which the server sends BEFORE it validates the
+ * credential (the handler runs after the upgrade). Resetting the backoff there meant
+ * every rejection restarted it at the base delay — the daemon hammered the server at
+ * base-rate forever. A connection that is still up after this long has passed
+ * validation, so this is the earliest honest moment to trust it.
+ */
+const STABLE_CONNECTION_MS = 5_000;
+
 export class EdgeClient {
   private socket: WebSocket | null = null;
   private attempt = 0;
   private closedByUs = false;
+  /** Set once the connection has proven itself; cleared on every new socket. */
+  private settled = false;
+  /** Cleared on close so a stale timer cannot reset a live attempt count. */
+  private settleTimer: NodeJS.Timeout | null = null;
+  /** The last fatal close, so the caller can stop scheduling rather than loop. */
+  private fatalReason: string | null = null;
 
   constructor(private readonly options: EdgeClientOptions) {}
 
@@ -37,11 +63,29 @@ export class EdgeClient {
     this.socket = socket;
 
     socket.on('open', () => {
-      this.attempt = 0;
+      /*
+       * The 101 says nothing about the credential — the server validates it after
+       * the upgrade. Treat the connection as good only once it has lived long
+       * enough to have passed that check, or once the server has actually spoken.
+       */
+      this.settled = false;
+      this.settleTimer = setTimeout(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          this.settled = true;
+          this.attempt = 0;
+        }
+      }, STABLE_CONNECTION_MS);
+      this.settleTimer.unref?.();
       this.options.onOpen();
     });
 
     socket.on('message', (raw) => {
+      // A frame from the server is proof the handshake passed validation.
+      if (!this.settled) {
+        this.settled = true;
+        this.attempt = 0;
+        this.clearSettleTimer();
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw.toString());
@@ -67,8 +111,24 @@ export class EdgeClient {
     });
 
     socket.on('close', (code, reason) => {
+      this.clearSettleTimer();
       if (this.closedByUs) return;
-      this.options.onClose(code, reason.toString());
+      const text = reason.toString();
+      this.options.onClose(code, text);
+
+      /*
+       * A rejected credential cannot fix itself by retrying. Retrying it fast is
+       * exactly the flood this client used to produce, so stop and say what the
+       * operator has to do instead.
+       */
+      if (FATAL_AUTH_CODES.has(code)) {
+        this.fatalReason =
+          `edge credential rejected (${String(code)} ${text || 'no reason'}); ` +
+          're-pair this device — automatic reconnect disabled';
+        console.error('ws fatal: ' + this.fatalReason);
+        return;
+      }
+
       this.scheduleReconnect();
     });
 
@@ -86,8 +146,26 @@ export class EdgeClient {
 
   close(): void {
     this.closedByUs = true;
+    this.clearSettleTimer();
     this.socket?.close();
     this.socket = null;
+  }
+
+  /** True after a fatal auth close: the caller should not expect a recovery. */
+  get isFatal(): boolean {
+    return this.fatalReason !== null;
+  }
+
+  /** Human-readable reason for the last fatal close, if any. */
+  get fatalDetail(): string | null {
+    return this.fatalReason;
+  }
+
+  private clearSettleTimer(): void {
+    if (this.settleTimer) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
   }
 
   private scheduleReconnect(): void {

@@ -42,6 +42,15 @@ export function VaultReactorView() {
   } | null>(null);
   /** Model id whose test bubble is open. */
   const [testModelId, setTestModelId] = useState<string | null>(null);
+  /*
+   * Drag-to-swap state.
+   *
+   * A pairwise swap, not a reindex: dragging one card onto another trades their
+   * weights and leaves every other model untouched, which is what the old dropdown
+   * did and what the comment on the card explains. Only the gesture is new.
+   */
+  const [dragModelId, setDragModelId] = useState<string | null>(null);
+  const [dragOverModelId, setDragOverModelId] = useState<string | null>(null);
 
   const sankeyRef = useRef<HTMLDivElement>(null);
 
@@ -543,7 +552,48 @@ export function VaultReactorView() {
               const isNoneCap = m.thinking_capability === 'NONE';
               const peers = models.filter((other) => other.model_id !== m.model_id);
               return (
-                <div key={m.model_id} className="p-2.5 rounded-xl bg-slate-950/75 border border-slate-800 space-y-1.5">
+                <div
+                  key={m.model_id}
+                  draggable={busyId !== `prio-${m.model_id}`}
+                  onDragStart={(e) => {
+                    setDragModelId(m.model_id);
+                    // The id is the payload, so a drop does not depend on the card
+                    // staying mounted while the drag is in flight.
+                    e.dataTransfer.setData('text/plain', m.model_id);
+                    e.dataTransfer.effectAllowed = 'move';
+                  }}
+                  onDragEnd={() => {
+                    setDragModelId(null);
+                    setDragOverModelId(null);
+                  }}
+                  onDragOver={(e) => {
+                    if (!dragModelId || dragModelId === m.model_id) return;
+                    // preventDefault is what marks this element as a valid drop target.
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    setDragOverModelId(m.model_id);
+                  }}
+                  onDragLeave={() => {
+                    setDragOverModelId((cur) => (cur === m.model_id ? null : cur));
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const sourceId = e.dataTransfer.getData('text/plain');
+                    setDragOverModelId(null);
+                    setDragModelId(null);
+                    if (!sourceId || sourceId === m.model_id) return;
+                    const source = models.find((x) => x.model_id === sourceId);
+                    if (source) void handleSwapPriority(source, m);
+                  }}
+                  className={
+                    'p-2.5 rounded-xl bg-slate-950/75 border space-y-1.5 transition ' +
+                    (dragOverModelId === m.model_id
+                      ? 'border-amber-400/70 bg-amber-500/10'
+                      : dragModelId === m.model_id
+                        ? 'border-slate-600 opacity-60'
+                        : 'border-slate-800')
+                  }
+                >
                   <div className="flex items-center justify-between gap-2">
                     <div className="font-mono text-slate-100 truncate">
                       {m.model_name}{' '}
@@ -556,10 +606,11 @@ export function VaultReactorView() {
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       {/*
-                        Swap with a peer rather than drag: two values trade places
-                        and every other model keeps its weight. A drag-and-reindex
-                        would renumber the whole list, changing routing order for
-                        models the owner never touched.
+                        Keyboard fallback for the drag-to-swap gesture on the card.
+                        Both do the same thing — two weights trade places, every other
+                        model keeps its weight. A drag-and-reindex was rejected for the
+                        reason it always was: it renumbers the whole list and changes
+                        routing order for models the owner never touched.
                       */}
                       <button
                         type="button"

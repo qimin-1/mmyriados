@@ -35,6 +35,8 @@ export interface PulseSeedingDeps {
 export interface PulseSeedingReport {
   readonly eligibleAgents: number;
   readonly schedules: number;
+  /** Stale rows switched off because their agent no longer qualifies. */
+  readonly disabledPulses: number;
   /** Aliases of the old over-broad rows that were deliberately left alone. */
   readonly skippedRoles: readonly string[];
 }
@@ -97,6 +99,34 @@ export async function seedLifePulses(deps: PulseSeedingDeps): Promise<PulseSeedi
     [[...PULSE_ROLES]],
   );
 
+  /*
+   * Disable pulses whose agent is no longer eligible, or whose baseline time is no
+   * longer configured.
+   *
+   * Seeding only ever added rows. `foundry-architect` kept three enabled pulses after
+   * its campaign closed — three wake-ups a day with nothing to roll forward, each
+   * spending tokens to write "nothing to report". The eligible set above is the
+   * authority; anything outside it is stale by definition, and a baseline time
+   * dropped from `pulse.daily_baseline_times` should stop firing too.
+   */
+  const eligibleIds = eligible.rows.map((r) => r.agent_id);
+  const wantedCron = baselineTimes
+    .map((t) => /^(\d{2}):(\d{2})$/.exec(t.trim()))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => `${Number(m[2])} ${Number(m[1])} * * *`);
+  const disabled = await deps.pool.query<{ target_agent_id: string }>(
+    `UPDATE agent_schedules
+        SET enabled = FALSE
+      WHERE schedule_kind = 'SYSTEM_LIFE_PULSE'
+        AND enabled = TRUE
+        AND (
+          NOT (target_agent_id = ANY($1::text[]))
+          OR NOT (cron_expr = ANY($2::text[]))
+        )
+      RETURNING target_agent_id`,
+    [eligibleIds, wantedCron],
+  );
+
   let schedules = 0;
   for (const row of eligible.rows) {
     const created = await deps.chrono.ensureBaselineLifePulses(
@@ -112,6 +142,7 @@ export async function seedLifePulses(deps: PulseSeedingDeps): Promise<PulseSeedi
   return {
     eligibleAgents: eligible.rowCount ?? 0,
     schedules,
+    disabledPulses: disabled.rowCount ?? 0,
     skippedRoles: ['WORKER_NPC', 'CURATOR', 'AUDITOR_MECHANIC', 'NEXUS_CONDUCTOR'],
   };
 }

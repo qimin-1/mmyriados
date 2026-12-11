@@ -126,8 +126,19 @@ describe('seedMunicipalTown idempotency', () => {
     const configStore = new SystemConfigStore(testPool);
     await seedMunicipalTown(testPool, configStore);
 
+    /*
+     * An operator edit as the save path records it: the text, the author and a
+     * bumped version. All three matter — seeding refreshes a prompt only while it is
+     * still factory-fresh (`last_updated_by = 'SYSTEM'`, `version_num = 1`), so a
+     * fixture that writes the text alone is indistinguishable from an untouched row
+     * and would be overwritten by design.
+     */
     await testPool.query(
-      `UPDATE prompt_templates SET active_prompt_text = 'CUSTOM MAYOR PROMPT' WHERE template_key = 'role:MAYOR'`,
+      `UPDATE prompt_templates
+          SET active_prompt_text = 'CUSTOM MAYOR PROMPT',
+              last_updated_by = 'operator',
+              version_num = 2
+        WHERE template_key = 'role:MAYOR'`,
     );
 
     // Run second time to verify idempotency & preservation of active_prompt_text

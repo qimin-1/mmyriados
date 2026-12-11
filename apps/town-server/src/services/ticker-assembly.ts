@@ -15,6 +15,7 @@ import { resumeQuotaOnDayRoll } from './quota-lifecycle.js';
 import { releaseStaleProcessingEvents } from './stale-events.js';
 import { createModelResumeHook } from './model-resume-wiring.js';
 import { sweepSilentRunningTasks } from './running-task-sweep.js';
+import { sweepOrphanedAsyncParents } from './async-parent-wake.js';
 import type { ModelParkQueue } from './model-park.js';
 
 export interface TickerAssemblyDeps {
@@ -105,6 +106,9 @@ export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTi
             sweepSilentRunningTasks(deps.pool, deps.modelParkQueue!, {
               ...(deps.liveAgentIds ? { liveAgentIds: deps.liveAgentIds() } : {}),
             }),
+          // A parent parked on a child that already finished keeps an agent out of
+          // the roster forever: nothing else looks at pending_async_job_ref.
+          sweepOrphanedAsyncParents: () => sweepOrphanedAsyncParents(deps.pool),
         }
       : {}),
   });

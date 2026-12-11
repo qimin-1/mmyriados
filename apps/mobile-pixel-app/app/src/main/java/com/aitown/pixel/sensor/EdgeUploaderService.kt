@@ -8,6 +8,7 @@ import com.aitown.pixel.queue.PendingEvent
 import com.aitown.pixel.queue.TownDatabaseProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -44,6 +45,29 @@ class EdgeUploaderService : Service() {
     private var socket: WebSocket? = null
     private var deviceId: String = ""
 
+    /**
+     * The single telemetry/heartbeat loop.
+     *
+     * `connect()` used to launch a fresh `while (isActive)` block on every call, and
+     * nothing cancelled the previous one — each reconnect leaked another permanent
+     * loop. Cancelled before a replacement is started, so there is exactly one.
+     */
+    private var telemetryJob: Job? = null
+
+    /** Consecutive failed attempts; drives the backoff below. */
+    private var attempt = 0
+
+    /** Reconnect delay, doubling per failure up to [MAX_BACKOFF_MS]. */
+    private var nextDelayMs = BACKOFF_BASE_MS
+
+    /**
+     * Set when the server rejects the credential (4001/4003).
+     *
+     * Retrying cannot fix a revoked or wrong credential, and retrying fast is what
+     * floods the server. The service stops and the console says what to do instead.
+     */
+    private var fatalAuth = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -52,6 +76,10 @@ class EdgeUploaderService : Service() {
             return START_STICKY
         }
 
+        if (fatalAuth) {
+            // Re-pairing rewrites the credential; until then there is nothing to retry.
+            return START_STICKY
+        }
         if (socket == null) connect()
         return START_STICKY
     }
@@ -77,6 +105,11 @@ class EdgeUploaderService : Service() {
 
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                /*
+                 * The upgrade says nothing about the credential — the server sends
+                 * 101 before it validates. The backoff is reset on the first frame
+                 * (below) or when the server keeps the socket open, not here.
+                 */
                 connected.set(true)
                 webSocket.send(
                     JSONObject()
@@ -92,6 +125,9 @@ class EdgeUploaderService : Service() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                // A frame from the server is proof the handshake passed validation.
+                attempt = 0
+                nextDelayMs = BACKOFF_BASE_MS
                 val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
                 if (frame.optString("type") == "EDGE_ACK") {
                     val id = frame.optString("idempotencyId")
@@ -106,20 +142,64 @@ class EdgeUploaderService : Service() {
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 connected.set(false)
                 socket = null
+                attempt += 1
+                scheduleReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 connected.set(false)
                 socket = null
+                /*
+                 * 4001/4003 mean the credential is missing or revoked. Retrying it is
+                 * pointless and, at a fixed interval, is exactly the flood the server
+                 * saw: stop and surface the reason instead.
+                 */
+                if (code == 4001 || code == 4003) {
+                    fatalAuth = true
+                    telemetryJob?.cancel()
+                    telemetryJob = null
+                    return
+                }
+                attempt += 1
+                scheduleReconnect()
             }
         })
 
-        scope.launch {
+        startTelemetryLoop()
+    }
+
+    /**
+     * Starts the one telemetry/heartbeat loop, replacing any existing one.
+     *
+     * A previous version launched this from `connect()` on every reconnect without
+     * cancelling the old loop, so a service that reconnected N times ran N copies of
+     * `sendTelemetry` for the rest of its life.
+     */
+    private fun startTelemetryLoop() {
+        telemetryJob?.cancel()
+        telemetryJob = scope.launch {
             while (isActive) {
                 delay(TELEMETRY_INTERVAL_MS)
                 sendTelemetry()
-                if (!connected.get() && socket == null) connect()
+                if (!connected.get() && socket == null && !fatalAuth) connect()
             }
+        }
+    }
+
+    /**
+     * Schedules one reconnect with exponential backoff.
+     *
+     * Replaces the fixed 30-second poll: a server that is down for an hour should
+     * cost a handful of attempts, not one hundred and twenty.
+     */
+    private fun scheduleReconnect() {
+        if (fatalAuth) return
+        val wait = nextDelayMs
+        // Grow first so the NEXT failure waits longer, then cap it.
+        nextDelayMs = (nextDelayMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+        scope.launch {
+            delay(wait)
+            if (!connected.get() && socket == null && !fatalAuth) connect()
         }
     }
 
@@ -163,6 +243,8 @@ class EdgeUploaderService : Service() {
             .toString()
 
     override fun onDestroy() {
+        telemetryJob?.cancel()
+        telemetryJob = null
         socket?.close(1000, "service stopped")
         socket = null
         connected.set(false)
@@ -174,6 +256,12 @@ class EdgeUploaderService : Service() {
         const val ACTION_DRAIN = "com.aitown.pixel.DRAIN"
         private const val VERSION = "0.2.0"
         private const val TELEMETRY_INTERVAL_MS = 30_000L
+
+        /** First reconnect delay; doubles per consecutive failure. */
+        private const val BACKOFF_BASE_MS = 2_000L
+
+        /** Ceiling, so a permanently offline server costs one attempt a minute. */
+        private const val MAX_BACKOFF_MS = 60_000L
 
         fun start(context: android.content.Context) {
             context.startService(Intent(context, EdgeUploaderService::class.java))

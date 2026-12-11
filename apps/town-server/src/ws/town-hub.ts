@@ -8,6 +8,7 @@ import { deliverOtp } from '@ai-town/zone-gateway';
 import { classifyPerceptionMessage, toConciergeCategory } from '@ai-town/municipal-zones';
 import { upsertLifeConciergeItem } from '@ai-town/municipal-zones';
 import type { TownServerContext } from '../context.js';
+import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
 export type TownClientKind = 'web3d' | 'mobile_pixel';
 
@@ -32,8 +33,26 @@ function stripSensorWrapper(value: string): string {
   return value.replace(SENSOR_WRAPPER_RE, '').trim();
 }
 
+/**
+ * Per-address failures allowed on `/ws/edge` before the upgrade is refused.
+ *
+ * The client fixes stop a current daemon from looping, but an old binary or the
+ * Android app cannot be updated by deploying this server — and a rejected credential
+ * still costs a database query per attempt. Refusing the upgrade outright for a
+ * cooldown is the layer that holds whatever the client does. Twelve attempts a minute
+ * is far above a legitimate reconnect (which happens at most every few seconds after
+ * a network blip) and far below the 4200/min measured during the flood.
+ */
+const EDGE_AUTH_MAX_FAILURES = 12;
+const EDGE_AUTH_WINDOW_MS = 60_000;
+
 export class TownWebSocketHub {
   private readonly ctx: TownServerContext;
+  /** Auth failures per source address, so a bad credential cannot be retried cheaply. */
+  private readonly edgeAuthLimiter = new IpFailureRateLimiter({
+    maxFailures: EDGE_AUTH_MAX_FAILURES,
+    windowMs: EDGE_AUTH_WINDOW_MS,
+  });
   private readonly townClients = new Set<ConnectedTownClient>();
   private readonly edgeSockets = new Map<string, WebSocket>();
 
@@ -399,6 +418,19 @@ export class TownWebSocketHub {
     });
 
     app.get('/ws/edge', { websocket: true }, async (socket, request) => {
+      /*
+       * Checked before the credential is even parsed. The upgrade has already
+       * happened (this handler runs after it), so the socket exists either way; the
+       * saving is the database query and the log line, and the client sees a clean
+       * refusal instead of an unexplained drop.
+       */
+      const sourceIp = clientIpFor(request, false);
+      const gate = this.edgeAuthLimiter.check(sourceIp);
+      if (!gate.allowed) {
+        socket.close(4003, 'Too many failed edge authentications');
+        return;
+      }
+
       const authHeader = request.headers.authorization ?? '';
       const query = (request.query ?? {}) as Record<string, string | undefined>;
       const rawCred = authHeader.startsWith('Bearer ')
@@ -421,10 +453,15 @@ export class TownWebSocketHub {
         [deviceId, secretHash],
       );
       if (authRes.rowCount === 0) {
+        // Counted: a credential that keeps failing must get progressively more
+        // expensive, not free.
+        this.edgeAuthLimiter.recordFailure(sourceIp);
         socket.close(4003, 'Unauthorized edge device');
         return;
       }
 
+      // A working credential clears the history, so one bad minute cannot linger.
+      this.edgeAuthLimiter.recordSuccess(sourceIp);
       this.edgeSockets.set(deviceId, socket);
 
       socket.on('message', async (rawData) => {

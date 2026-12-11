@@ -13,7 +13,11 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { ProcessSupervisor, ZoneProcessSpec } from '@ai-town/zone-runtime';
+import type {
+  BwrapSandboxOptions,
+  ProcessSupervisor,
+  ZoneProcessSpec,
+} from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
 
 export type ZoneHttpAdapter = 'LOCAL_CLI_PTY' | 'LOCAL_HTTP_SERVICE';
@@ -118,12 +122,65 @@ export async function stageDepotInputsForTask(input: {
  * Returns a reason instead of throwing: the dispatcher turns it into a tool
  * result the model can read, and a zone that fails to boot is information.
  */
+/**
+ * Builds the sandbox options, binding only paths that exist.
+ *
+ * bwrap refuses to start when a bind source is missing and reports it as a bare
+ * "Can't bind mount" on stderr, which surfaces to the operator as a generic zone
+ * startup failure with no cause. The runtime dir is the case that bit: an HTTP zone
+ * the foundry assembled often has no `runtime/` at all (a pure-stdlib Python service
+ * needs none), so an unconditional read-only bind made every such zone fail to start
+ * once the sandbox was switched on by default.
+ */
+async function buildZoneSandbox(
+  zoneDir: string,
+  workspace: string,
+  depotInDir: string | undefined,
+): Promise<BwrapSandboxOptions> {
+  const roBinds: Array<{ src: string; dest: string }> = [];
+  /*
+   * The zone's own runtime dir carries its `.venv`. Mounted read-only it keeps the
+   * interpreter usable while denying writes to the package itself — the point of
+   * sandboxing a package nobody reviewed.
+   */
+  const runtimeDir = path.join(zoneDir, 'runtime');
+  try {
+    await fs.access(runtimeDir);
+    roBinds.push({ src: runtimeDir, dest: '/zone_runtime' });
+  } catch {
+    // No runtime dir: nothing to mount, and that is not an error.
+  }
+  return {
+    enabled: true,
+    bwrapBin: 'bwrap',
+    taskWorkspaceDir: workspace,
+    ...(depotInDir ? { depotInDir } : {}),
+    ...(roBinds.length > 0 ? { extraRoBinds: roBinds } : {}),
+  };
+}
+
 export async function ensureZoneHttpAwake(input: {
   readonly supervisor: ProcessSupervisor;
   readonly dataDir: string;
   readonly workspaceRoot: string;
   readonly zoneId: string;
   readonly taskId: string;
+  /**
+   * Read-only depot mount for the sandbox, when the town has one.
+   *
+   * Absent means the zone simply cannot see the depot — which is the safe default
+   * for a package whose provenance is a random repository.
+   */
+  readonly depotInDir?: string;
+  /**
+   * Set false only for a zone the operator has explicitly exempted.
+   *
+   * The sandbox is on by default because a `LOCAL_HTTP_SERVICE` zone is an
+   * unrtrusted package: the foundry assembles it from a repo nobody reviewed, and
+   * without a sandbox it runs as the server's uid with the whole filesystem
+   * readable — including `.env` and the vault file.
+   */
+  readonly sandbox?: boolean;
   /**
    * Vault secrets the zone's manifest declares, already filtered by the vault's
    * per-zone allow-list.
@@ -153,6 +210,7 @@ export async function ensureZoneHttpAwake(input: {
   }
   await fs.mkdir(workspace, { recursive: true });
 
+  const sandboxed = input.sandbox !== false;
   const spec: ZoneProcessSpec = {
     zoneId: input.zoneId,
     adapterType: 'LOCAL_HTTP_SERVICE',
@@ -160,6 +218,19 @@ export async function ensureZoneHttpAwake(input: {
     bin: manifest.bin,
     args: manifest.args,
     cwd: zoneDir,
+    /*
+     * Filesystem isolation for a package nobody reviewed.
+     *
+     * `ProcessSupervisor` has always supported this (`spec.bwrap` →
+     * `buildBwrapArgs`); no caller ever set it, so every HTTP zone ran as the
+     * server's uid with `/opt/ai-town-os/.env` readable. The whole root stays
+     * visible read-only so the interpreter and its libraries still resolve, the
+     * zone's own runtime dir is read-only too (its `.venv` must be usable but not
+     * writable), and only the task workspace is mounted read-write.
+     */
+    ...(sandboxed
+      ? { bwrap: await buildZoneSandbox(zoneDir, workspace, input.depotInDir) }
+      : {}),
     envOptions: {
       taskHomeDir: workspace,
       // The zone's own runtime dir is what makes `.venv/bin` visible in PATH.

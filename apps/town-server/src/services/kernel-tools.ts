@@ -121,6 +121,120 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  /*
+   * Zone-management tools, declared once for every zone.
+   *
+   * These five were only ever declared by the zone that happened to own their
+   * handler: `connect_zone` / `disconnect_zone` by the citadel, the three `inspect_*`
+   * probes by audit-ops, `approve_or_reject_task` by the archives. The manifest a
+   * model sees is the kernel list plus its CURRENT zone's declarations, so an agent
+   * working in any other zone could not see them at all — its role permitted the
+   * call, the handler implemented it, and the schema was simply absent. The executor
+   * log shows the consequence: a worker reporting `connect_zone failed` for a tool
+   * it should have had.
+   *
+   * The schemas are copied verbatim from the zone declarations so the two cannot
+   * drift; `tool-surface.test.ts` asserts the dispatcher has a handler for each.
+   */
+  {
+    type: 'function',
+    function: {
+      name: 'connect_zone',
+      description:
+        'Acquire an exclusive interaction slot in a target zone; queues at the door when full.',
+      parameters: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+          plane: { type: 'string', enum: ['ACTION', 'INSPECTION'] },
+        },
+        required: ['zoneId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'disconnect_zone',
+      description:
+        'Release the held zone slot; the queued agent at the door is woken in the same transaction.',
+      parameters: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+        },
+        required: ['zoneId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_workspace_diff',
+      description: 'Read-only workspace diff: what the task actually changed, as HMAC evidence.',
+      parameters: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+          maxLines: { type: 'number' },
+        },
+        required: ['zoneId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_state_probe',
+      description: 'Read-only state probe of a zone workspace; returns signed inspection evidence.',
+      parameters: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+          probe: { type: 'string' },
+        },
+        required: ['zoneId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_terminal_tail',
+      description: 'Read-only tail of the last terminal run; used as inspection evidence.',
+      parameters: {
+        type: 'object',
+        properties: {
+          zoneId: { type: 'string' },
+          taskId: { type: 'string' },
+          maxLines: { type: 'number' },
+        },
+        required: ['zoneId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'approve_or_reject_task',
+      description:
+        'Decide a VERIFY_PENDING task using a signed evidence_ref (HMAC verified in code).',
+      parameters: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string' },
+          decision: { type: 'string', enum: ['APPROVE', 'REJECT'] },
+          evidenceRef: { type: 'string' },
+          reason: { type: 'string' },
+        },
+        required: ['taskId', 'decision', 'evidenceRef'],
+      },
+    },
+  },
   {
     type: 'function',
     function: {
@@ -226,6 +340,12 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
           evidenceRef: {
             type: 'string',
             description: 'Inspection receipt (evid_<ts>_<hmac>) for this task and zone.',
+          },
+          targetTaskId: {
+            type: 'string',
+            description:
+              'The parked task to fund. Defaults to your own task; a supervisor granting '
+              + 'for a worker must pass the suspendedTaskId from the inspection card.',
           },
           approverAgentId: {
             type: 'string',

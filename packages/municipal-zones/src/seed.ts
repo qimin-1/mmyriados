@@ -247,6 +247,19 @@ export async function seedMunicipalTown(
     );
   }
 
+  /*
+   * Refresh active_prompt_text — the column the model actually reads — but only
+   * while the row is still factory-fresh.
+   *
+   * It is the operator-editable prompt, so overwriting it on every boot would
+   * discard their tuning silently. A row counts as untouched only when nobody has
+   * ever saved it: last_updated_by is still 'SYSTEM' and version_num is still 1.
+   *
+   * Measured live before this: eight templates had an extended factory_default_text
+   * (416-501 chars) while active_prompt_text stayed at the 112-197 char original, so
+   * the extension was invisible to the running town. role:MAYOR sits at
+   * operator/version 5 and is left exactly as the owner left it.
+   */
   for (const tpl of FACTORY_PROMPT_TEMPLATES) {
     await pool.query(
       `INSERT INTO prompt_templates
@@ -254,7 +267,13 @@ export async function seedMunicipalTown(
        VALUES ($1, $2, $3, $3, 1, 'SYSTEM')
        ON CONFLICT (template_key) DO UPDATE
        SET display_name = EXCLUDED.display_name,
-           factory_default_text = EXCLUDED.factory_default_text`,
+           factory_default_text = EXCLUDED.factory_default_text,
+           active_prompt_text = CASE
+             WHEN prompt_templates.last_updated_by = 'SYSTEM'
+               AND prompt_templates.version_num = 1
+               THEN EXCLUDED.active_prompt_text
+             ELSE prompt_templates.active_prompt_text
+           END`,
       [tpl.templateKey, tpl.displayName, `${tpl.factoryDefaultText}\n\n${SHARED_ROLE_DISCIPLINE}`],
     );
   }

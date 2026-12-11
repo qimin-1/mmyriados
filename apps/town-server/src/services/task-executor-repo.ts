@@ -8,6 +8,8 @@
 import type { Pool } from 'pg';
 import { withTransaction } from '@ai-town/kernel-core';
 
+import { wakeAsyncParentsOfTerminalTask } from './async-parent-wake.js';
+
 export interface TaskIdentityRow {
   task_id: string;
   title: string;
@@ -229,10 +231,23 @@ export async function logActivation(
   );
 }
 
+/**
+ * Closes a task and wakes anything that parked on it.
+ *
+ * The wake is part of completing, not a separate concern: a parent sitting in
+ * WAITING_ASYNC on this id has no other way of learning that the work it waits for
+ * is done, and the measured result of forgetting it was an agent holding a slot
+ * overnight while its child had finished hours earlier.
+ */
 export async function completeTask(pool: Pool, taskId: string): Promise<void> {
   await pool.query(
     'UPDATE tasks SET status = $2, completed_at = NOW() WHERE task_id = $1',
     [taskId, 'COMPLETED'],
+  );
+  // Best-effort: the ticker sweeps the same condition, so a failure here costs a
+  // minute of delay rather than a permanently parked parent.
+  await wakeAsyncParentsOfTerminalTask(pool, taskId, { note: 'child COMPLETED' }).catch(
+    () => undefined,
   );
 }
 

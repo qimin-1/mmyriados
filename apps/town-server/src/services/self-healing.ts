@@ -47,6 +47,8 @@ interface FailedTaskRow {
   rework_count: number;
   target_zone_id: string;
   assigned_agent_id: string | null;
+  /** objective_spec->>'kind'; HEAL_L3_REPAIR marks a foundry repair task. */
+  kind: string | null;
 }
 
 const DEFAULT_L1_MAX = 3;
@@ -76,7 +78,8 @@ export class SelfHealingService {
   async heal(taskId: string): Promise<HealingOutcome> {
     const res = await this.deps.pool.query<FailedTaskRow>(
       `SELECT task_id, title, status, l1_retry_count, rework_count,
-              target_zone_id, assigned_agent_id
+              target_zone_id, assigned_agent_id,
+              objective_spec->>'kind' AS kind
          FROM tasks WHERE task_id = $1`,
       [taskId],
     );
@@ -173,6 +176,33 @@ export class SelfHealingService {
       // *rejections*. Without this the guard was `0 < 3` forever and every failure
       // produced another repair task — measured on the live database as 107
       // `Heal repair for:` children under one parent.
+      /*
+       * A repair cannot be repaired. The L3 step forks a fresh task to fix output
+       * formatting; when THAT task fails the same way the ladder would derive
+       * `Heal repair for: Heal repair for: ...` — measured live as a parenthesised
+       * title three levels deep. The kind check makes the ladder stop at L4 for a
+       * repair, which is the honest outcome: foundry could not fix it either.
+       */
+      const isRepair = task.kind === 'HEAL_L3_REPAIR';
+      if (isRepair) {
+        await this.deps.pool.query(
+          `UPDATE tasks
+              SET status = 'FAILED_ESCALATED',
+                  objective_spec = COALESCE(objective_spec, '{}'::jsonb)
+                    || jsonb_build_object(
+                         'healingLevel', 'L4_ISOLATE',
+                         'isolatedReason', 'L3_REPAIR_FAILED'
+                       )
+            WHERE task_id = $1`,
+          [taskId],
+        );
+        return {
+          taskId,
+          level: 'L4_ISOLATE',
+          escalated: true,
+          reason: 'a foundry repair failed again; escalating instead of deriving another',
+        };
+      }
       const rework = await this.createFoundryRepair(taskId, task);
       await this.deps.pool.query(
         `UPDATE tasks SET rework_count = rework_count + 1 WHERE task_id = $1`,

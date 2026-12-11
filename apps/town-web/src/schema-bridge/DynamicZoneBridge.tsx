@@ -38,6 +38,13 @@ interface DeclaredAction {
   readonly endpoint?: string;
   readonly tool?: string;
   readonly args?: Record<string, unknown>;
+  /**
+   * Field names the endpoint or tool insists on.
+   *
+   * Declared by the zone so the console can refuse an action it cannot populate,
+   * instead of POSTing `{}` and reporting the resulting 400 as a failure.
+   */
+  readonly required?: readonly string[];
 }
 
 /**
@@ -73,8 +80,13 @@ function readDeclaredActions(widgetConfig: Record<string, unknown>): DeclaredAct
         ? record['label']
         : (tool ?? '');
     if (!label) continue;
+    const requiredRaw = record['required'];
+    const required = Array.isArray(requiredRaw)
+      ? requiredRaw.filter((f): f is string => typeof f === 'string')
+      : [];
     out.push({
       ...(typeof record['id'] === 'string' ? { id: record['id'] } : {}),
+      ...(required.length > 0 ? { required } : {}),
       label,
       ...(typeof record['endpoint'] === 'string' ? { endpoint: record['endpoint'] } : {}),
       ...(tool ? { tool } : {}),
@@ -306,6 +318,24 @@ export function DynamicZoneBridge({ zone, uiSchema }: DynamicZoneBridgeProps): R
    */
   const handleDeclaredAction = async (action: DeclaredAction) => {
     const key = action.id ?? action.tool ?? action.label;
+    /*
+     * An action that needs inputs cannot be fired blind.
+     *
+     * The declaration carries `required` when the endpoint or tool validates its
+     * body; without it the console used to POST `{}` (or `undefined`) and the server
+     * answered 400, which surfaced as "区域操作失败" — indistinguishable from a real
+     * fault. Refusing here and naming the fields is the honest signal: the action is
+     * declared, its inputs are not, and the owner has to supply them.
+     */
+    const required = action.required ?? [];
+    if (required.length > 0 && (!action.args || Object.keys(action.args).length === 0)) {
+      addToast({
+        title: '动作缺少参数',
+        message: `${action.label} 需要 ${required.join('、')}，未发送请求`,
+        level: 'error',
+      });
+      return;
+    }
     setRunningAction(key);
     try {
       if (action.tool) {

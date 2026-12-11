@@ -67,6 +67,39 @@ function mapScheduleRow(row: ScheduleRow): AgentScheduleRecord {
  * Unified-timezone Autonomous Chrono Engine managing baseline daily pulses,
  * manager schedules with hard guardrails, 3-streak noop backoff, and zone pause interlock.
  */
+/**
+ * The nominal cron time, offset by a random ±`jitterMinutes`.
+ *
+ * Two properties matter and both are easy to get wrong:
+ *
+ *   * the offset is per row, not per agent — three pulses on one agent should not
+ *     fire together;
+ *   * the result is never allowed to land in the past, so a small jitter cannot
+ *     make an already-due row skip its window.
+ *
+ * Used on insert AND on advance. Applying it only on insert was the bug: the first
+ * run of each row advanced it straight back onto the exact hour.
+ */
+function jitteredNextRun(nominal: Date, now: Date, jitterMinutes: number): Date {
+  if (jitterMinutes <= 0) return nominal;
+  /*
+   * A zero offset is rejected rather than accepted.
+   *
+   * Rounding a uniform draw over the +/-jitter window returns zero roughly one time
+   * in (2 * jitter + 1), and a row that lands on zero is indistinguishable from one
+   * that was never staggered. Measured live: two rows still sat exactly on 14:30
+   * after the first pass for that reason. One redraw with a non-zero magnitude fixes
+   * it while keeping the spread symmetric, because the sign is still random.
+   */
+  let offsetMin = Math.round((Math.random() * 2 - 1) * jitterMinutes);
+  if (offsetMin === 0) {
+    const magnitude = 1 + Math.floor(Math.random() * jitterMinutes);
+    offsetMin = Math.random() < 0.5 ? -magnitude : magnitude;
+  }
+  const candidate = new Date(nominal.getTime() + offsetMin * 60_000);
+  return candidate.getTime() > now.getTime() ? candidate : nominal;
+}
+
 export class AutonomousChronoEngine {
   async createSchedule(
     client: PgQueryable,
@@ -146,16 +179,30 @@ export class AutonomousChronoEngine {
         [targetAgentId, zoneId, cronExpr],
       );
       if (existing.rows[0]) {
-        createdOrExisting.push(mapScheduleRow(existing.rows[0]));
+        /*
+         * An existing row is re-timed, not merely accepted.
+         *
+         * Jitter used to be applied on INSERT only, so rows seeded before the
+         * feature existed kept their exact hour forever: measured live, nine
+         * enabled SYSTEM_LIFE_PULSE rows all on 09:00:00 / 14:30:00 / 21:00:00.
+         * Re-staggering only rows that sit exactly on the nominal minute keeps this
+         * idempotent — a row already off the hour is left alone, so repeated boots
+         * do not walk it further away from its baseline.
+         */
+        const staggered = await this.restaggerIfOnTheHour(
+          client,
+          existing.rows[0],
+          cronExpr,
+          timeZone,
+          now,
+          jitterMinutes,
+        );
+        createdOrExisting.push(mapScheduleRow(staggered));
         continue;
       }
 
       const nominalNext = nextCronRunAfter(cronExpr, timeZone, now);
-      const jitterOffsetMin =
-        jitterMinutes > 0 ? Math.round((Math.random() * 2 - 1) * jitterMinutes) : 0;
-      const candidateNext = new Date(nominalNext.getTime() + jitterOffsetMin * 60_000);
-      const nextRunAt =
-        candidateNext.getTime() > now.getTime() ? candidateNext : nominalNext;
+      const nextRunAt = jitteredNextRun(nominalNext, now, jitterMinutes);
 
       const inserted = await client.query<ScheduleRow>(
         `INSERT INTO agent_schedules (
@@ -171,12 +218,46 @@ export class AutonomousChronoEngine {
     return createdOrExisting;
   }
 
+  /**
+   * Re-times one schedule row that still sits exactly on its cron minute.
+   *
+   * Called for rows that already exist when the baseline is re-seeded. A row that is
+   * already off the hour is returned untouched, which is what makes this safe to run
+   * on every boot: the stagger is applied once and then preserved.
+   */
+  private async restaggerIfOnTheHour(
+    client: PgQueryable,
+    row: ScheduleRow,
+    cronExpr: string,
+    timeZone: string,
+    now: Date,
+    jitterMinutes: number,
+  ): Promise<ScheduleRow> {
+    if (jitterMinutes <= 0) return row;
+    const currentNext = toDate(row.next_run_at);
+    // Off the exact minute already: this row was staggered by an earlier pass or by
+    // the insert path, and moving it again would drift it away from its baseline.
+    if (currentNext.getUTCSeconds() !== 0 || currentNext.getUTCMinutes() % 60 !== 0) {
+      return row;
+    }
+    const nominal = nextCronRunAfter(cronExpr, timeZone, now);
+    const staggered = jitteredNextRun(nominal, now, jitterMinutes);
+    if (staggered.getTime() === currentNext.getTime()) return row;
+    const updated = await client.query<ScheduleRow>(
+      `UPDATE agent_schedules SET next_run_at = $2 WHERE schedule_id = $1 RETURNING *`,
+      [row.schedule_id, staggered],
+    );
+    return updated.rows[0] ?? row;
+  }
+
   async recordRunOutcome(
     client: PgQueryable,
     scheduleId: string,
     isProductive: boolean,
     timeZone: string = DEFAULT_OWNER_TIMEZONE,
     now: Date = new Date(),
+    /** Pulse jitter in minutes; the factory value applies when omitted. */
+    jitterMinutes: number = DEFAULT_PULSE_JITTER_MINUTES,
   ): Promise<AgentScheduleRecord> {
     const existingRes = await client.query<ScheduleRow>(
       `SELECT * FROM agent_schedules WHERE schedule_id = $1 FOR UPDATE`,
@@ -201,7 +282,12 @@ export class AutonomousChronoEngine {
     if (stillEnabled && current.triggerMode === 'CRON_REPEAT' && current.cronExpr) {
       const baseNext = nextCronRunAfter(current.cronExpr, timeZone, now);
       if (nextBackoff.currentBackoffFactor <= 1) {
-        nextRunAt = baseNext;
+        /*
+         * Jittered, not the nominal cron time. Without this every advance snapped
+         * the row back onto the exact hour, undoing whatever stagger it was seeded
+         * with — so the ±10m spread decayed to zero after the first run of each row.
+         */
+        nextRunAt = jitteredNextRun(baseNext, now, jitterMinutes);
       } else if (current.baseIntervalSec !== null) {
         nextRunAt = new Date(
           now.getTime() + current.baseIntervalSec * nextBackoff.currentBackoffFactor * 1000,
