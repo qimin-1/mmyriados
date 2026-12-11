@@ -34,9 +34,9 @@ const MAX_KEPT_TAPS = 20;
 /**
  * Records one tap against the task that owns the screen and wakes its executor.
  *
- * The task is the one in `SUSPENDED_HUMAN_ASSIST` for the zone — that status means
- * exactly "parked waiting for a person". With several, the newest wins: the owner is
- * looking at the frame that was relayed most recently.
+ * The task is the one in `SUSPENDED_HUMAN_ASSIST` for the zone — that status means exactly
+ * "parked waiting for a person". With several, the newest wins: the owner is looking at the
+ * frame that was relayed most recently.
  *
  * The tap is appended to `objective_spec.screenTaps`, where the worker's context builder
  * already looks for its handoff data, and a `TASK_DISPATCH` at priority 100 wakes the
@@ -76,32 +76,30 @@ export async function registerScreenTap(
   }
 
   /*
-   * One statement, and it is the correct one.
+   * The new tap goes FIRST, then the history, then the head is sliced.
    *
-   * `jsonb_set` cannot index into an array, so the array is rebuilt: the existing taps
-   * plus the new one, ordered newest-first and cut to the cap. `jsonb_agg` over an empty
-   * source returns NULL, which `COALESCE` turns back into `[]` — that is why an empty
-   * history still writes an array rather than null.
+   * The first version appended and asked the aggregate to re-sort with
+   * `jsonb_agg(entry ORDER BY ord DESC)`. Measured against Postgres it returned `30,10,20`
+   * for taps made in the order 10, 20, 30 — a jsonb aggregate's ORDER BY does not give a
+   * stable order here, and the taps came back shuffled. Order matters: a captcha's clicks
+   * must replay in the order the owner made them. Prepending and taking `ord <= n` keeps it
+   * exactly.
    */
   await pool.query(
     `UPDATE tasks
         SET objective_spec = jsonb_set(
               COALESCE(objective_spec, '{}'::jsonb),
               '{screenTaps}',
-              COALESCE((
-                SELECT jsonb_agg(entry ORDER BY ord DESC)
-                  FROM (
-                    SELECT entry, ord
-                      FROM jsonb_array_elements(
-                             COALESCE(objective_spec->'screenTaps', '[]'::jsonb) ||
-                             jsonb_build_array(
-                               jsonb_build_object('x', $2::numeric, 'y', $3::numeric, 'at', NOW())
-                             )
-                           ) WITH ORDINALITY AS t(entry, ord)
-                     ORDER BY ord DESC
-                     LIMIT $4
-                  ) AS recent
-              ), '[]'::jsonb)
+              (
+                SELECT COALESCE(jsonb_agg(value), '[]'::jsonb)
+                  FROM jsonb_array_elements(
+                         jsonb_build_array(
+                           jsonb_build_object('x', $2::numeric, 'y', $3::numeric, 'at', NOW())
+                         ) ||
+                         COALESCE(objective_spec->'screenTaps', '[]'::jsonb)
+                       ) WITH ORDINALITY AS t(value, ord)
+                 WHERE ord <= $4
+              )
             )
       WHERE task_id = $1`,
     [row.task_id, x, y, MAX_KEPT_TAPS],

@@ -2,9 +2,9 @@
  * Gap 10 — an attachment never became a file, and never reached the model.
  *
  * The browser read a dropped file into base64, put it in `attachments_json`, and that was
- * the end of it: no Depot upload route existed, so `depot://` was never produced for a
- * chat attachment, and the prompt the model received contained only the owner's text. The
- * bubble drew `📦 name` and the model had no idea a file had been attached.
+ * the end of it: no Depot upload route existed, so `depot://` was never produced for a chat
+ * attachment, and the prompt the model received contained only the owner's text. The bubble
+ * drew `📦 name` and the model had no idea a file had been attached.
  *
  * This module turns an inbound attachment into a real depot artifact and describes it for
  * the prompt. Two shapes are accepted because two exist: a `depot://sha256:…` reference
@@ -34,6 +34,15 @@ export interface InboundAttachment {
 /** 8 MB: a chat attachment is a screenshot or a log, not a dataset. */
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 
+/** `depot://sha256:<hex>[/<file>]` — the hash is the segment right after the scheme. */
+const DEPOT_URI = /^depot:\/\/sha256:([0-9a-f]{64})(?:\/|$)/i;
+
+/** The content hash from a depot URI, or null when the URI is not one. */
+export function sha256FromDepotUri(uri: string): string | null {
+  const match = DEPOT_URI.exec(uri);
+  return match ? match[1]!.toLowerCase() : null;
+}
+
 /**
  * Stores one attachment and returns its reference, or a reason it was refused.
  *
@@ -53,10 +62,17 @@ export async function storeAttachment(
 
   const uri = typeof input.uri === 'string' ? input.uri : '';
   if (uri.startsWith('depot://sha256:')) {
-    // Already stored; keep the reference and report what the caller told us.
+    /*
+     * The hash is the segment after the scheme, not everything after it.
+     *
+     * The artifact URI carries the filename too — measured:
+     * `depot://sha256:a4bcd7…f3443/g9.png` — so stripping the prefix alone left
+     * `a4bcd7…f3443/g9.png` as the "hash" and any lookup by hash failed.
+     */
+    const existingHash = sha256FromDepotUri(uri) ?? '';
     return {
       ok: true,
-      attachment: { name, mime, bytes: 0, uri, sha256: uri.slice('depot://sha256:'.length) },
+      attachment: { name, mime, bytes: 0, uri, sha256: existingHash },
     };
   }
 
@@ -107,10 +123,10 @@ export async function storeAttachment(
 /**
  * The block that tells the model what was attached.
  *
- * Stated as a fact rather than as a caption: the model has to know these are files the
- * owner gave it, where they live, and that it can read them — a bare `📦 name` in the UI
- * said none of that. Returns an empty string when there is nothing attached, so the
- * prompt is byte-identical to before for an ordinary message.
+ * Stated as a fact rather than as a caption: the model has to know these are files the owner
+ * gave it, where they live, and that it can read them — a bare `📦 name` in the UI said none
+ * of that. Returns an empty string when there is nothing attached, so the prompt is
+ * byte-identical to before for an ordinary message.
  */
 export function attachmentsPromptBlock(attachments: readonly ResolvedAttachment[]): string {
   if (attachments.length === 0) return '';
@@ -138,8 +154,8 @@ export interface StoredAttachmentRow {
  * Stores every inbound attachment and builds the prompt block for them.
  *
  * One call for the route: a partially stored message would be worse than a refused one —
- * the owner would see a file in the bubble that the model cannot open — so a single
- * failure refuses the whole message with the reason.
+ * the owner would see a file in the bubble that the model cannot open — so a single failure
+ * refuses the whole message with the reason.
  */
 export async function ingestAttachments(
   depot: DepotService,

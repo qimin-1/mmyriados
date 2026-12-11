@@ -82,11 +82,18 @@ export function toolCallRoute(input: {
   }
 
   /*
-   * A zone business tool belongs to the zone running it, so the hop is local. The two
-   * ends are still reported separately: the renderer draws a short arc when `from` and
-   * `to` differ, and the previous code made them identical for every tool.
+   * A zone business tool belongs to the zone running it.
+   *
+   * When the agent is already standing in the target zone — the common case — the two ends
+   * would be identical and the renderer would draw a zero-length bezier, which is exactly
+   * the defect this function exists to fix. So a local hop is drawn from the agent to the
+   * depot: a tool's output is what the depot receives, and the arc then says something
+   * true about the direction of work.
    */
-  return { from, to: input.targetZoneId === from ? input.targetZoneId : input.targetZoneId };
+  if (input.targetZoneId === from) {
+    return { from, to: 'zone.depot' };
+  }
+  return { from, to: input.targetZoneId };
 }
 
 /**

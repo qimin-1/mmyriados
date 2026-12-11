@@ -460,10 +460,21 @@ export class ReviewerRunner {
       `SELECT assigned_agent_id FROM tasks WHERE task_id = $1`,
       [task.task_id],
     );
+    /*
+     * Each agent released once.
+     *
+     * A manager may review work from its own zone, which puts the same agent in both lists;
+     * releasing it twice can enqueue `ZONE_SLOT_OPENED` twice, dispatching one waiter for a
+     * single freed slot.
+     */
+    const toRelease = new Set<string>();
     for (const row of assignees.rows) {
-      if (row.assigned_agent_id) await releaseAgent(this.deps.pool, row.assigned_agent_id);
+      if (row.assigned_agent_id) toRelease.add(row.assigned_agent_id);
     }
-    await releaseAgent(this.deps.pool, reviewerId);
+    toRelease.add(reviewerId);
+    for (const agentId of toRelease) {
+      await releaseAgent(this.deps.pool, agentId);
+    }
 
     // Archive the verdict as a level-5 voucher so the annals can be drilled to it.
     await this.deps.pool.query(

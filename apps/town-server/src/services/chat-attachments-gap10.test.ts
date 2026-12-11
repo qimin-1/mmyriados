@@ -60,18 +60,35 @@ describe('storing one attachment', () => {
     expect(stored[0]!.bytes).toBeGreaterThan(10);
   });
 
-  it('passes an existing depot reference through without re-uploading', async () => {
-    const { depot, stored } = fakeDepot();
+  it('extracts only the hash from a depot URI that carries a filename', async () => {
+    // Measured shape: `depot://sha256:<64 hex>/<file>`. Stripping the prefix alone left
+    // `…f3443/g9.png` as the hash, so any lookup by hash missed.
+    const { depot } = fakeDepot();
+    const hash = 'a'.repeat(64);
     const result = await storeAttachment(
       depot,
-      { name: 'already.pdf', mime: 'application/pdf', uri: 'depot://sha256:abc123' },
+      { name: 'g9.png', mime: 'image/png', uri: `depot://sha256:${hash}/g9.png` },
+      { zoneId: 'zone.a' },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.attachment.sha256).toBe(hash);
+  });
+
+  it('passes an existing depot reference through without re-uploading', async () => {
+    const { depot, stored } = fakeDepot();
+    // A real hash is 64 hex characters; a short placeholder is not a depot URI.
+    const hash = 'b'.repeat(64);
+    const result = await storeAttachment(
+      depot,
+      { name: 'already.pdf', mime: 'application/pdf', uri: `depot://sha256:${hash}` },
       { zoneId: 'zone.a' },
     );
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.attachment.uri).toBe('depot://sha256:abc123');
-    expect(result.attachment.sha256).toBe('abc123');
+    expect(result.attachment.uri).toBe(`depot://sha256:${hash}`);
+    expect(result.attachment.sha256).toBe(hash);
     expect(stored).toHaveLength(0);
   });
 

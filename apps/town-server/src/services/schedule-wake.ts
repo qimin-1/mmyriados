@@ -10,7 +10,7 @@
  */
 import type { Pool } from 'pg';
 
-import { noModelMetrics, writeActivation } from './activation-log.js';
+import { metricsFromUsage, noModelMetrics, writeActivation } from './activation-log.js';
 
 import { recordScoutBrief } from './scout-brief.js';
 
@@ -278,6 +278,17 @@ export async function runScheduledWake(
   let reply = '';
   let toolRuns = 0;
   const toolNotes: string[] = [];
+  /*
+   * What the patrol cost.
+   *
+   * Only the no-model branch was writing a full row; this path kept the seven-column INSERT,
+   * so the wake that actually called a model was the one the report could not price. Summed
+   * across the rounds because a patrol may act, observe and act again.
+   */
+  const patrolStartedAt = Date.now();
+  let promptTokens = 0;
+  let thinkingTokens = 0;
+  let outputTokens = 0;
 
   /*
    * Bounded loop: a patrol may act, see the result, and act once more. Three
@@ -298,6 +309,14 @@ export async function runScheduledWake(
         tokenBudget: input.tokenBudget,
       },
     });
+
+    const roundUsage = metricsFromUsage(
+      (res as { usage?: unknown }).usage,
+      Date.now() - patrolStartedAt,
+    );
+    promptTokens += roundUsage.promptTokens;
+    thinkingTokens += roundUsage.thinkingTokens;
+    outputTokens += roundUsage.outputTokens;
 
     const message = res.message as {
       content?: string | null;
@@ -360,12 +379,21 @@ export async function runScheduledWake(
   const isNoop = toolRuns === 0 && (reply.length === 0 || reply.includes('[NOOP]'));
   const summary = toolRuns > 0 ? `${String(toolRuns)} tool run(s): ${toolNotes.join(', ')}` : reply;
 
-  await deps.pool.query(
-    `INSERT INTO agent_activation_logs
-       (agent_id, agent_role, wakeup_source, zone_id, plane, summary_text, status)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [input.agentId, agentRole, input.kind, input.zoneId, 'ACTION', summary.slice(0, 400), 'COMPLETED'],
-  );
+  await writeActivation(deps.pool, {
+    agentId: input.agentId,
+    agentRole,
+    wakeupSource: input.kind,
+    zoneId: input.zoneId,
+    plane: 'ACTION',
+    summary: summary.slice(0, 400),
+    status: 'COMPLETED',
+    metrics: {
+      durationMs: Date.now() - patrolStartedAt,
+      promptTokens,
+      thinkingTokens,
+      outputTokens,
+    },
+  });
 
   return {
     productive: !isNoop,

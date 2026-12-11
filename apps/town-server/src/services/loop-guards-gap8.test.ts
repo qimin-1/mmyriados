@@ -87,6 +87,18 @@ describe('the tool-call orb route', () => {
     });
   });
 
+  it('does not collapse to a point when the agent stands in the target zone', () => {
+    // Measured before the fix: the last branch returned `to: input.targetZoneId` either way,
+    // so a zone business tool still produced a zero-length bezier.
+    const route = toolCallRoute({
+      toolName: 'text_stats',
+      targetZoneId: 'zone.citadel',
+      agentZoneId: 'zone.citadel',
+    });
+    expect(route.from).toBe('zone.citadel');
+    expect(route.to).not.toBe(route.from);
+  });
+
   it('uses the agent’s own zone when it differs from the task’s', () => {
     const route = toolCallRoute({
       toolName: 'borrow_skill',

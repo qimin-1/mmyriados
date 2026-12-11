@@ -243,7 +243,9 @@ export class SelfHealingService {
         WHERE NOT EXISTS (
           SELECT 1 FROM archive_events
            WHERE event_category = 'EXCEPTION_MAILBOX'
-             AND task_id = $1
+             -- IS NOT DISTINCT FROM rather than equality: a NULL task_id never
+             -- matches anything, so an orphaned incident would repeat every pass.
+             AND task_id IS NOT DISTINCT FROM $1
              AND summary_text = $2
         )`,
       [
@@ -362,7 +364,9 @@ export class SelfHealingService {
         WHERE NOT EXISTS (
           SELECT 1 FROM archive_events
            WHERE event_category = 'EXCEPTION_MAILBOX'
-             AND task_id = $1
+             -- IS NOT DISTINCT FROM rather than equality: a NULL task_id never
+             -- matches anything, so an orphaned incident would repeat every pass.
+             AND task_id IS NOT DISTINCT FROM $1
              AND summary_text = $2
         )`,
       [

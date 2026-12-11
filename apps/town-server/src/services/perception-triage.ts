@@ -25,6 +25,12 @@ export interface PerceptionTriageDeps {
   readonly modelRouter?: {
     chatCompletion(input: Record<string, unknown>): Promise<{
       message: { content: string | null };
+      /** Present on every real provider; declared so the cost can be recorded. */
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+      };
     }>;
   };
   readonly wsHub: {
@@ -50,6 +56,19 @@ export interface PerceptionTriageResult {
   readonly urgent: boolean;
   /** True when the same alert was already recorded and this one was dropped. */
   readonly duplicate?: boolean;
+  /*
+   * What the judgement cost.
+   *
+   * The activation row for this handler had no way to be anything but zero: the dispatcher
+   * read `usage` and `durationMs` off this result and neither existed, so it wrote zeros
+   * forever. Reported only when the model was actually called.
+   */
+  readonly usage?: {
+    readonly prompt_tokens?: number;
+    readonly completion_tokens?: number;
+    readonly total_tokens?: number;
+  };
+  readonly durationMs?: number;
 }
 
 /** A fingerprint short enough to index and specific enough to dedupe. */
@@ -110,7 +129,10 @@ export async function triagePerceptionAlert(
    */
   let urgency: PerceptionUrgency = 'NORMAL';
   let summary = cleanText;
+  let usage: PerceptionTriageResult['usage'];
+  let durationMs: number | undefined;
   if (deps.modelRouter) {
+    const startedAt = Date.now();
     try {
       const res = await deps.modelRouter.chatCompletion({
         routingTag: 'tier:workhorse',
@@ -128,11 +150,15 @@ export async function triagePerceptionAlert(
         ],
         maxTokens: 200,
       });
+      durationMs = Date.now() - startedAt;
       const raw = deps.scrubber.scrub(res.message.content ?? '');
       const parsed = parseUrgency(raw);
       urgency = parsed.urgency;
       summary = parsed.summary.slice(0, 300) || cleanText;
+      const reported = (res as { usage?: PerceptionTriageResult['usage'] }).usage;
+      if (reported) usage = reported;
     } catch {
+      durationMs = Date.now() - startedAt;
       // A failed judgement must not lose the alert: it is recorded as ordinary.
       urgency = 'NORMAL';
       summary = cleanText;
@@ -199,5 +225,7 @@ export async function triagePerceptionAlert(
     handled: true,
     reason: `${urgency} alert recorded${urgent ? ' and escalated to the mayor' : ''}`,
     urgent,
+    ...(usage ? { usage } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
   };
 }
