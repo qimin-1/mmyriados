@@ -214,19 +214,33 @@ export async function grantReserveQuotaTool(
  * granted. Only a task that is actually parked is moved.
  */
 async function enqueueGrantedTask(pool: Pool, taskId: string): Promise<boolean> {
-  const moved = await pool.query(
-    `UPDATE tasks SET status = 'QUEUED'
-      WHERE task_id = $1 AND status = 'SUSPENDED_QUOTA'
-      RETURNING task_id`,
+  /*
+   * One statement: the event is inserted from the rows the UPDATE returns.
+   *
+   * Split into two statements, a failure between them left a QUEUED task with no
+   * dispatch — the exact shape the sweeps exist to catch. Recovery is not prevention,
+   * and this is cheap to make atomic.
+   */
+  const moved = await pool.query<{ task_id: string }>(
+    `WITH resumed AS (
+       UPDATE tasks SET status = 'QUEUED'
+        WHERE task_id = $1 AND status = 'SUSPENDED_QUOTA'
+        RETURNING task_id, target_zone_id, assigned_agent_id
+     ), queued AS (
+       INSERT INTO event_queue (event_type, target_agent_id, priority, payload_json)
+       SELECT 'TASK_DISPATCH', resumed.assigned_agent_id, 95,
+              jsonb_build_object(
+                'taskId', resumed.task_id,
+                'targetZoneId', resumed.target_zone_id,
+                'fromReserveGrant', TRUE
+              )
+         FROM resumed
+       RETURNING 1
+     )
+     SELECT task_id FROM resumed`,
     [taskId],
   );
-  if ((moved.rowCount ?? 0) === 0) return false;
-  await pool.query(
-    `INSERT INTO event_queue (event_type, priority, payload_json)
-     VALUES ('TASK_DISPATCH', 95, $1::jsonb)`,
-    [JSON.stringify({ taskId, fromReserveGrant: true })],
-  );
-  return true;
+  return (moved.rowCount ?? 0) > 0;
 }
 
 /**
