@@ -235,12 +235,24 @@ export class AutonomousChronoEngine {
   ): Promise<ScheduleRow> {
     if (jitterMinutes <= 0) return row;
     const currentNext = toDate(row.next_run_at);
-    // Off the exact minute already: this row was staggered by an earlier pass or by
-    // the insert path, and moving it again would drift it away from its baseline.
-    if (currentNext.getUTCSeconds() !== 0 || currentNext.getUTCMinutes() % 60 !== 0) {
+    const nominal = nextCronRunAfter(cronExpr, timeZone, now);
+    /*
+     * Compare against the minute THIS cron names, not against a whole hour.
+     *
+     * The first version tested `minutes % 60 === 0`, which only holds for a `0 H * * *`
+     * expression — a `30 14 * * *` row sitting exactly on 14:30 was never recognised
+     * as un-staggered and kept its exact time, which is what two rows were still doing
+     * after the first pass. Matching the nominal minute works for any offset.
+     */
+    // Same wall-clock minute as the cron names. Compared in absolute time so the
+    // server's own timezone cannot shift the answer.
+    const sameMinute =
+      Math.floor(currentNext.getTime() / 60_000) === Math.floor(nominal.getTime() / 60_000);
+    if (!sameMinute) {
+      // Already off its cron minute: staggered by an earlier pass or by the insert
+      // path. Moving it again would walk it further from its baseline every boot.
       return row;
     }
-    const nominal = nextCronRunAfter(cronExpr, timeZone, now);
     const staggered = jitteredNextRun(nominal, now, jitterMinutes);
     if (staggered.getTime() === currentNext.getTime()) return row;
     const updated = await client.query<ScheduleRow>(
