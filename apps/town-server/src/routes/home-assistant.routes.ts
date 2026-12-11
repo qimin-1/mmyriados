@@ -16,47 +16,10 @@ import { z } from 'zod';
 
 import type { TownServerContext } from '../context.js';
 import type { HomeAssistantService } from '../services/home-assistant-service.js';
+import { checkConfiguredUrl } from '../services/configured-url-guard.js';
 
-/**
- * Refuses a bridge URL that points back at this server or at nothing.
- *
- * A Home Assistant instance is a LAN appliance, so private ranges are legitimate
- * and stay allowed. Loopback, link-local, unspecified and multicast are not: those
- * are the addresses that make this route a way to reach the server's own services
- * (spec §6.1 — every outbound call checks its host first).
- */
-export function bridgeUrlProblem(raw: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return `bridge URL is not a valid URL: ${raw.slice(0, 60)}`;
-  }
-  // The saved bridge URL is ws(s) and the REST call is derived from it, so ws(s)
-  // is a legitimate form here even though the only call ever made is http(s).
-  const scheme = url.protocol;
-  if (scheme !== 'http:' && scheme !== 'https:' && scheme !== 'ws:' && scheme !== 'wss:') {
-    return `bridge URL must be http(s) or ws(s), got ${scheme}`;
-  }
-  const host = url.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
-  if (host === '' || host === 'localhost' || host.endsWith('.localhost')) {
-    return 'bridge URL must not be loopback or empty';
-  }
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    if (a === 127) return 'bridge URL must not be loopback (127.0.0.0/8)';
-    if (a === 0) return 'bridge URL must not be the unspecified address (0.0.0.0/8)';
-    if (a === 169 && b === 254) return 'bridge URL must not be link-local (169.254.0.0/16)';
-    if (a >= 224) return 'bridge URL must not be multicast or reserved';
-    return null;
-  }
-  if (host === '::' || host === '::1' || host.startsWith('fe80:') || host.startsWith('ff')) {
-    return 'bridge URL must not be loopback, link-local or multicast';
-  }
-  // A bare hostname is fine; DNS is resolved by the bridge, not here.
-  return null;
-}
+/** The bridge is saved as ws(s); its REST target derives from that string. */
+const BRIDGE_PROTOCOLS: readonly string[] = ['ws:', 'wss:', 'http:', 'https:'];
 
 const SaveConfigSchema = z
   .object({
@@ -68,8 +31,8 @@ const SaveConfigSchema = z
   // not on the first service call hours later.
   .superRefine((value, ctx) => {
     if (!value.enabled || value.url.length === 0) return;
-    const problem = bridgeUrlProblem(value.url);
-    if (problem) ctx.addIssue({ code: 'custom', path: ['url'], message: problem });
+    const check = checkConfiguredUrl(value.url, BRIDGE_PROTOCOLS);
+    if (!check.ok) ctx.addIssue({ code: 'custom', path: ['url'], message: check.reason ?? 'invalid' });
   });
 
 export function registerHomeAssistantRoutes(
@@ -154,9 +117,12 @@ export function registerHomeAssistantRoutes(
      * Re-checked even though the save path validates: a row written before this
      * guard existed is still in the database, and the target is built from it.
      */
-    const problem = bridgeUrlProblem(httpBase);
-    if (problem) {
-      return reply.code(400).send({ error: 'UNSAFE_BRIDGE_URL', message: problem });
+    const callCheck = checkConfiguredUrl(httpBase);
+    if (!callCheck.ok) {
+      return reply.code(400).send({
+        error: 'UNSAFE_BRIDGE_URL',
+        message: callCheck.reason ?? 'invalid bridge URL',
+      });
     }
     const target = `${httpBase}/api/services/${parsed.data.domain}/${parsed.data.service}`;
     try {
