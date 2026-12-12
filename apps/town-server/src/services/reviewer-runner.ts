@@ -516,7 +516,9 @@ export class ReviewerRunner {
     // Zero-wait promotion, before the reviewer is released: the next plan is
     // already H1 by the time anyone looks. Failure here must not fail the close.
     if (this.deps.promoteHorizon) {
-      await this.deps.promoteHorizon(task.task_id).catch(() => undefined);
+      await this.deps.promoteHorizon(task.task_id).catch((err: unknown) =>
+        console.warn('[reviewer] horizon promotion failed: ' + (err instanceof Error ? err.message : 'unknown')),
+      );
     }
 
     this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
@@ -543,11 +545,15 @@ export class ReviewerRunner {
           provenSolution: '返工时先复核验收标准再动手',
           confidenceScore: 0.5,
         })
-        .catch(() => null);
+        .catch((err: unknown) =>
+          console.warn('[reviewer] playbook ingest failed: ' + (err instanceof Error ? err.message : 'unknown')),
+        );
     }
 
     if (circuitBroken && this.deps.selfHeal) {
-      await this.deps.selfHeal(task.task_id).catch(() => null);
+      await this.deps.selfHeal(task.task_id).catch((err: unknown) =>
+        console.warn('[reviewer] self-heal failed: ' + (err instanceof Error ? err.message : 'unknown')),
+      );
     }
 
     // Under the rework cap: hand the task back to the worker instead of letting
@@ -566,7 +572,9 @@ export class ReviewerRunner {
             zoneId: task.target_zone_id,
             agentId,
           })
-          .catch(() => null);
+          .catch((err: unknown) =>
+            console.warn('[reviewer] rework requeue failed: ' + (err instanceof Error ? err.message : 'unknown')),
+          );
         this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
           agentId,
           lifecycleState: 'DISPATCHED',
@@ -607,7 +615,9 @@ export class ReviewerRunner {
     }
     // A closure is a closure: if this task was H1, the next plan still starts now.
     if (this.deps.promoteHorizon) {
-      await this.deps.promoteHorizon(taskId).catch(() => undefined);
+      await this.deps.promoteHorizon(taskId).catch((err: unknown) =>
+        console.warn('[reviewer] horizon promotion failed: ' + (err instanceof Error ? err.message : 'unknown')),
+      );
     }
     this.deps.wsHub.publishVisual('TOAST_ERROR', { reason: why, taskId });
   }

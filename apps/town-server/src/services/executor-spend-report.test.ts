@@ -18,7 +18,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { runToolLoop } from './executor-loop.js';
 
 /** A loop deps object whose model always answers without a tool call. */
-function harness(options: { failOnHop?: number } = {}) {
+function harness(options: { failOnHop?: number; toolOnFirstHop?: boolean } = {}) {
   const spends: number[] = [];
   let hop = 0;
   const deps = {
@@ -26,8 +26,14 @@ function harness(options: { failOnHop?: number } = {}) {
       chatCompletion: vi.fn(async () => {
         hop += 1;
         if (options.failOnHop === hop) throw new Error('Upstream HTTP 500');
+        // A tool call on hop one is what makes the loop take a second hop; without
+        // it the first answer settles and the "later hop throws" case never runs.
+        const tool_calls =
+          options.toolOnFirstHop === true && hop === 1
+            ? [{ id: 'c1', type: 'function', function: { name: 'peek_town_context', arguments: '{}' } }]
+            : [];
         return {
-          message: { content: `answer ${String(hop)}`, tool_calls: [] },
+          message: { content: `answer ${String(hop)}`, tool_calls },
           usage: { totalTokens: 100 },
         };
       }),
@@ -76,12 +82,13 @@ describe('reporting spend per hop', () => {
 
     await runToolLoop(deps, task, agent);
 
-    // One hop, 100 tokens: the executor needs the number even when it settles.
-    expect(spends).toEqual([100]);
+    // One hop, 100 tokens; then 0 once settlement credited it. The executor then
+    // charges only what settlement did not — the same run used to be charged 2.00x.
+    expect(spends).toEqual([100, 0]);
   });
 
   it('has already reported the spend when a later hop throws', async () => {
-    const { deps, task, agent, spends } = harness({ failOnHop: 2 });
+    const { deps, task, agent, spends } = harness({ failOnHop: 2, toolOnFirstHop: true });
 
     await runToolLoop(deps, task, agent).catch(() => null);
 

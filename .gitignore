@@ -8,6 +8,7 @@ build/
 data/
 DEPLOY_STATUS.md
 CHANGELOG_DEV.md
+CHANGELOG_DEV_ARCHIVE.md
 .task-context.md
 *.local.md
 .DS_Store

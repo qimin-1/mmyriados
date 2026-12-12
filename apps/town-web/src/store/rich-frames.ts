@@ -157,7 +157,7 @@ export const useRichFrames = create<RichFrameState>((set) => {
       for (const entry of raw) {
         const file = (entry ?? {}) as Record<string, unknown>;
         const name = str(file['fileName']) ?? str(file['name']) ?? '附件';
-        const mime = str(file['mimeType']);
+        const mime = str(file['mimeType']) ?? str(file['mime']);
         /*
          * `depot://sha256:<hash>/<file>` is not a URL a browser can fetch.
          *
@@ -167,7 +167,7 @@ export const useRichFrames = create<RichFrameState>((set) => {
          * this form; the card used the raw string.
          */
         const url = depotFetchUrl(
-          str(file['url']) ?? str(file['depotUri']) ?? str(file['previewUrl']),
+          str(file['url']) ?? str(file['depotUri']) ?? str(file['previewUrl']) ?? str(file['uri']),
           name,
         );
         push({

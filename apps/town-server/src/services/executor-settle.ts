@@ -72,6 +72,72 @@ export interface SettleInput {
   readonly reportDegraded: (detail: string) => void;
 }
 
+/** How many blocked reworks a task may have before it is parked for a person. */
+export const MAX_UNREVIEWED_REWORKS = 3;
+
+export interface UnreviewedBlockDeps {
+  readonly pool: Pool;
+  readonly eventQueue: {
+    enqueueEvent(
+      pool: Pool,
+      input: {
+        eventType: string;
+        targetAgentId?: string;
+        priority?: number;
+        payload: Record<string, unknown>;
+      },
+    ): Promise<{ eventId: string | number }>;
+  };
+  readonly releaseAgent: (pool: Pool, agentId: string) => Promise<void>;
+  readonly reportDegraded: (detail: string) => void;
+}
+
+/**
+ * A task with no reviewer whose worker reports a block.
+ *
+ * It must not self-complete, and the escalation must be a directive the
+ * dispatcher can actually deliver — the old payload had no `directiveText`, so
+ * `onUserDirective` dropped it as empty and nobody ever saw the report.
+ */
+export async function parkUnreviewedBlocked(
+  deps: UnreviewedBlockDeps,
+  input: { taskId: string; agentId: string; replyText: string; reworkCount: number },
+): Promise<void> {
+  const attempt = input.reworkCount + 1;
+  const parked = attempt >= MAX_UNREVIEWED_REWORKS;
+  await deps.pool.query(
+    `UPDATE tasks
+        SET status = $3,
+            rework_count = rework_count + 1,
+            objective_spec = COALESCE(objective_spec, '{}'::jsonb)
+                             || jsonb_build_object('lastBlockedReport', $2::text)
+                             || CASE WHEN $3 = 'SUSPENDED_HUMAN_ASSIST'
+                                     THEN jsonb_build_object('parkedReason', 'UNREVIEWED_BLOCKED')
+                                     ELSE '{}'::jsonb END
+      WHERE task_id = $1`,
+    [input.taskId, input.replyText.slice(0, 500), parked ? 'SUSPENDED_HUMAN_ASSIST' : 'QUEUED'],
+  );
+  await deps.eventQueue.enqueueEvent(deps.pool, {
+    eventType: 'USER_DIRECTIVE',
+    targetAgentId: 'mayor',
+    priority: 90,
+    payload: {
+      taskId: input.taskId,
+      kind: 'UNREVIEWED_BLOCKED',
+      directiveText:
+        `【无质检阻塞】任务 ${input.taskId}（第 ${attempt} 次）报告无法完成：` +
+        `${input.replyText.slice(0, 300)}。请审查目标${parked ? '；已转人工挂起' : '；已退回重做'}。`,
+    },
+  });
+  // The worker said it cannot do this task; do not keep it parked on nothing.
+  await deps.releaseAgent(deps.pool, input.agentId);
+  deps.reportDegraded(
+    parked
+      ? 'no reviewer, worker blocked, rework cap reached: task parked for human assist'
+      : 'no reviewer and the worker reported a block; task returned for rework instead of completed',
+  );
+}
+
 export async function settleTaskStep(input: SettleInput): Promise<void> {
   await settleTask(input.pool, input.taskId, input.tokensUsed);
   await markAgentVerifyPending(input.pool, input.agentId);
@@ -203,28 +269,19 @@ export async function settleTaskStep(input: SettleInput): Promise<void> {
    * with no reviewer to overrule it, its own report is the only evidence there is.
    */
   if (!input.reviewerAgentId && summaryReportsBlocked(`summary=${input.replyText}`)) {
-    await markAgentVerifyPending(input.pool, input.agentId);
-    await input.pool.query(
-      `UPDATE tasks
-          SET status = 'QUEUED',
-              rework_count = rework_count + 1,
-              objective_spec = COALESCE(objective_spec, '{}'::jsonb)
-                               || jsonb_build_object('lastBlockedReport', $2::text)
-        WHERE task_id = $1`,
-      [input.taskId, input.replyText.slice(0, 500)],
-    );
-    await input.eventQueue.enqueueEvent(input.pool, {
-      eventType: 'USER_DIRECTIVE',
-      targetAgentId: 'mayor',
-      priority: 90,
-      payload: {
-        taskId: input.taskId,
-        kind: 'UNREVIEWED_BLOCKED',
-        note: '任务无质检员但工人报告无法完成，已退回重做并上报镇长',
+    await parkUnreviewedBlocked(
+      {
+        pool: input.pool,
+        eventQueue: input.eventQueue,
+        releaseAgent,
+        reportDegraded: input.reportDegraded,
       },
-    });
-    input.reportDegraded(
-      'no reviewer and the worker reported a block; task returned for rework instead of completed',
+      {
+        taskId: input.taskId,
+        agentId: input.agentId,
+        replyText: input.replyText,
+        reworkCount: input.reworkCount,
+      },
     );
     return;
   }

@@ -252,7 +252,7 @@ export function registerAgentsChatRoutes(
           agentId: id,
           mode: 'SIDEBAND',
           messageSeq: Number(userMessage['message_seq']),
-          attachments: parsed.data.attachments,
+          attachments: storedAttachments,
         });
       }
 
@@ -642,7 +642,7 @@ export function registerAgentsChatRoutes(
         agentId: id,
         mode: 'DIRECTIVE',
         messageSeq: Number(directiveResult.userMessage['message_seq']),
-        attachments: parsed.data.attachments,
+        attachments: storedAttachments,
       });
     }
 

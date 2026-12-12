@@ -457,6 +457,9 @@ export async function runToolLoop(
           rateTps: lastRateTps,
         },
       });
+      // The truncated call was billed too: charge it before replacing `hop`, and
+      // fold the retry's own usage into the split (both were missing).
+      tokensUsed += hop.tokens;
       raw = await deps.modelRouter.chatCompletion({
         routingTag: agent.routing_tag,
         ...(agent.preferred_model_id ? { modelId: agent.preferred_model_id } : {}),
@@ -467,6 +470,13 @@ export async function runToolLoop(
         quotaContext,
         ...(deps.signal ? { signal: deps.signal } : {}),
       });
+      const retryUsage = metricsFromUsage(
+        (raw as { usage?: unknown }).usage,
+        Date.now() - runStartedAt,
+      );
+      tokenSplit.promptTokens += retryUsage.promptTokens;
+      tokenSplit.thinkingTokens += retryUsage.thinkingTokens;
+      tokenSplit.outputTokens += retryUsage.outputTokens;
       hop = readHopResponse(raw, `${task.task_id}-s${step}-retry`);
     }
     tokensUsed += hop.tokens;
@@ -661,6 +671,9 @@ export async function runToolLoop(
     durationMs: Math.max(0, Date.now() - runStartedAt),
     tokenSplit,
   });
+  // Settlement credited this run. Clearing the running total stops the executor's
+  // finally block from charging the same tokens a second time (measured 2.00x).
+  deps.onSpend?.(0);
   return { replyText, tokensUsed, suspended: false };
 }
 

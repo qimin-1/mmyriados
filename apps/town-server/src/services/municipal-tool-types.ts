@@ -49,7 +49,8 @@ export interface MunicipalAgent {
   readonly agentId: string;
   readonly role: string;
   readonly zoneId: string;
-  readonly taskId: string;
+  /** Absent for a patrol: a wake is not a task. */
+  readonly taskId?: string;
 }
 
 export interface MunicipalToolResult {

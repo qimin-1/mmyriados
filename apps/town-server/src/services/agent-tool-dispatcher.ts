@@ -53,6 +53,9 @@ import { resolveZoneSecrets } from './zone-secrets.js';
 
 export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCEPTION';
 
+// Task-bound tools: a patrol has none, so they must refuse instead of inventing an id.
+const TASK_REQUIRED: ReadonlySet<string> = new Set(['core_memory_append', 'core_memory_replace', 'save_depot_artifact', 'grant_reserve_quota', 'register_async_job', 'request_human_screen_assist']);
+
 export interface ToolExecutionInput {
   readonly toolName: string;
   readonly args: Record<string, unknown>;
@@ -325,7 +328,10 @@ export class AgentToolDispatcher {
   }
 
   async execute(input: ToolExecutionInput): Promise<ToolExecutionResult> {
-    // '' for the consumers below; none of them is reachable without a task.
+    // A patrol carries no task; task-bound tools must refuse instead of guessing one.
+    if (!input.agent.taskId && TASK_REQUIRED.has(input.toolName)) {
+      return { content: `ERROR: ${input.toolName} requires an active task`, productive: false };
+    }
     const agent = { ...input.agent, taskId: input.agent.taskId ?? '' };
     const { toolName, args } = input;
 
@@ -333,11 +339,8 @@ export class AgentToolDispatcher {
       case 'peek_town_context':
         return this.peekTownContext();
       case 'read_log_slice':
-        /*
-         * The gateway implements paging over an overflowed output and the tool is
-         * declared in UNIVERSAL_TOOLS, but no case routed it here — so a model told
-         * "read more with read_log_slice" always got "unknown tool".
-         */
+        // Paging over an overflowed output was declared universal but never routed:
+        // every "read more" answered "unknown tool".
         return readLogSliceTool({ pool: this.deps.pool, gateway: this.deps.gateway, scrubber: this.deps.scrubber }, args);
       case 'connect_zone':
         return connectZoneTool({ pool: this.deps.pool, gateway: this.deps.gateway, scrubber: this.deps.scrubber }, args, agent);
@@ -381,7 +384,7 @@ export class AgentToolDispatcher {
             this.deps.municipal,
             toolName,
             args,
-            { agentId: agent.agentId, role: agent.role, zoneId: agent.zoneId, taskId: agent.taskId },
+            { agentId: agent.agentId, role: agent.role, zoneId: agent.zoneId, ...(agent.taskId ? { taskId: agent.taskId } : {}) },
           );
         }
         return this.runZoneTool(toolName, args, agent);
@@ -480,7 +483,8 @@ export class AgentToolDispatcher {
 
     await touchSkillBorrow(this.deps.pool, skillId);
     // Remember it on the task so slot 2 reloads exactly this skill next hop.
-    await recordBorrowedSkill(this.deps.pool, agent.taskId, skillId).catch(() => undefined);
+    if (agent.taskId) await recordBorrowedSkill(this.deps.pool, agent.taskId, skillId).catch((err: unknown) =>
+      console.warn('[dispatcher] borrow record failed: ' + (err instanceof Error ? err.message : 'unknown')));
     return {
       content:
         `<skill id="${skillId}" name="${skill.displayName}">\n${skill.markdown}\n</skill>`,
@@ -511,9 +515,8 @@ export class AgentToolDispatcher {
 
     // The task's own record of what it produced; the depot row alone cannot
     // answer "what did this task make".
-    await appendTaskArtifact(this.deps.pool, agent.taskId, artifact.artifactUri).catch(
-      () => undefined,
-    );
+    await appendTaskArtifact(this.deps.pool, agent.taskId, artifact.artifactUri).catch((err: unknown) =>
+      console.warn('[dispatcher] artifact append failed: ' + (err instanceof Error ? err.message : 'unknown')));
 
     return {
       content: `artifact stored: ${artifact.artifactUri} (${buffer.byteLength} bytes, 0444)`,
@@ -539,7 +542,7 @@ export class AgentToolDispatcher {
       priority: Number(args['priority'] ?? 50),
       objectiveSpec: (args['objectiveSpec'] as Record<string, unknown>) ?? {},
       // The asking task is the parent, and the child inherits its campaign.
-      parentTaskId: agent.taskId,
+      parentTaskId: agent.taskId.length > 0 ? agent.taskId : null,
     });
 
     const assignee = args['assignedAgentId'] ? String(args['assignedAgentId']) : null;
@@ -656,6 +659,7 @@ export class AgentToolDispatcher {
     args: Record<string, unknown>,
     agent: { agentId: string; zoneId: string; taskId: string },
   ): Promise<ToolExecutionResult> {
+    if (!agent.taskId) return { content: 'ERROR: zone tools require an active task', productive: false };
     const zoneDir = path.join(this.deps.dataDir, 'zones', agent.zoneId);
 
     let tools: Array<Record<string, unknown>> = [];
@@ -712,13 +716,9 @@ export class AgentToolDispatcher {
       .digest('hex')
       .slice(0, 16);
 
-    // Artifacts the task referenced are materialised read-only under /depot_in
-    // before the spawn, so a tool can open the exact file it was told about.
-    //
-    // The directory itself is created unconditionally: bwrap fails outright when
-    // a `--ro-bind` source does not exist, and a task with no declared inputs
-    // never created it — so every plain zone tool call in a sandbox died with
-    // `exitCode=1` and a bwrap error that looked like the tool's own failure.
+    // Referenced artifacts are staged read-only under /depot_in. The directory is
+    // created unconditionally: bwrap fails when a --ro-bind source is missing, and
+    // the opaque exitCode=1 used to look like the tool's own failure.
     const depotInDir = path.join(workspace, 'depot_in');
     await fs.mkdir(depotInDir, { recursive: true });
     await this.deps.stageDepotInputs?.(agent.taskId, depotInDir).catch(() => []);
@@ -773,9 +773,8 @@ export class AgentToolDispatcher {
       ? `${guarded.headText ?? ''}\n... [truncated: ${guarded.depotUri ?? 'n/a'}] ...\n${guarded.tailText ?? ''}`
       : (guarded.content ?? '');
 
-    // Tool stdout is model input, and a zone CLI can print anything it can read.
-    // Everything that reaches the model goes through the same scrubber as chat
-    // and the alert stream (spec §12: all tool output passes SecretScrubber).
+    // Tool stdout is model input; everything that reaches the model goes through
+    // the same scrubber as chat and alerts (spec §12: SecretScrubber).
     const scrubbed = this.deps.scrubber.scrub(body);
 
     return {
