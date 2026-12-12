@@ -189,8 +189,35 @@ export class VaultCipher {
 
     const envelope = this.encryptString(JSON.stringify(secrets));
     const tmpPath = `${this.vaultFilePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+
+    /*
+     * Preserve the owner across the atomic replace.
+     *
+     * Measured: a root-run admin tool wrote this file and left it `root:root 0600`; the
+     * service (user `town-worker`) then failed every model call with
+     * `EACCES: permission denied, open '…/vault.enc'`. `chmod 0600` on a file the service cannot
+     * read is still 0600, so nothing caught it. Reading the previous owner and applying it to
+     * both the temp file and the result keeps the vault readable by whoever owned it.
+     */
+    const previous = (() => {
+      try {
+        const stat = fs.statSync(this.vaultFilePath);
+        return { uid: stat.uid, gid: stat.gid };
+      } catch {
+        return null;
+      }
+    })();
+
     fs.writeFileSync(tmpPath, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 });
     fs.chmodSync(tmpPath, 0o600);
+    if (previous) {
+      try {
+        fs.chownSync(tmpPath, previous.uid, previous.gid);
+      } catch {
+        // A non-root writer cannot hand ownership to another user; the service's own writes
+        // are the common case and never need this.
+      }
+    }
     fs.renameSync(tmpPath, this.vaultFilePath);
     fs.chmodSync(this.vaultFilePath, 0o600);
   }
