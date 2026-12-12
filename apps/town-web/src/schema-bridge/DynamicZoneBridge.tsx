@@ -5,6 +5,15 @@ import { townApi } from '../api/client';
 import { useTownStore } from '../store/townStore';
 import type { TownZone } from '../types/town';
 
+
+/** `depot://sha256:<hash>[/<file>]` as the depot route's `<hash>/<file>` path, else unchanged. */
+function depotFetchUrl(value: string, fallbackName: string): string {
+  const match = /^depot:\/\/sha256:([^/]+)(?:\/(.*))?$/i.exec(value);
+  if (!match) return value;
+  const file = match[2] && match[2].length > 0 ? match[2] : fallbackName;
+  return `/api/depot/file/${match[1]!}/${encodeURIComponent(file)}`;
+}
+
 export function sanitizeSafeUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -188,14 +197,17 @@ function ArtifactGridWidget({
 }): ReactElement {
   const { rows, error } = useWidgetData(widget.data_source);
   const fetched: Array<{ name: string; uri: string }> = (rows ?? []).flatMap((row) => {
+    /*
+     * A bare `file_name` is not a servable path: the depot route keys its row by the hash, so
+     * `/api/depot/file/<name>` can only 404. Artifacts always carry a `depot://` URI; when one
+     * is absent the row simply has no link rather than a broken one.
+     */
     const uri =
       typeof row['uri'] === 'string'
-        ? row['uri']
+        ? depotFetchUrl(row['uri'], String(row['file_name'] ?? 'artifact'))
         : typeof row['depot_uri'] === 'string'
-          ? row['depot_uri']
-          : typeof row['file_name'] === 'string'
-            ? `/api/depot/file/${String(row['file_name'])}`
-            : null;
+          ? depotFetchUrl(row['depot_uri'], String(row['file_name'] ?? 'artifact'))
+          : null;
     if (!uri) return [];
     const name =
       typeof row['name'] === 'string'

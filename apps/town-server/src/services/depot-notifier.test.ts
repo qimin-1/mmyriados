@@ -67,7 +67,14 @@ describe('DepotNotifier', () => {
     expect(first).toBe(2);
     expect(deps.imCalls).toHaveLength(2);
     expect(deps.alerts.filter((a) => a.type === 'DEPOT_ARTIFACT_READY')).toHaveLength(2);
-    expect(deps.alerts[0]?.payload['previewUrl']).toContain('/api/depot/file/');
+    /*
+     * The URL has to be the route's real path — `<hash>/<file>` — not the depot URI with the
+     * scheme still on it. Measured in the browser: the encoded form answered 404 and every
+     * "成品" card showed a broken thumbnail.
+     */
+    const preview = String(deps.alerts[0]?.payload['previewUrl'] ?? '');
+    expect(preview).toBe('/api/depot/file/aaa/report.csv');
+    expect(preview).not.toContain('depot://');
 
     // Second scan: nothing new, nothing re-announced.
     const second = await deps.notifier.pollOnce();

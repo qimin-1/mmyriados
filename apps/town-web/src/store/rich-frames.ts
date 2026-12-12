@@ -103,7 +103,17 @@ export const useRichFrames = create<RichFrameState>((set) => {
       const fileName = str(payload['fileName']) ?? 'artifact';
       const mimeType = str(payload['mimeType']);
       const size = formatBytes(payload['byteSize']);
-      const previewUrl = str(payload['previewUrl']);
+      /*
+       * `previewUrl` arrives as `/api/depot/file/<url-encoded depot:// URI>` on some builds and
+       * as the bare URI on others; either way the route needs `<hash>/<file>`. Measured in the
+       * browser: the "成品" card linked to
+       * `/api/depot/file/depot%3A%2F%2Fsha256%3A…%2Fv1-final.png` and answered 404 while the
+       * same artifact rendered fine inside the chat bubble.
+       */
+      const previewUrl = depotFetchUrl(
+        str(payload['previewUrl']) ?? str(payload['artifactUri']),
+        fileName,
+      );
       push({
         id: `artifact:${str(payload['artifactUri']) ?? fileName}:${now}`,
         kind: 'ARTIFACT',
