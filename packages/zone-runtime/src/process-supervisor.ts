@@ -327,10 +327,16 @@ export class ProcessSupervisor {
     this.touchZone(zoneId);
     const normalizedPath = httpPath.startsWith('/') ? httpPath : `/${httpPath}`;
     const url = `http://127.0.0.1:${entry.record.port}${normalizedPath}`;
+    /*
+     * A zone that accepts the connection and never finishes the body pinned this request
+     * until the model's own budget ran out — every other outbound call in the codebase has a
+     * timeout, and this one, reachable from an agent tool call, did not.
+     */
     const response = await fetch(url, {
       method,
       headers: payload !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: payload !== undefined && method !== 'GET' ? JSON.stringify(payload) : undefined,
+      signal: AbortSignal.timeout(30_000),
     });
     const bodyText = await response.text();
     return { status: response.status, bodyText };

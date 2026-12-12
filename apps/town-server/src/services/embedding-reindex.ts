@@ -195,7 +195,19 @@ export async function reindexEmbeddingsAfterModelChange(
     }
 
     // Detached: the request returns as soon as the index and config are correct.
-    void runBackfill(deps, dimension, embed).catch(() => undefined);
+    /*
+   * A swallowed backfill is why a broken statement stayed invisible.
+   *
+   * `runBackfill` already catches per table and reports through `TOAST_WARNING`; discarding
+   * its outcome here meant nothing at all was recorded when the whole pass threw.
+   */
+  void runBackfill(deps, dimension, embed).catch((err: unknown) => {
+    deps.publishAlert?.('TOAST_WARNING', {
+      reason:
+        'embedding backfill failed: ' +
+        (err instanceof Error ? err.message : String(err)).slice(0, 200),
+    });
+  });
     return { dimension, indexRebuilt, reason: 'backfill running in background' };
   })();
 

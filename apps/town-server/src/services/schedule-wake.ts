@@ -259,16 +259,28 @@ export async function runScheduledWake(
         res.rows.map((row) => `- ${row.content.replace(/\s+/g, ' ').slice(0, 180)}`).join('\n'),
       )
       .catch(() => ''),
+    /*
+     * `archive_events` has `occurred_at`, not `created_at`.
+     *
+     * Measured live: `ERROR: column "created_at" does not exist`. The old `.catch(() => '')`
+     * turned that into an empty digest, so every patrol ran blind to the town's recent
+     * history and nothing was reported. The failure now names itself on the same stream the
+     * other best-effort reads use, and the wake continues with no digest.
+     */
     deps.pool
       .query<{ summary_text: string }>(
         `SELECT summary_text FROM archive_events
           WHERE event_category IN ('TASK_APPROVED', 'TASK_COMPLETED', 'ZONE_SLOT_OPENED')
-          ORDER BY created_at DESC LIMIT 5`,
+          ORDER BY occurred_at DESC LIMIT 5`,
       )
-      .then((res) =>
-        res.rows.map((row) => `- ${row.summary_text.slice(0, 160)}`).join('\n'),
-      )
-      .catch(() => ''),
+      .then((res) => res.rows.map((row) => `- ${row.summary_text.slice(0, 160)}`).join('\n'))
+      .catch((err: unknown) => {
+        deps.wsHub.publishVisual('WAKE_DIGEST_UNAVAILABLE', {
+          agentId: input.agentId,
+          reason: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
+        });
+        return '';
+      }),
   ]);
 
   const systemPrompt = [

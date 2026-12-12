@@ -130,6 +130,8 @@ export function registerHomeAssistantRoutes(
         method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({ entity_id: parsed.data.entityId }),
+        // A reachable-but-silent bridge must not hold the Fastify handler open forever.
+        signal: AbortSignal.timeout(15_000),
       });
       const text = await res.text();
       if (!res.ok) {

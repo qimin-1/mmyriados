@@ -146,7 +146,7 @@ export async function backfillPlaybookEmbeddings(
 
   for (let round = 0; round < maxBatches; round += 1) {
     const pending = await pool.query<PendingRow>(
-      "SELECT playbook_id::text AS id, when_scenario || ' ' || pitfall_warning || ' ' || proven_solution AS content FROM experience_playbooks WHERE embedding IS NULL OR embedding_dim IS DISTINCT FROM $1 ORDER BY created_at ASC LIMIT $2",
+      "SELECT playbook_id::text AS id, when_scenario || ' ' || pitfall_warning || ' ' || proven_solution AS content FROM experience_playbooks WHERE embedding IS NULL OR embedding_dim IS DISTINCT FROM $1 ORDER BY updated_at ASC LIMIT $2",
       [activeDim, batchSize],
     );
     if (pending.rows.length === 0) {

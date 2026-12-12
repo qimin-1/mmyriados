@@ -18,6 +18,7 @@ import { bootTelegramFromTown } from './services/telegram-intake.js';
 import { decideApprovalTx } from './services/approval-decision.js';
 import { approvalDeps } from './services/approval-deps.js';
 import { runBootRecovery } from './services/boot-recovery.js';
+import { installShutdownHandlers } from './services/shutdown-hooks.js';
 import { drainEventBatch } from './services/event-drain.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
 import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
@@ -767,33 +768,31 @@ async function main(): Promise<void> {
     warn: (m) => ctx.wsHub.publishAlert('TOAST_WARNING', { reason: 'Telegram poll: ' + m }),
   });
 
-  const shutdown = async (): Promise<void> => {
-    await app.close();
-    approvalNotifier.stop();
-    depotNotifier.stop();
-    maintenanceTicker.stop();
-    scheduleTicker.stop();
-    skillHunt.stop();
-    telegramPoller?.stop();
-    await ctx.eventQueue.stop();
-    await ctx.supervisor.shutdownAll();
-    if (ctx.internalProxy) {
-      await ctx.internalProxy.close();
-    }
-    await pool.end();
-  };
-
-  process.once('SIGINT', () => {
-    void shutdown().then(() => process.exit(0));
-  });
-  process.once('SIGTERM', () => {
-    void shutdown().then(() => process.exit(0));
+  /*
+   * Shutdown is bounded, logged and own-timed.
+   *
+   * Measured on this host: every restart logged `stop-sigterm timed out. Killing.` then
+   * `status=9/KILL`, with no shutdown line in the log at all — nine sequential awaits, no
+   * timeout, no logging. The walk now lives in `services/shutdown-hooks.ts`: each step is
+   * named and bounded, and the whole stop finishes inside the unit's TimeoutStopSec.
+   */
+  installShutdownHandlers({
+    closeHttp: () => app.close(),
+    stopLoops: () => {
+      approvalNotifier.stop();
+      depotNotifier.stop();
+      maintenanceTicker.stop();
+      scheduleTicker.stop();
+      skillHunt.stop();
+      telegramPoller?.stop();
+    },
+    stopEventQueue: () => ctx.eventQueue.stop(),
+    shutdownSupervisor: () => ctx.supervisor.shutdownAll(),
+    ...(ctx.internalProxy ? { closeInternalProxy: () => ctx.internalProxy!.close() } : {}),
+    endPool: () => pool.end(),
   });
 }
 
 const isEntrypoint =
-  process.argv[1] &&
-  (process.argv[1].endsWith('index.js') || process.argv[1].endsWith('index.ts'));
-if (isEntrypoint) {
-  void main();
-}
+  Boolean(process.argv[1]?.match(/index\.(js|ts)$/));
+if (isEntrypoint) void main();

@@ -92,7 +92,16 @@ export async function produceSidebandReply(
 
   if (canUseTools && deps.runChatTool) {
     let tokensUsed = 0;
-    const ran = await runChatTools(
+    /*
+     * This branch used to be unguarded, and an upstream timeout escaped it as a 500.
+     *
+     * Measured on the live town: a SIDEBAND message from worker-1 returned 500 after
+     * 60 528 ms with "The operation was aborted due to timeout", and no AGENT row was
+     * written — the owner saw the question with no answer and no reason. The same reply
+     * function already answers honestly on the other path; this one has to as well.
+     */
+    try {
+      const ran = await runChatTools(
       {
         tools,
         runTool: (call) => deps.runChatTool!(call).then((r) => ({ content: r.content })),
@@ -117,11 +126,32 @@ export async function produceSidebandReply(
           };
         },
       },
-      { agentId: input.agentId, messages: input.baseRequest.messages },
-    );
-    const replyText = deps.scrubber.scrub(ran.reply);
-    deps.publishDelta(replyText, 0);
-    return { replyText, tokensUsed };
+        { agentId: input.agentId, messages: input.baseRequest.messages },
+      );
+      const replyText = deps.scrubber.scrub(ran.reply);
+      deps.publishDelta(replyText, 0);
+      return { replyText, tokensUsed };
+    } catch (toolPathErr) {
+      const reason = toolPathErr instanceof Error ? toolPathErr.message : String(toolPathErr);
+      deps.log.warn({ reason }, 'sideband tool path failed, falling back to a plain reply');
+      deps.publishStage('工具通道不可用，回退普通回复');
+      try {
+        const plain = await deps.modelRouter.chatCompletion({ ...input.baseRequest });
+        const replyText = deps.scrubber.scrub(plain.message.content ?? '');
+        if (replyText.trim().length === 0) {
+          return { replyText: '（模型返回了空回复。）', tokensUsed: plain.usage.totalTokens };
+        }
+        deps.publishDelta(replyText, 0);
+        return { replyText, tokensUsed: plain.usage.totalTokens };
+      } catch (err) {
+        const detail = err instanceof NoHealthyModelError ? '当前没有可用的健康模型' : reason;
+        deps.log.error({ reason: detail }, 'sideband tool path and fallback both failed');
+        return {
+          replyText: `[模型调用失败] ${detail}。这条不是智能体的回答——请检查「密匙算力库」里的端点与模型配置后重试。`,
+          tokensUsed: 0,
+        };
+      }
+    }
   }
 
   // ---- the conversation path, unchanged ----------------------------------

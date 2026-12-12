@@ -115,11 +115,22 @@ export async function sweepErrands(deps: ErrandReminderDeps): Promise<ErrandSwee
      * safe.
      */
     if (offsets.includes(daysLeft) && !sentOffsets.includes(daysLeft)) {
+      /*
+       * `notes_json` holds a JSON array; `::int[]` cannot be applied to jsonb.
+       *
+       * Measured: `ERROR: cannot cast type jsonb to integer[]` for every item that had
+       * already been reminded once, so the second reminder was never written and the
+       * duplicate-suppression guard could never work. The history is read back through
+       * `jsonb_array_elements_text` — the same JSON array this file reads above.
+       */
       await deps.pool.query(
         `UPDATE life_concierge_items
             SET notes_json = notes_json || jsonb_build_object(
                   'remindedOffsets',
-                  to_jsonb(($2::int[] || COALESCE((notes_json->'remindedOffsets')::int[], '{}')))
+                  to_jsonb(($2::int[] || COALESCE(
+                    ARRAY(SELECT jsonb_array_elements_text(notes_json->'remindedOffsets'))::int[],
+                    '{}'
+                  )))
                 ),
                 status = CASE WHEN status = 'UPCOMING' THEN 'REMINDING' ELSE status END,
                 updated_at = NOW()

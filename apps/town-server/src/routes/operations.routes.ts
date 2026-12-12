@@ -518,41 +518,56 @@ export function registerOperationsRoutes(
 
   app.post('/api/tasks/:id/screen-handoff-done', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const tRes = await ctx.pool.query<{ task_id: string; assigned_agent_id: string | null }>(
-      `UPDATE tasks
-       SET status = 'QUEUED', priority = 100
-       WHERE task_id = $1 AND status = 'SUSPENDED_HUMAN_ASSIST'
-       RETURNING task_id, assigned_agent_id`,
-      [id],
-    );
-    if (tRes.rowCount === 0) {
+    /*
+     * All four writes in one transaction.
+     *
+     * Measured before this change: the task moved to QUEUED, the approval closed, the agent
+     * released and the dispatch enqueued as four independent statements. A failure after the
+     * first left the task QUEUED with the approval already closed and no dispatch queued —
+     * the owner would see "handoff done" on a task nothing was ever going to run. The route
+     * at line 358 of this file already wraps its writes; this one now matches it.
+     */
+    const outcome = await withTransaction(ctx.pool, async (client) => {
+      const tRes = await client.query<{ task_id: string; assigned_agent_id: string | null }>(
+        `UPDATE tasks
+         SET status = 'QUEUED', priority = 100
+         WHERE task_id = $1 AND status = 'SUSPENDED_HUMAN_ASSIST'
+         RETURNING task_id, assigned_agent_id`,
+        [id],
+      );
+      if (tRes.rowCount === 0) return { found: false as const };
+
+      await client.query(
+        `UPDATE approval_requests
+         SET status = 'APPROVED', decided_by = $2, decided_at = NOW()
+         WHERE task_id = $1 AND risk_category = 'HUMAN_SCREEN_ASSIST' AND status = 'PENDING'`,
+        [id, request.townUser?.username ?? 'OWNER'],
+      );
+
+      const agentId = tRes.rows[0]!.assigned_agent_id;
+      if (agentId) {
+        await client.query(
+          `UPDATE agents
+           SET lifecycle_state = 'DISPATCHED', wait_priority = 100, queued_since = NOW()
+           WHERE agent_id = $1 AND lifecycle_state = 'SUSPENDED_HUMAN_ASSIST'`,
+          [agentId],
+        );
+        // Queued on the same client, so a rollback takes the event with it.
+        await ctx.eventQueue.enqueueEvent(client as never, {
+          eventType: 'TASK_DISPATCH',
+          targetAgentId: agentId,
+          urgent: true,
+          priority: 100,
+          payload: { taskId: id, resumedFromHumanScreenAssist: true },
+        });
+      }
+      return { found: true as const, agentId };
+    });
+
+    if (!outcome.found) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'Suspended human-assist task not found' });
     }
-    await ctx.pool.query(
-      `UPDATE approval_requests
-       SET status = 'APPROVED', decided_by = $2, decided_at = NOW()
-       WHERE task_id = $1 AND risk_category = 'HUMAN_SCREEN_ASSIST' AND status = 'PENDING'`,
-      [id, request.townUser?.username ?? 'OWNER'],
-    );
-
-    const agentId = tRes.rows[0]!.assigned_agent_id;
-    if (agentId) {
-      await ctx.pool.query(
-        `UPDATE agents
-         SET lifecycle_state = 'DISPATCHED', wait_priority = 100, queued_since = NOW()
-         WHERE agent_id = $1 AND lifecycle_state = 'SUSPENDED_HUMAN_ASSIST'`,
-        [agentId],
-      );
-      await ctx.eventQueue.enqueueEvent(ctx.pool, {
-        eventType: 'TASK_DISPATCH',
-        targetAgentId: agentId,
-        urgent: true,
-        priority: 100,
-        payload: { taskId: id, resumedFromHumanScreenAssist: true },
-      });
-    }
-
-    return { ok: true, taskId: id, resumedAgentId: agentId };
+    return { ok: true, taskId: id, resumedAgentId: outcome.agentId };
   });
 
   // Schedules

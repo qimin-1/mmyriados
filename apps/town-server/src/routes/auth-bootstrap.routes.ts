@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { createSessionToken, hashPassword, hashToken, verifyPassword } from '@ai-town/vault-security';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { withTransaction } from '@ai-town/kernel-core';
 import { SESSION_COOKIE_NAME, WS_TICKET_PREFIX } from '../auth-hook.js';
 import type { TownServerContext } from '../context.js';
 import { SESSION_TTL_DAYS, sessionCookieSecure } from '../services/cookie-policy.js';
@@ -26,6 +27,9 @@ const execFileAsync = promisify(execFile);
  * limiter is the single place that spends the budget.
  */
 const loginLimiter = new IpFailureRateLimiter();
+
+/** Concurrent live sessions kept per user; older ones are expired on the next login. */
+const KEEP_SESSIONS_PER_USER = 5;
 
 const CredentialsSchema = z.object({
   username: z.string().trim().min(1).max(64),
@@ -101,30 +105,43 @@ export function registerAuthBootstrapRoutes(
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
 
-    const existing = await ctx.pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users');
-    if (Number(existing.rows[0]?.count ?? '0') > 0) {
+    /*
+     * The first-run guard is an INSERT ... WHERE NOT EXISTS, not a COUNT then INSERT.
+     *
+     * Two setup calls arriving together both passed the COUNT (only `username` is unique, so
+     * two different names both succeeded) and the town ended up with two OWNER accounts. This
+     * is the account-creation path, so it has to be one atomic statement. The session row is
+     * created on the same client inside one transaction for the same reason.
+     */
+    const passwordHash = hashPassword(parsed.data.password);
+    const { token, tokenHash } = createSessionToken();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86_400_000);
+
+    const created = await withTransaction(ctx.pool, async (client) => {
+      const userRes = await client.query<{ user_id: string; username: string; role: string }>(
+        `INSERT INTO users (username, password_hash, role)
+         SELECT $1, $2, 'OWNER'
+          WHERE NOT EXISTS (SELECT 1 FROM users)
+         RETURNING user_id, username, role`,
+        [parsed.data.username, passwordHash],
+      );
+      const user = userRes.rows[0];
+      if (!user) return null;
+      await client.query(
+        `INSERT INTO auth_sessions (user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3)`,
+        [user.user_id, tokenHash, expiresAt],
+      );
+      return user;
+    });
+
+    if (!created) {
       return reply.code(409).send({
         error: 'SETUP_ALREADY_COMPLETED',
         message: 'Owner account already exists',
       });
     }
-
-    const passwordHash = hashPassword(parsed.data.password);
-    const userRes = await ctx.pool.query<{ user_id: string; username: string; role: string }>(
-      `INSERT INTO users (username, password_hash, role)
-       VALUES ($1, $2, 'OWNER')
-       RETURNING user_id, username, role`,
-      [parsed.data.username, passwordHash],
-    );
-    const user = userRes.rows[0]!;
-
-    const { token, tokenHash } = createSessionToken();
-    const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86_400_000);
-    await ctx.pool.query(
-      `INSERT INTO auth_sessions (user_id, token_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [user.user_id, tokenHash, expiresAt],
-    );
+    const user = created;
 
     reply.setCookie(SESSION_COOKIE_NAME, token, {
       httpOnly: true,
@@ -186,6 +203,30 @@ export function registerAuthBootstrapRoutes(
        VALUES ($1, $2, $3)`,
       [user.user_id, tokenHash, expiresAt],
     );
+    /*
+     * Retire this user's older sessions.
+     *
+     * Measured live: 211 valid OWNER sessions, 154 of them for `operator` — every login added
+     * a 7-day credential that can restore the database or rotate every API key, and none was
+     * ever retired. A few concurrent sessions are normal (tabs, phone, second browser), so the
+     * newest `KEEP_SESSIONS_PER_USER` stay live; the rest are expired, not deleted, so the
+     * session list still shows them as history.
+     */
+    await ctx.pool
+      .query(
+        `UPDATE auth_sessions SET revoked_at = NOW()
+          WHERE user_id = $1
+            AND revoked_at IS NULL
+            AND expires_at > NOW()
+            AND session_id NOT IN (
+              SELECT session_id FROM auth_sessions
+               WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+               ORDER BY created_at DESC
+               LIMIT $2
+            )`,
+        [user.user_id, KEEP_SESSIONS_PER_USER],
+      )
+      .catch(() => undefined);
 
     reply.setCookie(SESSION_COOKIE_NAME, token, {
       httpOnly: true,
