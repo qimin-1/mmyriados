@@ -18,6 +18,7 @@ import type {
 } from '../types/town';
 import type { WeatherReport } from '../world/worldTypes';
 import { requestJson } from './request';
+import { reusePartialBatch } from './batch-partial';
 import { promptApi } from './prompt-api';
 import { vaultApi } from './vault-api';
 
@@ -370,10 +371,12 @@ export const townApi = {
   ) =>
     requestJson<{
       results: Array<{ modelName: string; modelId: string; ok: boolean; error?: string }>;
+      created?: number;
+      failed?: number;
     }>('/api/models/batch', {
       method: 'POST',
       body: JSON.stringify({ endpointId, models }),
-    }),
+    }).catch((err: unknown) => reusePartialBatch(err)),
   deleteEndpoint: (endpointId: string) =>
     requestJson<{ ok: boolean }>(`/api/endpoints/${encodeURIComponent(endpointId)}`, { method: 'DELETE' }),
   cloneEndpoint: (sourceId: string, body: { endpointId: string; displayName: string }) =>
@@ -415,7 +418,13 @@ export const townApi = {
       body: JSON.stringify(body),
     }),
   probeModel: (modelId: string) =>
-    requestJson<{ ok: boolean; latencyMs?: number; tokensPerSec?: number; supportsTools?: boolean }>(
+    requestJson<{
+    ok: boolean;
+    latencyMs?: number;
+    tokensPerSec?: number;
+    /** The server field is `supportsToolCalling`; the old name never arrived. */
+    supportsToolCalling?: boolean;
+  }>(
       `/api/models/${encodeURIComponent(modelId)}/probe`,
       { method: 'POST' },
     ),
@@ -654,10 +663,11 @@ export const townApi = {
       body: JSON.stringify({ nodeId }),
     }),
   cascadeSwitchNexus: (nodeId: string, patch?: Record<string, unknown>) =>
-    requestJson<{ ok: boolean; verifiedCount?: number }>('/api/nexus/cascade-switch', {
-      method: 'POST',
-      body: JSON.stringify({ nodeId, patch }),
-    }),
+    // `CascadeSyncResult` carries `syncedNodeIds` / `allVerified`; there is no `verifiedCount`.
+    requestJson<{ ok: boolean; syncedNodeIds?: string[]; allVerified?: boolean }>(
+      '/api/nexus/cascade-switch',
+      { method: 'POST', body: JSON.stringify({ nodeId, patch }) },
+    ),
 
   getTelemetryOverview: async () => {
     const raw = await requestJson<Record<string, unknown>>('/api/telemetry/overview');

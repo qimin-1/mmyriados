@@ -100,9 +100,20 @@ export class TownWsClient {
         }
       };
 
-      socket.onclose = () => {
+      socket.onclose = (event: CloseEvent) => {
         this.opts.onStatusChange?.(false);
         this.clearHeartbeat();
+        /*
+         * 4001 is the server's "your credential is not valid" (see the handshake in
+         * `town-hub.ts`). Reconnecting on it loops forever with a dead session — measured:
+         * a revoked session produced an endless `ERR_CONNECTION_REFUSED` retry cycle.
+         * The REST hook already sends the user to the login screen; this just stops the
+         * pointless reconnect.
+         */
+        if (event.code === 4001) {
+          this.closedManually = true;
+          return;
+        }
         if (!this.closedManually) {
           this.scheduleReconnect();
         }

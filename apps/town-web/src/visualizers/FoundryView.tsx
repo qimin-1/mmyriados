@@ -20,7 +20,8 @@ interface FoundryTask {
   readonly title: string;
   readonly status: string;
   readonly progress?: number;
-  readonly zone_id?: string;
+  /** `/api/tasks` rows carry `target_zone_id`; `zone_id` never arrives. */
+  readonly target_zone_id?: string;
 }
 
 /** Statuses a foundry task moves through, in the order the five steps run. */
@@ -74,7 +75,10 @@ export function FoundryView() {
       const { tasks: rows } = await townApi.getTasks();
       setTasks(
         (rows as unknown as readonly FoundryTask[]).filter(
-          (t) => (t.zone_id ?? '').includes('foundry') || /Foundry|造区|导仓/i.test(t.title),
+          // `/api/tasks` rows carry `target_zone_id`, not `zone_id`; the old name was always
+          // empty, so this filter only ever matched on the title regex.
+          (t) =>
+            (t.target_zone_id ?? '').includes('foundry') || /Foundry|造区|导仓/i.test(t.title),
         ),
       );
     } catch {

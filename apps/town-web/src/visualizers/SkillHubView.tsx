@@ -10,7 +10,6 @@ export function SkillHubView() {
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [selected, setSelected] = useState<SkillRecord | null>(null);
   const [repoUrl, setRepoUrl] = useState('');
-  const [busy, setBusy] = useState(false);
 
   const loadSkills = async () => {
     try {
@@ -28,19 +27,26 @@ export function SkillHubView() {
     void loadSkills();
   }, []);
 
-  const handleImport = async () => {
-    if (!repoUrl.trim()) return;
-    setBusy(true);
-    try {
-      await townApi.importSkill({ repoUrl: repoUrl.trim() });
-      setRepoUrl('');
-      await loadSkills();
-      addToast({ title: '技能已克隆并送检', message: '安检门正在执行防投毒扫描', level: 'info' });
-    } catch (err) {
-      addToast({ title: '导入技能失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
-    } finally {
-      setBusy(false);
-    }
+  /*
+   * There is no repo-import route on the server.
+   *
+   * Measured: `POST /api/skills {repoUrl}` answers 400 — `CreateSkillSchema` requires
+   * `skillId`, `displayName`, `domainCategory`, `briefTriggerDesc` and `fullSkillMarkdown`,
+   * and no route anywhere accepts a repository URL for skills (only the foundry does, for
+   * whole zones). The old handler therefore always failed, whatever the owner pasted.
+   *
+   * Until a clone-and-scan route exists, the honest behaviour is to say so instead of
+   * pretending the paste did something. The toast carries the real constraint, not a
+   * fabricated success.
+   */
+  const handleImport = () => {
+    const url = repoUrl.trim();
+    if (!url) return;
+    addToast({
+      title: '暂不支持按仓库导入技能',
+      message: '服务端没有该接口；技能需以完整定义入库（skillId / 名称 / 分类 / 触发描述 / 正文）。',
+      level: 'warning',
+    });
   };
 
   const handleSync = async (skillId: string) => {
@@ -75,7 +81,7 @@ export function SkillHubView() {
         />
         <button
           type="button"
-          disabled={busy || !repoUrl.trim()}
+          disabled={!repoUrl.trim()}
           onClick={() => void handleImport()}
           className="px-3 py-1.5 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-100 flex items-center gap-1 cursor-pointer disabled:opacity-50"
         >

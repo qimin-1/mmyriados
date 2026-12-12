@@ -25,6 +25,15 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+
+/** `depot://sha256:<hash>/<file>` as a URL the depot route can serve; null when unrecognised. */
+function depotHref(uri: string, name: string): string {
+  const match = /^depot:\/\/sha256:([0-9a-f]{64})(?:\/(.*))?$/i.exec(uri);
+  if (!match) return '#';
+  const file = match[2] && match[2].length > 0 ? match[2] : name;
+  return `/api/depot/file/${match[1]!}/${encodeURIComponent(file)}`;
+}
+
 export function DepotDossierView() {
   const addToast = useTownStore((s) => s.addToast);
   const [artifacts, setArtifacts] = useState<DepotArtifact[]>([]);
@@ -120,7 +129,13 @@ export function DepotDossierView() {
                 </div>
               </div>
               <a
-                href={`/api/depot/file/${encodeURIComponent(artifact.uri)}`}
+                /*
+                 * `artifact_uri` is `depot://sha256:<hash>/<file>`; the route resolves its
+                 * wildcard under `data/depot` and keys the row by the first segment, so the
+                 * scheme has to be stripped. Measured: the encoded full URI answered 404 on
+                 * every artifact, which made every download in this panel dead.
+                 */
+                href={depotHref(artifact.uri, artifact.fileName)}
                 download={artifact.fileName}
                 className="shrink-0 px-2.5 py-1.5 rounded-xl bg-sky-500/20 border border-sky-400/40 text-sky-100 flex items-center gap-1"
               >

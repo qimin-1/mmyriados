@@ -57,9 +57,17 @@ export function registerZonesFoundryRoutes(
 
     const zones = zonesRes.rows.map((row) => {
       const zoneId = String(row['zone_id']);
+      /*
+       * `active_slots` is the name the console reads — the socket projection in
+       * `world.routes.ts` emits it, but the REST path never did, so the building panel's
+       * "槽位 N/M" always read 0. Both names are emitted: the console's existing read starts
+       * working, and `active_action_leases` keeps its current consumers.
+       */
+      const leases = leaseCounts.get(zoneId) ?? 0;
       return {
         ...row,
-        active_action_leases: leaseCounts.get(zoneId) ?? 0,
+        active_slots: leases,
+        active_action_leases: leases,
         process_awake: awakeMap.has(zoneId),
       };
     });

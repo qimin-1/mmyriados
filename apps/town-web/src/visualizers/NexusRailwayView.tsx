@@ -68,7 +68,12 @@ export function NexusRailwayView() {
       await loadGraph();
       addToast({
         title: '全链换轨验活完成',
-        message: `已同步校验 ${res.verifiedCount ?? blastIds.size} 个下游因果节点`,
+        /*
+         * `verifiedCount` is not a field of `CascadeSyncResult` — the server sends
+         * `{rootNodeId, syncedNodeIds, skippedNodeIds, verifications, allVerified}`. Reading a
+         * field that never arrives left the toast to its fallback on every cascade.
+         */
+        message: `已同步校验 ${res.syncedNodeIds?.length ?? blastIds.size} 个下游因果节点`,
         level: 'info',
       });
     } catch (err) {

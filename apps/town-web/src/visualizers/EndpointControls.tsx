@@ -44,11 +44,15 @@ export function EndpointControls({ endpoint, onChanged }: EndpointControlsProps)
 
   // Tick only while a cooldown is running: a timer for every card forever is
   // pure waste in a panel that can hold a dozen endpoints.
+  // A derived boolean used as the dependency, rather than the expression itself: React
+  // compares by reference for objects but by value for primitives, and an inline expression
+  // in the array is a fresh value each render.
+  const cooling = remaining > 0;
   useEffect(() => {
-    if (remaining <= 0) return;
+    if (!cooling) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [remaining > 0]);
+  }, [cooling]);
 
   const isExpired = useMemo(
     () => Boolean(endpoint.cooldown_until) && remaining === 0,

@@ -255,16 +255,39 @@ class EdgeUploaderService : Service() {
                     "EDGE_CMD_REQ" -> {
                         val requestId = frame.optString("requestId")
                         val command = frame.optString("command")
-                        if (command == "drain") scope.launch { drainOnce() }
+                        /*
+                         * The reply type is `EDGE_CMD_RES`, not `EDGE_CMD_ACK`.
+                         *
+                         * The server's `EdgeFrameSchema` accepts only `EDGE_CMD_RES` with
+                         * `{requestId, ok, output|error}`; an `EDGE_CMD_ACK` failed
+                         * `safeParse` and came back as `EDGE_ERROR/INVALID_FRAME`, so
+                         * `POST /api/edge/devices/:id/command` could report "sent" and the
+                         * console never learned the outcome.
+                         */
                         if (requestId.isNotBlank()) {
-                            webSocket.send(
-                                JSONObject()
-                                    .put("type", "EDGE_CMD_ACK")
-                                    .put("deviceId", deviceId)
+                            scope.launch {
+                                var ok = true
+                                var errorText: String? = null
+                                var output: String? = null
+                                if (command == "drain") {
+                                    ok = runCatching { drainOnce() }.onFailure { failure ->
+                                        errorText = failure.message ?: failure.javaClass.simpleName
+                                    }.isSuccess
+                                    output = if (ok) "drained" else null
+                                } else {
+                                    // A command this build does not implement is a refusal,
+                                    // not a silent success.
+                                    ok = false
+                                    errorText = "unsupported command: " + command
+                                }
+                                val reply = JSONObject()
+                                    .put("type", "EDGE_CMD_RES")
                                     .put("requestId", requestId)
-                                    .put("command", command)
-                                    .toString(),
-                            )
+                                    .put("ok", ok)
+                                if (output != null) reply.put("output", output)
+                                if (errorText != null) reply.put("error", errorText)
+                                runCatching { webSocket.send(reply.toString()) }
+                            }
                         }
                     }
                 }

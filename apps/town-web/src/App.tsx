@@ -7,6 +7,7 @@ import { RichFrameTray } from './hud/RichFrameTray';
 import { ZoneEnvRebuildBar } from './hud/ZoneEnvRebuildBar';
 import { AgentChatModal } from './inspector/AgentChatModal';
 import { TownCanvas3D } from './scene3d/TownCanvas3D';
+import { installUnauthorizedRedirect } from './store/auth-redirect';
 import { useTownStore } from './store/townStore';
 import { useVaultIntake } from './store/vaultIntakeStore';
 import { useRichFrames } from './store/rich-frames';
@@ -27,6 +28,8 @@ export function App() {
   const clearVaultIntake = useVaultIntake((s) => s.clear);
 
   useEffect(() => {
+    // A 401 from any call drops the console back to the login screen (see the module).
+    installUnauthorizedRedirect();
     void hydrateInitialState();
   }, [hydrateInitialState]);
 

@@ -347,8 +347,9 @@ function SettingsPanel() {
   };
 
   const handleExportBackup = async () => {
-    if (passphrase.trim().length < 6) {
-      addToast({ title: '请填写搬家口令', message: '至少 6 位，用于重封装 vault.enc', level: 'warning' });
+    // The route requires 8; a 6-character passphrase passed here and was refused by the server.
+    if (passphrase.trim().length < 8) {
+      addToast({ title: '请填写搬家口令', message: '至少 8 位，用于重封装 vault.enc', level: 'warning' });
       return;
     }
     try {
@@ -520,7 +521,7 @@ function SettingsPanel() {
               <div key={ap.approval_id} className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-950/70 border border-slate-800">
                 <div>
                   <span className="font-mono text-amber-300 mr-2">[{ap.risk_category}]</span>
-                  <span className="text-slate-200">{ap.summary_text}</span>
+                  <span className="text-slate-200">{ap.action_summary}</span>
                 </div>
                 {ap.status === 'PENDING' ? (
                   <div className="flex gap-1.5 shrink-0">

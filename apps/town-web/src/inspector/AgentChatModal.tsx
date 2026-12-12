@@ -214,7 +214,8 @@ export function AgentChatModal() {
     if (autoFollowRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [agentId, bucket?.loading, bucket?.messages.length, bucket?.streamingText]);
+    // `message_seq` too: a retry replaces the row with the same count but a new id.
+  }, [agentId, bucket?.loading, bucket?.messages.length, bucket?.messages.at(-1)?.message_seq, bucket?.streamingText]);
 
   // Load prompt template on prompt tab
   useEffect(() => {

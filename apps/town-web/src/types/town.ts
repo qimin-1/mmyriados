@@ -335,7 +335,13 @@ export interface ApprovalRecord {
   task_id?: string | null;
   agent_id: string;
   risk_category: string;
-  summary_text: string;
+  /**
+   * The column is `action_summary`; `approval_requests` has no `summary_text`.
+   *
+   * `SELECT *` returns `action_summary`, so the console rendered `undefined` for every
+   * pending approval. The Android client already maps the right name.
+   */
+  action_summary: string;
   status: 'PENDING' | 'APPROVED' | 'REJECTED';
   created_at: string;
 }
