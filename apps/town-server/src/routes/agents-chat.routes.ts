@@ -619,7 +619,9 @@ export function registerAgentsChatRoutes(
         payload: {
           messageSeq: Number(userMessage['message_seq']),
           taskId: targetTaskId,
-          directiveText: scrubbedInput,
+          // The block rides in the event too: a DIRECTIVE to an idle agent builds its task from
+          // this payload alone, and the attachments were otherwise never mentioned (measured).
+          directiveText: scrubbedInput + attachmentBlock,
         },
       });
 
