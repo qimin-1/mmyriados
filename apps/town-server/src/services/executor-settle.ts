@@ -18,6 +18,8 @@ import {
   upsertCheckpoint,
 } from './task-executor-repo.js';
 import { recordWorkerNote } from './memory-routing-store.js';
+import { upsertWorkerDossier } from './worker-dossier.js';
+import { summaryReportsBlocked } from './reviewer-runner.js';
 import { shouldExtractFacts, workerNoteFrom } from './memory-routing.js';
 import {
   conversationExcerpt,
@@ -38,6 +40,17 @@ export interface SettleInput {
   readonly tokensUsed: number;
   /** Wall-clock time the loop held the agent, for the activation row. */
   readonly durationMs?: number;
+  /*
+   * Three-way token split, when the loop measured it.
+   *
+   * Absent means "not measured" and the row falls back to the total in `prompt_tokens`,
+   * which is what every path did before. Present means the real numbers.
+   */
+  readonly tokenSplit?: {
+    readonly promptTokens: number;
+    readonly thinkingTokens: number;
+    readonly outputTokens: number;
+  };
   readonly scrubber: { scrub(input: string): string };
   readonly factExtractor: {
     extractAndApply(input: {
@@ -87,12 +100,25 @@ export async function settleTaskStep(input: SettleInput): Promise<void> {
     {
       agentRole: input.agentRole,
       zoneId: input.zoneId,
-      metrics: {
-        durationMs: input.durationMs ?? 0,
-        promptTokens: Math.max(0, Math.round(input.tokensUsed)),
-        thinkingTokens: 0,
-        outputTokens: 0,
-      },
+      /*
+       * The real split when the loop measured one; the total as a fallback otherwise.
+       *
+       * Putting the run's whole total into `prompt_tokens` reads as "the model generated
+       * nothing", which is worse than the honest fallback of one number and two zeros.
+       */
+      metrics: input.tokenSplit
+        ? {
+            durationMs: input.durationMs ?? 0,
+            promptTokens: input.tokenSplit.promptTokens,
+            thinkingTokens: input.tokenSplit.thinkingTokens,
+            outputTokens: input.tokenSplit.outputTokens,
+          }
+        : {
+            durationMs: input.durationMs ?? 0,
+            promptTokens: Math.max(0, Math.round(input.tokensUsed)),
+            thinkingTokens: 0,
+            outputTokens: 0,
+          },
     },
   );
 
@@ -114,19 +140,46 @@ export async function settleTaskStep(input: SettleInput): Promise<void> {
         input.reportDegraded(err instanceof Error ? err.message.slice(0, 160) : 'error');
         return undefined;
       });
-  }
-  await recordWorkerNote(
-    input.pool,
-    namespace,
+  } else {
+    /*
+     * A worker keeps a notebook, not a fact sheet.
+     *
+     * The `else` was missing, so a management settlement wrote both a fact batch and a worker
+     * note — two records of one event. The note belongs to the roles that have nothing else.
+     */
+    await recordWorkerNote(
+      input.pool,
+      namespace,
     workerNoteFrom(input.taskTitle, input.replyText),
-    input.taskId,
-    input.agentId,
-  ).catch((err: unknown) => {
-    input.reportDegraded(
-      'worker note failed: ' + (err instanceof Error ? err.message.slice(0, 120) : 'error'),
-    );
-    return undefined;
-  });
+      input.taskId,
+      input.agentId,
+    ).catch((err: unknown) => {
+      input.reportDegraded(
+        'worker note failed: ' + (err instanceof Error ? err.message.slice(0, 120) : 'error'),
+      );
+      return undefined;
+    });
+
+    /*
+     * The worker's own volume in the archive tree.
+     *
+     * `archive_dossier_nodes` had 18 rows from 9 December: no settlement path ever wrote a
+     * worker's third-level specialty volume, so the archive could not answer "what does this
+     * worker do" at all. `memories` holds the content; this is the entry that makes the worker
+     * findable.
+     */
+    await upsertWorkerDossier(input.pool, {
+      agentId: input.agentId,
+      zoneId: input.zoneId,
+      taskTitle: input.taskTitle,
+      replyText: input.replyText,
+    }).catch((err: unknown) => {
+      input.reportDegraded(
+        'worker dossier failed: ' + (err instanceof Error ? err.message.slice(0, 120) : 'error'),
+      );
+      return undefined;
+    });
+  }
 
   // Core memory edits made during the loop were staged, never applied, so slot 1
   // stayed byte-identical and the prefix cache survived the whole task. Flush
@@ -140,6 +193,41 @@ export async function settleTaskStep(input: SettleInput): Promise<void> {
       );
       return undefined;
     });
+
+  /*
+   * A task with no reviewer used to self-close unconditionally.
+   *
+   * Measured: task `1f77d471` answered "当前任务目标为空 '{}'…无法安全执行；我未进行任何操作。"
+   * and was marked COMPLETED 11ms later, because `reviewerAgentId` was null and this branch
+   * called `completeTask`. A worker saying it could not do the work is not a completion —
+   * with no reviewer to overrule it, its own report is the only evidence there is.
+   */
+  if (!input.reviewerAgentId && summaryReportsBlocked(`summary=${input.replyText}`)) {
+    await markAgentVerifyPending(input.pool, input.agentId);
+    await input.pool.query(
+      `UPDATE tasks
+          SET status = 'QUEUED',
+              rework_count = rework_count + 1,
+              objective_spec = COALESCE(objective_spec, '{}'::jsonb)
+                               || jsonb_build_object('lastBlockedReport', $2::text)
+        WHERE task_id = $1`,
+      [input.taskId, input.replyText.slice(0, 500)],
+    );
+    await input.eventQueue.enqueueEvent(input.pool, {
+      eventType: 'USER_DIRECTIVE',
+      targetAgentId: 'mayor',
+      priority: 90,
+      payload: {
+        taskId: input.taskId,
+        kind: 'UNREVIEWED_BLOCKED',
+        note: '任务无质检员但工人报告无法完成，已退回重做并上报镇长',
+      },
+    });
+    input.reportDegraded(
+      'no reviewer and the worker reported a block; task returned for rework instead of completed',
+    );
+    return;
+  }
 
   // Route to a reviewer, or self-close when the task has none.
   if (input.reviewerAgentId) {

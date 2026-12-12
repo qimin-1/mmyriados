@@ -32,7 +32,22 @@ export async function inspectProbeTool(
   args: Record<string, unknown>,
   agent: { zoneId: string; taskId: string },
 ): Promise<InspectToolResult> {
-  const targetTaskId = String(args['taskId'] ?? agent.taskId);
+  /*
+   * A patrol has no task, and that is not an error.
+   *
+   * `agent.taskId` arrives as `''` for a wake, and `taskSnapshot` then asked PostgreSQL for
+   * `WHERE task_id = $1` with an empty string — `invalid input syntax for type uuid: ""`.
+   * The live mayor wake recorded this as `inspect_state_probe: failed` on every patrol.
+   */
+  const targetTaskId = String(args['taskId'] ?? agent.taskId ?? '').trim();
+  if (targetTaskId.length === 0) {
+    return {
+      content: '(no task in flight: this is a patrol, so there is no task state to inspect)',
+      orbType: 'INSPECTION',
+      // The tool worked and found nothing to report; "productive" is about changing the town.
+      productive: false,
+    };
+  }
   const workspaceRoot = path.resolve(deps.workspaceRoot);
   const workspace = path.resolve(workspaceRoot, agent.zoneId, 'tasks', targetTaskId);
 

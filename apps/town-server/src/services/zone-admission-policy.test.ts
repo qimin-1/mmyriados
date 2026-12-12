@@ -42,7 +42,7 @@ describe('readZoneProbeDeclarations', () => {
     expect(result.probes[0]).toMatchObject({ name: 'state_ok', kind: 'STATE' });
   });
 
-  it('prefers the root file over adapters/', async () => {
+  it('prefers the spec adapters/ file over the legacy root file', async () => {
     await writeAt(
       'zone-ext-b',
       'inspect.probes.json',
@@ -54,10 +54,11 @@ describe('readZoneProbeDeclarations', () => {
       JSON.stringify({ probes: [{ name: 'nested' }] }),
     );
     const result = await readZoneProbeDeclarations(root, 'zone-ext-b');
-    expect(result.probes.map((p) => p.name)).toEqual(['root']);
+    // Spec §6.1 layout wins; the root file is the legacy fallback, same rule as tools.map.json.
+    expect(result.probes.map((p) => p.name)).toEqual(['nested']);
   });
 
-  it('falls back to adapters/ when the root file is absent', async () => {
+  it('falls back to the root file when adapters/ is absent', async () => {
     await writeAt(
       'zone-ext-c',
       'adapters/inspect.probes.json',

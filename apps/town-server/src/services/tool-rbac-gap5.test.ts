@@ -170,9 +170,15 @@ describe('who may be assigned an ACTION task', () => {
     expect(check.ok).toBe(true);
   });
 
-  it('accepts the mayor, who executes direct orders', async () => {
+  it('refuses the mayor, who coordinates rather than occupying a slot', async () => {
+    // The first pass allowed this on the reasoning that the mayor executes direct orders. The
+    // exec order rejects it and the live table agrees: three tasks were assigned to `mayor`,
+    // and the historical 6e334974 / 0183d470 both ended FAILED_ESCALATED.
     const check = await requireLiveAssignee(poolFor({ archived_at: null, role: 'MAYOR' }), 'mayor');
-    expect(check.ok).toBe(true);
+    expect(check.ok).toBe(false);
+    if (check.ok) return;
+    expect(check.content).toContain('MAYOR');
+    expect(check.content).toContain('WORKER_NPC');
   });
 
   it('refuses the sentinel, which is what the live table showed', async () => {

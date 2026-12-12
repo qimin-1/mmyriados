@@ -210,6 +210,13 @@ export function PerceptionRadarView() {
      * the wrong place to act.
      */
     const zoneKey = effectiveRelayZone;
+    /*
+     * The tap goes with the task it is meant for.
+     *
+     * Without it the route has to guess which parked task the owner touched, and the handoff
+     * button cannot work at all — `completeHandoff(null)` throws by design.
+     */
+    const handoff = await townApi.getScreenHandoff(zoneKey).catch(() => ({ handoff: null }));
     try {
       /*
        * The formal tap route, not a chat message to `sentinel`.
@@ -219,7 +226,11 @@ export function PerceptionRadarView() {
        * actually parked in `SUSPENDED_HUMAN_ASSIST` for the zone, records the coordinates
        * on it and dispatches its executor.
        */
-      await townApi.postScreenTap(zoneKey, { x: xPercent, y: yPercent });
+      await townApi.postScreenTap(zoneKey, {
+        x: xPercent,
+        y: yPercent,
+        ...(handoff.handoff ? { taskId: handoff.handoff.taskId } : {}),
+      });
       addToast({
         title: '已回传点击',
         message: `(${String(xPercent)}%, ${String(yPercent)}%)`,

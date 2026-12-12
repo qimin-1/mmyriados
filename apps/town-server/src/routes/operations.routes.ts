@@ -482,6 +482,32 @@ export function registerOperationsRoutes(
     return { zoneId, ...result };
   });
 
+  /**
+   * The task currently waiting for a person in this zone, or null.
+   *
+   * The relay panel needs the task id to *do* anything with the tap — it used to send bare
+   * coordinates and guess, and the handoff button called `completeHandoff(null)` which throws.
+   * Reading it from the server is the only source that cannot drift.
+   */
+  app.get('/api/screen/:zoneId/handoff', async (request) => {
+    const { zoneId } = request.params as { zoneId: string };
+    const res = await ctx.pool.query<{
+      task_id: string;
+      assigned_agent_id: string | null;
+      title: string;
+    }>(
+      `SELECT task_id, assigned_agent_id, title FROM tasks
+        WHERE target_zone_id = $1 AND status = 'SUSPENDED_HUMAN_ASSIST'
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      [zoneId],
+    );
+    const row = res.rows[0];
+    return row
+      ? { handoff: { taskId: row.task_id, agentId: row.assigned_agent_id, title: row.title } }
+      : { handoff: null };
+  });
+
   app.get('/api/screen/:zoneId/latest', async (request) => {
     const { zoneId } = request.params as { zoneId: string };
     const frame = readFrame(zoneId);

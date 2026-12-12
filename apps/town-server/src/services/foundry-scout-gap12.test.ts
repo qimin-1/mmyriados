@@ -76,22 +76,24 @@ describe('scouting a wish', () => {
     expect(result.candidates[0]!.fullName).toBe('someone/bank-reader');
   });
 
-  it('asks the owner before wrapping copyleft code', async () => {
+  it('falls back to self-build when the only match is copyleft', async () => {
+    // A wish has not chosen a repository, so an unusable top match must not abort the build:
+    // the foundry implements the capability instead, and says which candidate it excluded.
     const { impl } = fakeFetch([
       { ...REPO, license: { spdx_id: 'AGPL-3.0', name: 'AGPL' } },
     ]);
 
     const result = await scoutForWish({ wishText: 'parse bank statements', fetchImpl: impl });
 
-    expect(result.recommendation).toBe('needs-owner-approval');
+    expect(result.recommendation).toBe('self-build');
     expect(result.reason).toContain('AGPL');
   });
 
-  it('asks the owner when the licence is not recognised', async () => {
+  it('falls back to self-build when no candidate declares a licence', async () => {
     const { impl } = fakeFetch([{ ...REPO, license: null }]);
     const result = await scoutForWish({ wishText: 'parse bank statements', fetchImpl: impl });
-    expect(result.recommendation).toBe('needs-owner-approval');
-    expect(result.reason).toContain('no recognised licence');
+    expect(result.recommendation).toBe('self-build');
+    expect(result.reason).toContain('no licence');
   });
 
   it('skips forks, whose stars measure the original', async () => {

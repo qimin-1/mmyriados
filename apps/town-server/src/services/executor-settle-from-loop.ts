@@ -19,6 +19,8 @@ export interface SettleFromLoopInput {
   readonly tokensUsed: number;
   /** Wall-clock time the loop held the agent, for the activation row. */
   readonly durationMs?: number;
+  /** The loop's measured three-way token split. */
+  readonly tokenSplit?: { promptTokens: number; thinkingTokens: number; outputTokens: number };
   readonly scrubber: { scrub(value: string): string };
   readonly factExtractor: {
     extractAndApply(input: {
@@ -59,6 +61,7 @@ export async function settleFromLoop(input: SettleFromLoopInput): Promise<void> 
     replyText: input.replyText,
     tokensUsed: input.tokensUsed,
     ...(typeof input.durationMs === 'number' ? { durationMs: input.durationMs } : {}),
+    ...(input.tokenSplit ? { tokenSplit: input.tokenSplit } : {}),
     scrubber,
     factExtractor,
     eventQueue,

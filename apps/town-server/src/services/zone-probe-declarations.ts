@@ -73,8 +73,10 @@ export async function readZoneProbeDeclarations(
 
   const zoneDir = path.join(dataDir, 'zones', zoneId);
   const candidates = [
-    path.join(zoneDir, 'inspect.probes.json'),
+    // Spec layout first. The root location stays as a fallback for packages built before
+    // this rule, the same way `tools.map.json` is handled.
     path.join(zoneDir, 'adapters', 'inspect.probes.json'),
+    path.join(zoneDir, 'inspect.probes.json'),
   ];
 
   for (const file of candidates) {
@@ -85,8 +87,20 @@ export async function readZoneProbeDeclarations(
       continue;
     }
     try {
-      const parsed = JSON.parse(raw) as { probes?: unknown };
-      const list = Array.isArray(parsed.probes) ? parsed.probes : [];
+      /*
+       * Two shapes are in use, and the reader must accept both.
+       *
+       * The authoring prompt says `{"probes": [...]}` and that is what it produces. The one
+       * package on disk — `zone-ext-g7-1796660911` — declares a bare top-level array, so the
+       * `parsed.probes` lookup found nothing and this zone reported zero probes while a
+       * perfectly good declaration sat in its `adapters/` directory.
+       */
+      const parsed = JSON.parse(raw) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray((parsed as { probes?: unknown }).probes)
+          ? ((parsed as { probes: unknown[] }).probes)
+          : [];
       return { probes: toProbes(list) };
     } catch (err) {
       return {

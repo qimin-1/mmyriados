@@ -33,7 +33,7 @@ import { runZoneProbes } from './zone-probe-runner.js';
  * these are the forms the workers actually emit, taken from the live checkpoints.
  */
 const BLOCKED_SIGNAL =
-  /(状态[:：]\s*BLOCKED|状态[:：]\s*FAILED|未能修复|未宣称修复|无法修复|未完成|不能完成|失败[:：]|未通过|NOT[- ]?FIXED|STILL[- ]?BROKEN|BLOCKED)/i;
+  /(状态[:：]\s*BLOCKED|状态[:：]\s*FAILED|未能修复|未宣称修复|无法修复|无法执行|无法安全执行|未进行任何操作|未做任何操作|缺少[^。\n]{0,20}无法|未完成|不能完成|无法完成|失败[:：]|未通过|NOT[- ]?FIXED|STILL[- ]?BROKEN|BLOCKED)/i;
 
 /** True when the summary says, in the worker's own words, that it did not finish. */
 export function summaryReportsBlocked(evidence: string): boolean {
@@ -320,29 +320,53 @@ export class ReviewerRunner {
      * holds what the worker chose to write, so a run that produced nothing at all and a
      * run that produced everything read the same.
      */
-    const artifacts = await this.deps.pool
-      .query<{ total: string; landed: string; names: string | null }>(
-        `SELECT COUNT(*)::text AS total,
-                COUNT(d.id)::text AS landed,
-                string_agg(a.artifact_key, ', ') AS names
+    /*
+     * Written against the columns that exist.
+     *
+     * The previous statement referenced `d.id`, `d.artifact_key` and `d.task_id` — none of
+     * which are on `depot_artifacts` — and called `jsonb_array_elements_text` on
+     * `tasks.output_artifacts`, which is `text[]`. Every run raised, and the bare
+     * `.catch(() => null)` reported that as "none declared", so the reviewer was told the
+     * task declared no artifacts no matter what it declared.
+     *
+     * `CROSS JOIN LATERAL unnest(...)` is deliberate: it produces no row for an empty array,
+     * so the counts are zero. `LEFT JOIN LATERAL … ON TRUE` produced one row and made
+     * `COUNT(*)` read 1 for a task that declared nothing.
+     */
+    let artifactReport: string;
+    try {
+      const artifacts = await this.deps.pool.query<{
+        total: string;
+        landed: string;
+        names: string | null;
+      }>(
+        `SELECT COUNT(a.val)::text AS total,
+                COUNT(d.artifact_uri)::text AS landed,
+                string_agg(a.val, ', ') AS names
            FROM tasks t
-           LEFT JOIN LATERAL jsonb_array_elements_text(
-                  COALESCE(t.output_artifacts, '[]'::jsonb)
-                ) AS a(artifact_key) ON TRUE
+           CROSS JOIN LATERAL unnest(COALESCE(t.output_artifacts, ARRAY[]::text[])) AS a(val)
            LEFT JOIN depot_artifacts d
-                  ON d.artifact_key = a.artifact_key AND d.task_id = t.task_id
+                  ON (d.artifact_uri = a.val OR d.file_name = a.val)
+                 AND (d.producer_task_id = t.task_id OR d.producer_task_id IS NULL)
           WHERE t.task_id = $1`,
         [task.task_id],
-      )
-      .catch(() => null);
-    const artifactRow = artifacts?.rows[0];
-    const declaredCount = Number(artifactRow?.total ?? 0);
-    const landedCount = Number(artifactRow?.landed ?? 0);
-    const artifactReport =
-      declaredCount === 0
-        ? 'artifacts: none declared'
-        : `artifacts: ${String(landedCount)}/${String(declaredCount)} landed` +
-          (artifactRow?.names ? ` (${artifactRow.names.slice(0, 200)})` : '');
+      );
+      const artifactRow = artifacts.rows[0];
+      const declaredCount = Number(artifactRow?.total ?? 0);
+      const landedCount = Number(artifactRow?.landed ?? 0);
+      artifactReport =
+        declaredCount === 0
+          ? 'artifacts: none declared'
+          : `artifacts: ${String(landedCount)}/${String(declaredCount)} landed` +
+            (artifactRow?.names ? ` (${artifactRow.names.slice(0, 200)})` : '');
+    } catch (err) {
+      // Named in the evidence, never swallowed: a broken query must not look like an empty
+      // task, which is exactly the confusion that hid this defect.
+      artifactReport =
+        'artifacts: query error (' +
+        (err instanceof Error ? err.message.slice(0, 120) : 'unknown') +
+        ')';
+    }
 
     const workspaceReport = this.deps.dataDir
       ? await this.describeWorkspace(task)
@@ -567,12 +591,20 @@ export class ReviewerRunner {
       `UPDATE tasks SET status = 'COMPLETED', completed_at = NOW() WHERE task_id = $1`,
       [taskId],
     );
-    await this.deps.pool.query(
-      `UPDATE agents SET lifecycle_state = 'IDLE', active_task_id = NULL,
-              pinned_zone_id = NULL, current_zone_id = home_zone_id
-        WHERE active_task_id = $1`,
+    /*
+     * Through `releaseAgent`, not a hand-written UPDATE.
+     *
+     * The inline version cleared the agent row but left its `zone_leases` row open and never
+     * enqueued `ZONE_SLOT_OPENED`, so the next waiter at that zone slept through a slot that
+     * was already free.
+     */
+    const holders = await this.deps.pool.query<{ assigned_agent_id: string | null }>(
+      `SELECT assigned_agent_id FROM tasks WHERE task_id = $1`,
       [taskId],
     );
+    for (const row of holders.rows) {
+      if (row.assigned_agent_id) await releaseAgent(this.deps.pool, row.assigned_agent_id);
+    }
     // A closure is a closure: if this task was H1, the next plan still starts now.
     if (this.deps.promoteHorizon) {
       await this.deps.promoteHorizon(taskId).catch(() => undefined);

@@ -53,12 +53,26 @@ export interface QualityChoice {
   reason: QualityReason;
 }
 
+/*
+ * Pixel ratio, expressed in device pixels, not in "how many pixels we can afford".
+ *
+ * A canvas buffer smaller than the CSS box times the device pixel ratio is upscaled by the
+ * compositor, and that is the blur on a phone. The old tiers capped this at 1.0 on the low tier,
+ * which on a 3× screen means rendering at a third of the resolution and stretching it — legible on
+ * a desktop, mush on a phone.
+ *
+ * So the cap is now the device's own ratio: render at native resolution, and if the device cannot
+ * keep up, the frame watchdog in `useAdaptiveResolution` turns the ratio down at runtime. That is
+ * the right trade: a device that copes gets a sharp picture, and one that does not gets a slightly
+ * softer one instead of a slideshow. Predicting the right value up front from a user-agent string
+ * is what produced the blur in the first place.
+ */
 const TIERS: Record<QualityTier, Quality> = {
   high: {
     tier: 'high',
     shadowMapSize: 4096,
     ao: true,
-    maxPixelRatio: 1.8,
+    maxPixelRatio: 2,
     clouds: true,
     particleScale: 1,
     treeDensity: 1,
@@ -68,7 +82,7 @@ const TIERS: Record<QualityTier, Quality> = {
     tier: 'medium',
     shadowMapSize: 2048,
     ao: false,
-    maxPixelRatio: 1.5,
+    maxPixelRatio: 2.5,
     clouds: true,
     particleScale: 0.6,
     treeDensity: 0.75,
@@ -80,7 +94,13 @@ const TIERS: Record<QualityTier, Quality> = {
     // better than a sharp one that flashes.
     shadowMapSize: 1024,
     ao: false,
-    maxPixelRatio: 1,
+    /*
+     * Still 2, not 1. A shadow map is soft anyway, but the framebuffer's resolution is what the
+     * whole picture is drawn at: at 1× on a 3× screen every roof edge and label is upscaled by the
+     * compositor. If this tier is too slow on a real device the watchdog lowers the ratio a step at
+     * a time until the frame budget holds.
+     */
+    maxPixelRatio: 2,
     clouds: true,
     particleScale: 0.35,
     treeDensity: 0.5,
@@ -176,4 +196,51 @@ export function chooseQuality(signals: DeviceSignals): QualityChoice {
 /** The choice for the device this code is running on. */
 export function detectQuality(): QualityChoice {
   return chooseQuality(readDeviceSignals());
+}
+
+/**
+ * The pixel ratios the watchdog may step through, best first.
+ *
+ * It starts at the device's native ratio — capped by the tier, so a 2× tablet and a 3× phone both
+ * start sharp — and steps down only when frames are actually late. The floor is deliberately above
+ * 1: dropping below native ratio is what the blur was, so the watchdog stops where the picture is
+ * still acceptable and would rather let the frame rate sag than smear the image.
+ */
+export function pixelRatioLadder(devicePixelRatio: number, cap: number): number[] {
+  const top = Math.min(devicePixelRatio, cap);
+  const steps: number[] = [];
+  for (let r = top; r >= 1.25; r -= 0.25) steps.push(+r.toFixed(2));
+  if (steps.length === 0) steps.push(1.25);
+  return steps;
+}
+
+export interface FrameHealth {
+  /** How many consecutive sampled windows were over budget. */
+  strikes: number;
+  /** The ratio currently in use. */
+  ratio: number;
+  /** Where it sits in the ladder; -1 when there is no room left to fall. */
+  step: number;
+}
+
+export const FRAME_BUDGET_MS = 33;
+
+/**
+ * Fold one sampled frame time into the watchdog's state.
+ *
+ * Two consecutive bad windows, not one: a single slow frame is a texture upload or a garbage
+ * collection, and stepping down on it would make the resolution flicker down during the first
+ * seconds of every load. A device that is genuinely over budget stays over budget.
+ */
+export function stepResolution(
+  health: FrameHealth,
+  frameMs: number,
+  ladder: number[],
+): FrameHealth {
+  const over = frameMs > FRAME_BUDGET_MS;
+  const strikes = over ? health.strikes + 1 : 0;
+  if (strikes < 2) return { ...health, strikes };
+  const next = health.step + 1;
+  if (next >= ladder.length) return { ...health, strikes: 0 };
+  return { strikes: 0, ratio: ladder[next]!, step: next };
 }

@@ -591,10 +591,12 @@ export function registerAgentsChatRoutes(
       }
 
       if (targetTaskId) {
+        // The block rides along: a correction sent with a screenshot used to reach the worker
+        // as bare text, with the file stored and never mentioned.
         const directiveEntry = JSON.stringify([
           {
             messageSeq: Number(userMessage['message_seq']),
-            text: scrubbedInput,
+            text: scrubbedInput + attachmentBlock,
             receivedAt: new Date().toISOString(),
           },
         ]);

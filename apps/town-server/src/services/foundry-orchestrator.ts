@@ -164,7 +164,16 @@ export class FoundryOrchestrator {
         if (scouted.recommendation === 'import' && scouted.candidates.length > 0) {
           // Handed to the author as prior art rather than cloned: the author decides how
           // much of it to reuse, and a shallow read keeps the round's deadline intact.
+          /*
+           * Only permissive candidates qualify.
+           *
+           * The scout continues past a copyleft rank 1 to a usable rank 2, and this slice
+           * used to carry all three regardless — which put GPL code in front of the author
+           * as reference material after the very check that was meant to keep it out. A
+           * non-permissive candidate is named in the scout reason instead, never quoted.
+           */
           priorArt = scouted.candidates
+            .filter((c) => c.licenseClass === 'permissive')
             .slice(0, 3)
             .map(
               (c) =>

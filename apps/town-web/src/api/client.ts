@@ -260,6 +260,12 @@ export const townApi = {
    * Answers 409 when nothing is parked in that zone: there is no task to act on, and a
    * tap that silently went nowhere is what the sentinel path did.
    */
+  /** The task waiting for a person in this zone, or null. */
+  getScreenHandoff: (zoneId: string) =>
+    requestJson<{ handoff: { taskId: string; agentId: string | null; title: string } | null }>(
+      `/api/screen/${encodeURIComponent(zoneId)}/handoff`,
+    ),
+
   postScreenTap: (zoneId: string, body: { x: number; y: number; taskId?: string }) =>
     requestJson<{ ok: boolean; taskId?: string; agentId?: string }>(
       `/api/screen/${encodeURIComponent(zoneId)}/tap`,

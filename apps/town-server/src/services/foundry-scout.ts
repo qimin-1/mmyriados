@@ -133,40 +133,50 @@ export async function scoutForWish(input: {
       };
     }
 
-    const top = candidates[0]!;
-    if (top.fit < 0.2) {
+    /*
+     * The best USABLE match, not whichever came first.
+     *
+     * The first version looked only at `candidates[0]` and returned
+     * `needs-owner-approval` when it was GPL or unlicensed — which aborted the entire wish
+     * before authoring began. A wish has not chosen a repository; a wish has said what it
+     * wants. So the scan continues down the three, and if none of them can be wrapped the
+     * answer is to write it, never to fail.
+     */
+    const usable = candidates.find(
+      (candidate) => candidate.fit >= 0.2 && candidate.licenseClass === 'permissive',
+    );
+    if (usable) {
+      return {
+        ok: true,
+        candidates,
+        recommendation: 'import',
+        reason: `top usable match ${usable.fullName} (${usable.license ?? 'permissive'}, ${String(usable.stars)} stars, fit ${usable.fit.toFixed(2)})`,
+      };
+    }
+
+    const best = candidates[0]!;
+    if (best.fit < 0.2) {
       return {
         ok: true,
         candidates,
         recommendation: 'self-build',
-        reason: `top match ${top.fullName} is a weak fit (${top.fit.toFixed(2)}); build from scratch`,
+        reason: `top match ${best.fullName} is a weak fit (${best.fit.toFixed(2)}); build from scratch`,
       };
     }
-    if (top.licenseClass === 'copyleft') {
-      /*
-       * Not a refusal to mention it: the operator may well accept the licence. What the
-       * foundry must not do is wrap AGPL code into a zone silently.
-       */
-      return {
-        ok: true,
-        candidates,
-        recommendation: 'needs-owner-approval',
-        reason: `top match ${top.fullName} is ${top.license ?? 'copyleft'}; wrapping it needs the owner's decision`,
-      };
-    }
-    if (top.licenseClass === 'unknown') {
-      return {
-        ok: true,
-        candidates,
-        recommendation: 'needs-owner-approval',
-        reason: `top match ${top.fullName} has no recognised licence`,
-      };
-    }
+    /*
+     * Matching repositories exist but none is permissive. The wish is still buildable: the
+     * requirement was a capability, not this code. Say which candidates were excluded so the
+     * console shows why the foundry is writing rather than wrapping.
+     */
+    const excluded = candidates
+      .filter((candidate) => candidate.licenseClass !== 'permissive')
+      .map((candidate) => `${candidate.fullName} (${candidate.license ?? 'no licence'})`)
+      .join(', ');
     return {
       ok: true,
       candidates,
-      recommendation: 'import',
-      reason: `top match ${top.fullName} (${top.license}, ${String(top.stars)} stars, fit ${top.fit.toFixed(2)})`,
+      recommendation: 'self-build',
+      reason: `no permissively licensed match; excluded ${excluded}; implementing from scratch`,
     };
   } catch (err) {
     return {

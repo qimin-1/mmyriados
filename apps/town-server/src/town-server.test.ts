@@ -402,7 +402,18 @@ describe('Zone delete approval gate, cyberpulse 4KB cap & Backup export/restore'
         },
       });
     }
-    const frame = ctx.wsHub.flushCyberPulse('web3d');
+    /*
+     * The flusher is per-connection now: it takes the connection it serves and unicasts to it.
+     * This case is about the 4KB cap and the scrubbing, so a stub connection is enough.
+     */
+    const probe = {
+      socket: { readyState: 1, send: () => undefined },
+      clientKind: 'web3d' as const,
+      pulseMs: 150,
+      timer: null,
+      cursor: 0,
+    };
+    const frame = ctx.wsHub.flushCyberPulse('web3d', probe as never);
     expect(frame).not.toBeNull();
     const serializedFrame = JSON.stringify(frame);
     expect(Buffer.byteLength(serializedFrame, 'utf8')).toBeLessThanOrEqual(4096);

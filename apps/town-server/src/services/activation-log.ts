@@ -59,8 +59,17 @@ export function metricsFromUsage(
   const completion = num(
     record['completion_tokens'] ?? record['completionTokens'] ?? record['output_tokens'],
   );
+  /*
+   * `thinkingTokens` is the name the router actually emits.
+   *
+   * `protocol-parsers.ts` returns `{ promptTokens, completionTokens, thinkingTokens, totalTokens }`;
+   * every snake_case variant was read and this one was not, so a wake that spent 2610 thinking
+   * tokens (recorded in `quota_ledgers`) wrote 0 here.
+   */
   const reasoning = num(
-    record['reasoning_tokens'] ??
+    record['thinkingTokens'] ??
+      record['thinking_tokens'] ??
+      record['reasoning_tokens'] ??
       record['reasoningTokens'] ??
       (record['completion_tokens_details'] as Record<string, unknown> | undefined)?.[
         'reasoning_tokens'

@@ -102,6 +102,15 @@ function renderSafeMarkdown(text: string): ReactNode[] {
   return nodes;
 }
 
+/** `depot://sha256:<hash>/<file>` as a URL the browser can fetch; null when unrecognised. */
+function depotHref(uri: string | undefined, name: string): string | null {
+  if (!uri) return null;
+  const match = /^depot:\/\/sha256:([0-9a-f]{64})(?:\/(.*))?$/i.exec(uri);
+  if (!match) return null;
+  const file = match[2] && match[2].length > 0 ? match[2] : name;
+  return `/api/depot/file/${match[1]!}/${encodeURIComponent(file)}`;
+}
+
 export function AgentChatModal() {
   const target = useTownStore((s) => s.activeInspectorTarget);
   const agents = useTownStore((s) => s.agents);
@@ -481,8 +490,6 @@ export function AgentChatModal() {
             <textarea
               value={promptText}
               onChange={(e) => setPromptText(e.target.value)}
-              /* Screenshots arrive here; without this the image was dropped on the floor. */
-              onPaste={handlePaste}
               className="flex-1 rounded-2xl bg-slate-950/85 border border-slate-700 p-3 font-mono text-slate-100 holo-scroll resize-none"
             />
             <div className="flex flex-wrap items-center gap-2">
@@ -615,15 +622,40 @@ export function AgentChatModal() {
                         </div>
                         <div>{renderSafeMarkdown(msg.content)}</div>
                         {msg.attachments_json?.length > 0 && (
-                          <div className="mt-1.5 flex flex-wrap gap-1">
-                            {msg.attachments_json.map((att, idx) => (
-                              <span
-                                key={`${msg.message_seq}-att-${idx}`}
-                                className="px-2 py-0.5 rounded bg-slate-950/80 border border-slate-700 text-[10px] text-purple-300 font-mono"
-                              >
-                                📦 {att.name}
-                              </span>
-                            ))}
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            {msg.attachments_json.map((att, idx) => {
+                              // Real preview, not `📦 name`: images inline, other files a download.
+                              const href = depotHref(att.uri, att.name);
+                              const key = `${msg.message_seq}-att-${idx}`;
+                              const chip =
+                                'rounded bg-slate-950/80 border border-slate-700 font-mono text-[10px]';
+                              if (!href) {
+                                return <span key={key} className={`px-2 py-0.5 text-slate-400 ${chip}`}>{att.name}</span>;
+                              }
+                              if (String(att.mime ?? '').startsWith('image/')) {
+                                return (
+                                  <a key={key} href={href} target="_blank" rel="noreferrer" title={att.name}>
+                                    <img
+                                      src={href}
+                                      alt={att.name}
+                                      className="h-20 w-20 object-cover rounded border border-slate-700 hover:border-cyan-400"
+                                    />
+                                  </a>
+                                );
+                              }
+                              return (
+                                <a
+                                  key={key}
+                                  href={href}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  download={att.name}
+                                  className={`px-2 py-0.5 text-purple-300 hover:border-cyan-400 ${chip}`}
+                                >
+                                  📎 {att.name}
+                                </a>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -731,6 +763,8 @@ export function AgentChatModal() {
                 <textarea
                   rows={2}
                   value={draft}
+                  onPaste={handlePaste}
+                  /* Screenshots paste here; this is the composer, not the prompt box. */
                   onChange={(e) => setDraft(agentId, e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {

@@ -10,7 +10,24 @@
  */
 import type { Pool } from 'pg';
 
+import type { AgentRole } from '@ai-town/shared-types';
+
 import { metricsFromUsage, noModelMetrics, writeActivation } from './activation-log.js';
+import { canCallTool } from './tool-rbac.js';
+
+/**
+ * Tools that need a task in flight, which a patrol does not have.
+ *
+ * `connectZoneTool` refuses outright when `taskId` is empty, so offering it on a wake meant the
+ * model picked it and every call failed.
+ */
+const PATROL_UNSUPPORTED_TOOLS: ReadonlySet<string> = new Set([
+  'connect_zone',
+  'disconnect_zone',
+  'save_depot_artifact',
+  'register_async_job',
+  'request_human_screen_assist',
+]);
 
 import { recordScoutBrief } from './scout-brief.js';
 
@@ -274,7 +291,21 @@ export async function runScheduledWake(
     },
   ];
 
-  const toolDefs = deps.patrolTools ?? [];
+  /*
+   * Only the tools this role may actually call, and only the ones a patrol can satisfy.
+   *
+   * The full kernel manifest was forwarded to every role, so `sentinel` saw and called
+   * `inspect_state_probe` and the activation log recorded `inspect_state_probe: failed` on
+   * every wake. A patrol also has no task in flight, which makes the hop tools
+   * (`connect_zone`, `disconnect_zone`) fail by construction — they are absent from the
+   * manifest rather than offered and refused.
+   */
+  const toolDefs = (deps.patrolTools ?? []).filter((tool) => {
+    const name = String((tool as { function?: { name?: unknown } }).function?.name ?? '');
+    if (name.length === 0) return false;
+    if (PATROL_UNSUPPORTED_TOOLS.has(name)) return false;
+    return canCallTool(agentRole as AgentRole, name);
+  });
   let reply = '';
   let toolRuns = 0;
   const toolNotes: string[] = [];

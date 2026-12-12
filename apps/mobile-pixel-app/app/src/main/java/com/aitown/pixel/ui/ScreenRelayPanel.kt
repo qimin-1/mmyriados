@@ -152,7 +152,9 @@ fun ScreenRelayPanel(
                             scope.launch {
                                 runCatching {
                                     withContext(Dispatchers.IO) {
-                                        api.sendTap(zoneId, xPct, yPct)
+                                        // The task is what makes the tap actionable: without it the
+                                        // route cannot tell which parked task the owner touched.
+                                        api.sendTap(zoneId, xPct, yPct, taskId)
                                     }
                                 }.onSuccess { lastTap = "已回传点按 (${xPct.toInt()}%, ${yPct.toInt()}%)" }
                                     .onFailure { lastTap = "回传失败：${it.message}" }

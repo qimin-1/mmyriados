@@ -56,21 +56,15 @@ export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCE
 export interface ToolExecutionInput {
   readonly toolName: string;
   readonly args: Record<string, unknown>;
-  readonly agent: { agentId: string; role: AgentRole; zoneId: string; taskId: string };
+  /** `taskId` is absent for a patrol, which has no task in flight. */
+  readonly agent: { agentId: string; role: AgentRole; zoneId: string; taskId?: string };
 }
 
 export interface ToolExecutionResult {
-  /** Text handed back to the model as the `tool` message. */
-  readonly content: string;
-  /** Orb to fire, if the tool really did something observable. */
-  readonly orbType?: OrbType;
-  /** Set when the tool ended the turn (human assist, abort). */
-  readonly suspendTask?: boolean;
-  /**
-   * Set together with `suspendTask` when the task is waiting on a background
-   * job rather than a person. The two park in different states (`WAITING_ASYNC`
-   * vs `SUSPENDED_HUMAN_ASSIST`) and only one of them has a timeout.
-   */
+  readonly content: string; // text handed back to the model as the `tool` message
+  readonly orbType?: OrbType; // fired only when the tool really did something observable
+  readonly suspendTask?: boolean; // set when the tool ended the turn (human assist, abort)
+  /** With `suspendTask` when waiting on a job, not a person: `WAITING_ASYNC`, no timeout. */
   readonly parkedAsync?: boolean;
   /** Counts as a productive step for schedule backoff purposes. */
   readonly productive: boolean;
@@ -321,12 +315,19 @@ export class AgentToolDispatcher {
     return this.execute({
       toolName,
       args: fields,
-      agent: { agentId: who.agentId, role: who.role, zoneId: who.zoneId, taskId: who.taskId },
+      agent: {
+        agentId: who.agentId,
+        role: who.role,
+        zoneId: who.zoneId,
+        ...(who.taskId ? { taskId: who.taskId } : {}),
+      },
     });
   }
 
   async execute(input: ToolExecutionInput): Promise<ToolExecutionResult> {
-    const { toolName, args, agent } = input;
+    // '' for the consumers below; none of them is reachable without a task.
+    const agent = { ...input.agent, taskId: input.agent.taskId ?? '' };
+    const { toolName, args } = input;
 
     switch (toolName) {
       case 'peek_town_context':

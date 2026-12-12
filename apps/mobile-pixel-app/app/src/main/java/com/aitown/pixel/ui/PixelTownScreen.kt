@@ -114,6 +114,13 @@ fun PixelTownScreen() {
      */
     LaunchedEffect(paired) {
         if (!paired) return@LaunchedEffect
+        /*
+         * A paired cold start must restart the edge uploader.
+         *
+         * It was only started from the pairing button's callback, so after a reboot the app
+         * opened, showed it was paired, and quietly uploaded nothing until the owner re-paired.
+         */
+        EdgeUploaderService.start(context)
         runCatching { withContext(Dispatchers.IO) { WorldApi(store).snapshot() } }
             .onSuccess { snap ->
                 zones = snap.zones

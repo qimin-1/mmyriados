@@ -71,7 +71,7 @@ export function authoringPrompt(task: PromptTask): string {
     '   "adapter":"LOCAL_CLI","bin":"adapters/<你的适配器文件>"}]}',
     '   tools 数组至少 1 个元素，且每个 bin 指向的文件必须真实存在。',
     '',
-    '4. 根目录写 inspect.probes.json：至少 1 个只读探针，',
+    '4. 写 adapters/inspect.probes.json（同 tools.map.json，放在 adapters/ 下）：至少 1 个只读探针，',
     '   形如 {"probes":[{"name":"<snake_case>","kind":"STATE","bin":"adapters/<脚本>","args":[]}]}。',
     '   验收时主管会读这个文件，写清楚就按你声明的方式验货。',
     '',

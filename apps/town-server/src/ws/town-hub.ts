@@ -12,7 +12,7 @@ import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
 export type TownClientKind = 'web3d' | 'mobile_pixel';
 
-interface ConnectedTownClient {
+export interface ConnectedTownClient {
   readonly socket: WebSocket;
   readonly clientKind: TownClientKind;
   /**
@@ -25,6 +25,8 @@ interface ConnectedTownClient {
   readonly pulseMs: number;
   /** Per-connection flush timer at `pulseMs`; cleared when the socket closes. */
   timer: NodeJS.Timeout | null;
+  /** The last `pulseSeq` this connection was sent; the ring is read from here. */
+  cursor: number;
 }
 
 export interface CyberPulseItem {
@@ -119,40 +121,31 @@ export class TownWebSocketHub {
     return delivered;
   }
   private readonly seenEdgeEventIds = new Set<string>();
-  private webQueue: CyberPulseItem[] = [];
-  private mobileQueue: CyberPulseItem[] = [];
+  /*
+   * One bounded ring per client kind; each connection remembers the last `seq` it sent.
+   *
+   * That cursor is what lets a 150ms drawer and a 600ms phone read the same stream
+   * independently, instead of racing for one `splice`d queue.
+   */
+  private readonly pulseRing: Record<TownClientKind, Array<{ seq: number; item: CyberPulseItem }>> = {
+    web3d: [],
+    mobile_pixel: [],
+  };
+  private pulseSeq = 0;
   private seqCounter = 0;
-  private webTimer: NodeJS.Timeout | null = null;
-  private mobileTimer: NodeJS.Timeout | null = null;
 
   constructor(ctx: TownServerContext) {
     this.ctx = ctx;
   }
 
+  /** Nothing to start: the cadence belongs to each connection, not to a global timer. */
   start(): void {
-    if (!this.webTimer) {
-      this.webTimer = setInterval(() => {
-        this.flushCyberPulse('web3d');
-      }, WEB_CYBERPULSE_MS);
-      this.webTimer.unref();
-    }
-    if (!this.mobileTimer) {
-      this.mobileTimer = setInterval(() => {
-        this.flushCyberPulse('mobile_pixel');
-      }, MOBILE_CYBERPULSE_MS);
-      this.mobileTimer.unref();
-    }
+    // Per-connection timers are created in the `/ws/town` handshake.
   }
 
   stop(): void {
-    if (this.webTimer) {
-      clearInterval(this.webTimer);
-      this.webTimer = null;
-    }
-    if (this.mobileTimer) {
-      clearInterval(this.mobileTimer);
-      this.mobileTimer = null;
-    }
+    this.pulseRing.web3d.length = 0;
+    this.pulseRing.mobile_pixel.length = 0;
     for (const client of this.townClients) {
       if (client.timer) {
         clearInterval(client.timer);
@@ -242,10 +235,14 @@ export class TownWebSocketHub {
       kind: item.kind,
       data: this.scrubRecord(item.data),
     };
-    this.webQueue.push(scrubbed);
-    this.mobileQueue.push(scrubbed);
-    if (this.webQueue.length > 500) this.webQueue.splice(0, this.webQueue.length - 500);
-    if (this.mobileQueue.length > 200) this.mobileQueue.splice(0, this.mobileQueue.length - 200);
+    this.pulseSeq += 1;
+    for (const kind of ['web3d', 'mobile_pixel'] as const) {
+      const ring = this.pulseRing[kind];
+      ring.push({ seq: this.pulseSeq, item: scrubbed });
+      // Drop the oldest: a client this far behind is not reading anyway.
+      const cap = kind === 'web3d' ? 500 : 200;
+      if (ring.length > cap) ring.splice(0, ring.length - cap);
+    }
   }
 
   /**
@@ -261,11 +258,18 @@ export class TownWebSocketHub {
    * cannot fit is rebuilt with fewer items rather than skipped, which is what made the
    * loss silent before.
    */
-  flushCyberPulse(clientKind: TownClientKind): WsEnvelope | null {
-    const queue = clientKind === 'web3d' ? this.webQueue : this.mobileQueue;
-    if (queue.length === 0) return null;
+  flushCyberPulse(clientKind: TownClientKind, client?: ConnectedTownClient): WsEnvelope | null {
+    const ring = this.pulseRing[clientKind];
+    // Nothing to send to: consuming the ring on behalf of nobody would drop entries that a
+    // real connection still needs.
+    if (ring.length === 0 || !client) return null;
 
-    const batch = queue.splice(0, queue.length);
+    const pending = ring.filter((entry) => entry.seq > client.cursor);
+    if (pending.length === 0) return null;
+    // Advance before sending: a send that throws must not replay the same batch forever.
+    client.cursor = pending[pending.length - 1]!.seq;
+    const batch = pending.map((entry) => entry.item);
+
     // Assigned to locals: `ws-frame-contract.test.ts` finds producers by the shape
     // `type = 'NAME'`, and that check is what keeps a renamed frame from blanking a panel.
     let type = 'THINKING_PULSE_BATCH';
@@ -310,7 +314,10 @@ export class TownWebSocketHub {
         });
       }
 
-      this.broadcastEnvelope(envelope, clientKind);
+      // This connection only. A broadcast is what tied two clients to one cadence.
+      if (client.socket.readyState === 1) {
+        client.socket.send(JSON.stringify(envelope));
+      }
       if (first === null) first = envelope;
     }
     return first;
@@ -456,10 +463,12 @@ export class TownWebSocketHub {
         clientKind,
         pulseMs: clampPulseMs(query['pulseMs'], defaultPulseMs),
         timer: null,
+        // Start at the newest entry: a new connection should not receive history.
+        cursor: this.pulseSeq,
       };
       this.townClients.add(client);
       client.timer = setInterval(() => {
-        this.flushCyberPulse(clientKind);
+        this.flushCyberPulse(clientKind, client);
       }, client.pulseMs);
       client.timer.unref();
 

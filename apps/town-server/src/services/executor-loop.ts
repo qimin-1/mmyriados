@@ -28,6 +28,7 @@ import { assistantTurn, systemTurn, toolResultTurn, userTurn } from './executor-
 import { KERNEL_TOOL_DEFINITIONS } from './kernel-tools.js';
 import type { PersistedTurn } from './task-checkpoint-turns.js';
 import { canCallTool } from './tool-rbac.js';
+import { metricsFromUsage } from './activation-log.js';
 import {
   RepeatedCallBreaker,
   TokenRateWindow,
@@ -178,6 +179,8 @@ export interface LoopDeps {
      * that did not time the run.
      */
     durationMs?: number;
+    /** The real three-way token split, accumulated across hops. */
+    tokenSplit?: { promptTokens: number; thinkingTokens: number; outputTokens: number };
   }) => Promise<void>;
   /**
    * The run's spend, reported after every hop.
@@ -307,6 +310,14 @@ export async function runToolLoop(
   const taskBudget = Number(task.virtual_token_limit ?? 0);
   const spentBefore = Number(task.tokens_consumed ?? 0);
 
+  /*
+   * The run's real token split, accumulated hop by hop.
+   *
+   * The loop is the only place that sees each response's `usage`, so it is the only place that
+   * can report the three columns honestly. Settle used to write the whole total into
+   * `prompt_tokens` and zeros into the other two.
+   */
+  const tokenSplit = { promptTokens: 0, thinkingTokens: 0, outputTokens: 0 };
   const maxSteps = resolveMaxSteps({
     configured: DEFAULT_MAX_STEPS,
     tokenBudget: Number(task.virtual_token_limit ?? 0),
@@ -396,6 +407,15 @@ export async function runToolLoop(
       timeoutMs: LLM_TIMEOUT_MS,
       ...(deps.signal ? { signal: deps.signal } : {}),
     });
+
+    // Each hop's usage, added to the run's totals.
+    const hopUsage = metricsFromUsage(
+      (raw as { usage?: unknown }).usage,
+      Date.now() - runStartedAt,
+    );
+    tokenSplit.promptTokens += hopUsage.promptTokens;
+    tokenSplit.thinkingTokens += hopUsage.thinkingTokens;
+    tokenSplit.outputTokens += hopUsage.outputTokens;
 
     // Seed the recovered call ids with task+step so they are stable per hop.
     let hop = readHopResponse(raw, `${task.task_id}-s${step}`);
@@ -639,6 +659,7 @@ export async function runToolLoop(
     tokensUsed,
     agentRole: agent.role,
     durationMs: Math.max(0, Date.now() - runStartedAt),
+    tokenSplit,
   });
   return { replyText, tokensUsed, suspended: false };
 }

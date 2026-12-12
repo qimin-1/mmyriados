@@ -109,7 +109,7 @@ export function assembleLoopDeps(
     compactTurns: async () => {
       await compactCheckpointTurns(deps.pool, task.task_id);
     },
-    settle: async ({ replyText, tokensUsed, agentRole, durationMs }) => {
+    settle: async ({ replyText, tokensUsed, agentRole, durationMs, tokenSplit }) => {
       await settleFromLoop({
         pool: deps.pool,
         task,
@@ -119,6 +119,7 @@ export function assembleLoopDeps(
         tokensUsed,
         // Wall-clock time the loop held the agent, so the activation row is not `0ms`.
         ...(typeof durationMs === 'number' ? { durationMs } : {}),
+        ...(tokenSplit ? { tokenSplit } : {}),
         scrubber: deps.scrubber,
         factExtractor: deps.factExtractor,
         eventQueue: deps.eventQueue,

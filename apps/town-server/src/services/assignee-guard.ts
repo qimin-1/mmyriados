@@ -19,14 +19,17 @@ export type AssigneeCheck = { ok: true } | { ok: false; content: string };
 /**
  * Roles an ACTION task may be assigned to.
  *
- * `MAYOR` is included because the mayor genuinely executes direct orders in this town.
- * The rest of the role set exists to watch, approve, route or curate — they have no
- * execution path, so accepting the work only produces a failed task.
+ * `WORKER_NPC` and nothing else. The mayor was included in the first pass on the reasoning
+ * that it executes direct orders, which the exec order rejects and the data contradicts:
+ * three tasks in the live database were assigned to `mayor`, and the historical `6e334974` /
+ * `0183d470` both ended FAILED_ESCALATED. The mayor coordinates, approves and dispatches; it
+ * does not take a zone slot to run work.
  */
-const EXECUTABLE_ROLES: ReadonlySet<AgentRole> = new Set<AgentRole>(['WORKER_NPC', 'MAYOR']);
+const EXECUTABLE_ROLES: ReadonlySet<AgentRole> = new Set<AgentRole>(['WORKER_NPC']);
 
 /** What a refusal should tell the caller to use instead. */
 const SUGGESTED_ROLE: Partial<Record<AgentRole, string>> = {
+  MAYOR: 'a WORKER_NPC in the target zone — the mayor coordinates and approves rather than occupying a slot',
   SENTINEL: 'a WORKER_NPC in the target zone',
   ZONE_MANAGER: 'a WORKER_NPC in that zone, or send the manager a message instead',
   CURATOR: 'a WORKER_NPC; the curator reviews rather than executes',

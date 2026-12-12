@@ -17,7 +17,13 @@ export interface PatrolDispatcher {
   execute(input: {
     toolName: string;
     args: Record<string, unknown>;
-    agent: { agentId: string; role: never; zoneId: string; taskId: string };
+    /**
+     * `taskId` is absent for a patrol: a wake is not a task.
+     *
+     * The tools that need one are excluded from the patrol manifest (see
+     * `PATROL_UNSUPPORTED_TOOLS`), so an absent value never reaches a consumer.
+     */
+    agent: { agentId: string; role: never; zoneId: string; taskId?: string };
   }): Promise<{ productive: boolean; content: string }>;
 }
 
@@ -44,11 +50,30 @@ export function createPatrolToolRunner(
       [agentId],
     );
     const role = (roleRow.rows[0]?.role ?? 'MAYOR') as never;
+    /*
+     * No task, and said so honestly.
+     *
+     * This passed `taskId: ''`, and `connectZoneTool` guards with `if (!agent.taskId)` — so the
+     * empty string was indistinguishable from "no task" only by luck, and would have been
+     * written into a UUID column by anything that did not guard. A patrol legitimately has no
+     * task; the field is optional and stays undefined.
+     */
     const result = await dispatcher.execute({
       toolName,
       args,
-      agent: { agentId, role, zoneId, taskId: '' },
+      // A patrol has no task. The tools that require one are not in its manifest, so the
+      // absent id is never read; `execute` normalises it for the signatures that need a string.
+      agent: { agentId, role, zoneId },
     });
-    return { ok: result.productive, content: result.content };
+    /*
+     * `ok` is "the call worked", which is not the same question as `productive`.
+     *
+     * `productive` answers "did this step change the town" and drives the schedule's backoff.
+     * Using it here labelled every read-only tool a failure — measured on the live mayor wake,
+     * `browse_archive_tree: failed` and `list_my_schedules: failed` both had returned their
+     * real rows. The dispatcher's own convention for a refused call is a leading `ERROR`.
+     */
+    const failed = /^ERROR\b/i.test(result.content.trimStart());
+    return { ok: !failed, content: result.content };
   };
 }

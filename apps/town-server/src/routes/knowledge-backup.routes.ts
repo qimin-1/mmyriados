@@ -454,6 +454,14 @@ export function registerKnowledgeBackupRoutes(
     return { artifacts: res.rows };
   });
 
+  /**
+   * One stored artifact's bytes.
+   *
+   * The content type is read back from `depot_artifacts` rather than forced to
+   * `application/octet-stream`: the chat bubble renders an `<img>` for an image attachment,
+   * and a browser that receives a generic binary type downloads it instead of showing it.
+   * The stored MIME is the one the uploader declared, so it is the best answer available.
+   */
   app.get('/api/depot/file/*', async (request, reply) => {
     const wildcard = (request.params as { '*': string })['*'] ?? '';
     const depotRoot = path.resolve(ctx.dataDir, 'depot');
@@ -461,9 +469,20 @@ export function registerKnowledgeBackupRoutes(
     if (!resolved.startsWith(`${depotRoot}${path.sep}`)) {
       return reply.code(403).send({ error: 'FORBIDDEN' });
     }
+
+    // `<hash>/<file name>`: the hash is what the row is keyed by.
+    const [hashSegment] = wildcard.split('/');
+    const type = await ctx.pool
+      .query<{ mime_type: string | null }>(
+        `SELECT mime_type FROM depot_artifacts WHERE sha256_hash = $1 LIMIT 1`,
+        [hashSegment ?? ''],
+      )
+      .then((res) => res.rows[0]?.mime_type ?? null)
+      .catch(() => null);
+
     try {
       const content = await fs.readFile(resolved);
-      return reply.type('application/octet-stream').send(content);
+      return reply.type(type ?? 'application/octet-stream').send(content);
     } catch {
       return reply.code(404).send({ error: 'NOT_FOUND' });
     }

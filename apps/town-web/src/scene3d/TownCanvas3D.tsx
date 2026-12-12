@@ -18,7 +18,13 @@ import { TyndallBeams } from './TyndallBeams';
 import { CloudLayer } from './CloudLayer';
 import { WeatherParticles } from './WeatherParticles';
 import { Fireflies, Lightning } from './SkyLife';
-import { detectQuality, type Quality } from './quality';
+import {
+  detectQuality,
+  pixelRatioLadder,
+  stepResolution,
+  type FrameHealth,
+  type Quality,
+} from './quality';
 import { glowTexture } from './textures';
 import { GRID_SPREAD } from './townLayout';
 
@@ -660,6 +666,22 @@ export function TownCanvas3D() {
     typeof document === 'undefined' ? true : document.visibilityState === 'visible',
   );
 
+  /*
+   * The resolution starts at the device's native ratio and is lowered only if frames come in late.
+   *
+   * Capping the ratio in advance is what made phones blurry: a 3× screen was being drawn at 1× and
+   * upscaled by the compositor. Starting at native and stepping down on evidence keeps the picture
+   * sharp on everything that can keep up, and gives a softer rather than a stuttering scene on the
+   * devices that cannot. `pixelRatioLadder` holds the reasoning for the floor.
+   */
+  const devicePixelRatio =
+    typeof window === 'undefined' ? 1 : Math.min(window.devicePixelRatio || 1, 3);
+  const ladder = useMemo(
+    () => pixelRatioLadder(devicePixelRatio, quality.maxPixelRatio),
+    [devicePixelRatio, quality.maxPixelRatio],
+  );
+  const [dpr, setDpr] = useState<number>(() => ladder[0]!);
+
   useEffect(() => {
     const onVisibilityChange = () => {
       setTabVisible(document.visibilityState === 'visible');
@@ -673,7 +695,7 @@ export function TownCanvas3D() {
       <Canvas
         shadows
         frameloop={tabVisible ? 'always' : 'demand'}
-        dpr={[1, quality.maxPixelRatio]}
+        dpr={dpr}
         camera={{ position: [1500, 2600, 4300], fov: 40, near: 60, far: 60000 }}
         gl={{
           /*
@@ -689,7 +711,45 @@ export function TownCanvas3D() {
         }}
       >
         <TownWorld quality={quality} />
+        <ResolutionWatchdog ladder={ladder} onStep={setDpr} />
       </Canvas>
     </div>
   );
+}
+
+/**
+ * Watches the frame time and steps the pixel ratio down when the device cannot hold it.
+ *
+ * It lives inside `Canvas` because `useFrame` only exists there — the first version of this was a
+ * hook on the outer component, which threw "Hooks can only be used within the Canvas component"
+ * and took the whole scene down.
+ *
+ * Two consecutive bad windows are needed to step, so a texture upload or a garbage collection
+ * cannot cause it, and the ratio never steps back up, so the resolution cannot oscillate.
+ */
+function ResolutionWatchdog({
+  ladder,
+  onStep,
+}: {
+  ladder: number[];
+  onStep: (ratio: number) => void;
+}) {
+  const health = useRef<FrameHealth>({ strikes: 0, ratio: ladder[0]!, step: 0 });
+  const sampler = useRef<{ frames: number; total: number }>({ frames: 0, total: 0 });
+
+  useFrame((_, delta) => {
+    const s = sampler.current;
+    s.frames += 1;
+    s.total += delta * 1000;
+    // About a second of frames at 60 Hz: long enough that one hitch is not a sample.
+    if (s.frames < 60) return;
+    const mean = s.total / s.frames;
+    s.frames = 0;
+    s.total = 0;
+    const next = stepResolution(health.current, mean, ladder);
+    if (next.ratio !== health.current.ratio) onStep(next.ratio);
+    health.current = next;
+  });
+
+  return null;
 }
