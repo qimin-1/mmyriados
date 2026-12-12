@@ -99,12 +99,25 @@ export interface UnreviewedBlockDeps {
  * dispatcher can actually deliver — the old payload had no `directiveText`, so
  * `onUserDirective` dropped it as empty and nobody ever saw the report.
  */
+export type UnreviewedBlockCause = 'BLOCKED_REPORT' | 'EMPTY_OBJECTIVE';
+
 export async function parkUnreviewedBlocked(
   deps: UnreviewedBlockDeps,
-  input: { taskId: string; agentId: string; replyText: string; reworkCount: number },
+  input: {
+    taskId: string;
+    agentId: string;
+    replyText: string;
+    reworkCount: number;
+    cause?: UnreviewedBlockCause;
+  },
 ): Promise<void> {
   const attempt = input.reworkCount + 1;
   const parked = attempt >= MAX_UNREVIEWED_REWORKS;
+  const why =
+    (input.cause ?? 'BLOCKED_REPORT') === 'EMPTY_OBJECTIVE'
+      ? '目标为空 {}，无法安全执行'
+      : '报告无法完成';
+  const detail = input.replyText.trim().length > 0 ? `：${input.replyText.slice(0, 300)}` : '。';
   await deps.pool.query(
     `UPDATE tasks
         SET status = $3,
@@ -125,8 +138,8 @@ export async function parkUnreviewedBlocked(
       taskId: input.taskId,
       kind: 'UNREVIEWED_BLOCKED',
       directiveText:
-        `【无质检阻塞】任务 ${input.taskId}（第 ${attempt} 次）报告无法完成：` +
-        `${input.replyText.slice(0, 300)}。请审查目标${parked ? '；已转人工挂起' : '；已退回重做'}。`,
+        `【无质检阻塞】任务 ${input.taskId}（第 ${attempt} 次）${why}${detail}` +
+        `请审查目标${parked ? '；已转人工挂起' : '；已退回重做'}。`,
     },
   });
   // The worker said it cannot do this task; do not keep it parked on nothing.
@@ -136,6 +149,18 @@ export async function parkUnreviewedBlocked(
       ? 'no reviewer, worker blocked, rework cap reached: task parked for human assist'
       : 'no reviewer and the worker reported a block; task returned for rework instead of completed',
   );
+}
+
+/** True when a task carries no objective at all: `{}` cannot be executed by anyone. */
+export async function objectiveSpecIsEmpty(pool: Pool, taskId: string): Promise<boolean> {
+  const res = await pool.query<{ objective_spec: unknown }>(
+    'SELECT objective_spec FROM tasks WHERE task_id = $1',
+    [taskId],
+  );
+  const spec = res.rows[0]?.objective_spec;
+  if (spec === null || spec === undefined) return true;
+  if (typeof spec !== 'object' || Array.isArray(spec)) return false;
+  return Object.keys(spec as Record<string, unknown>).length === 0;
 }
 
 export async function settleTaskStep(input: SettleInput): Promise<void> {
@@ -268,22 +293,29 @@ export async function settleTaskStep(input: SettleInput): Promise<void> {
    * called `completeTask`. A worker saying it could not do the work is not a completion —
    * with no reviewer to overrule it, its own report is the only evidence there is.
    */
-  if (!input.reviewerAgentId && summaryReportsBlocked(`summary=${input.replyText}`)) {
-    await parkUnreviewedBlocked(
-      {
-        pool: input.pool,
-        eventQueue: input.eventQueue,
-        releaseAgent,
-        reportDegraded: input.reportDegraded,
-      },
-      {
-        taskId: input.taskId,
-        agentId: input.agentId,
-        replyText: input.replyText,
-        reworkCount: input.reworkCount,
-      },
-    );
-    return;
+  if (!input.reviewerAgentId) {
+    const blocked = summaryReportsBlocked(`summary=${input.replyText}`);
+    // The second half of RW-2.2: an objective of `{}` cannot be executed whether or
+    // not the worker's wording happens to match the signal list.
+    const emptyObjective = blocked ? false : await objectiveSpecIsEmpty(input.pool, input.taskId);
+    if (blocked || emptyObjective) {
+      await parkUnreviewedBlocked(
+        {
+          pool: input.pool,
+          eventQueue: input.eventQueue,
+          releaseAgent,
+          reportDegraded: input.reportDegraded,
+        },
+        {
+          taskId: input.taskId,
+          agentId: input.agentId,
+          replyText: input.replyText,
+          reworkCount: input.reworkCount,
+          cause: emptyObjective ? 'EMPTY_OBJECTIVE' : 'BLOCKED_REPORT',
+        },
+      );
+      return;
+    }
   }
 
   // Route to a reviewer, or self-close when the task has none.

@@ -9,7 +9,11 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
-import { MAX_UNREVIEWED_REWORKS, parkUnreviewedBlocked } from './executor-settle.js';
+import {
+  MAX_UNREVIEWED_REWORKS,
+  objectiveSpecIsEmpty,
+  parkUnreviewedBlocked,
+} from './executor-settle.js';
 
 function harness() {
   const queries: Array<{ sql: string; params: unknown[] }> = [];
@@ -85,5 +89,36 @@ describe('parkUnreviewedBlocked', () => {
     // A parked task must not be redispatched by the 120s queued sweep.
     expect(String(h.queries[0]!.sql)).toContain('UNREVIEWED_BLOCKED');
     expect(h.released).toEqual(['worker-2']);
+  });
+});
+
+describe('objectiveSpecIsEmpty', () => {
+  const poolFor = (spec: unknown) => ({ query: async () => ({ rows: [{ objective_spec: spec }] }) }) as never;
+
+  it('treats {} and null as empty', async () => {
+    expect(await objectiveSpecIsEmpty(poolFor({}), 't')).toBe(true);
+    expect(await objectiveSpecIsEmpty(poolFor(null), 't')).toBe(true);
+  });
+
+  it('does not treat a real objective as empty', async () => {
+    expect(await objectiveSpecIsEmpty(poolFor({ objective: 'read the log' }), 't')).toBe(false);
+  });
+});
+
+describe('the escalation names why it parked', () => {
+  it('says the objective was empty', async () => {
+    const h = harness();
+
+    await parkUnreviewedBlocked(h.deps, {
+      taskId: 'task-3',
+      agentId: 'worker-3',
+      replyText: '',
+      reworkCount: 0,
+      cause: 'EMPTY_OBJECTIVE',
+    });
+
+    const payload = h.events[0]!['payload'] as Record<string, unknown>;
+    expect(String(payload['directiveText'])).toContain('目标为空');
+    expect(h.released).toEqual(['worker-3']);
   });
 });
