@@ -70,6 +70,22 @@ function formatBytes(bytes: unknown): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+
+/**
+ * `depot://sha256:<hash>[/<file>]` as a URL the depot route serves, or the value unchanged.
+ *
+ * Kept here rather than duplicated: three call sites needed it (the chat bubble, the depot
+ * panel, and this notification card) and each one that re-implemented it got the trimming
+ * wrong at least once.
+ */
+function depotFetchUrl(value: string | null, fallbackName: string): string | null {
+  if (!value) return null;
+  const match = /^depot:\/\/sha256:([0-9a-f]{64})(?:\/(.*))?$/i.exec(value);
+  if (!match) return value;
+  const file = match[2] && match[2].length > 0 ? match[2] : fallbackName;
+  return `/api/depot/file/${match[1]!}/${encodeURIComponent(file)}`;
+}
+
 export const useRichFrames = create<RichFrameState>((set) => {
   const push = (item: RichFrameItem): void => {
     set((s) => ({ items: [item, ...s.items].slice(0, MAX_ITEMS) }));
@@ -132,7 +148,18 @@ export const useRichFrames = create<RichFrameState>((set) => {
         const file = (entry ?? {}) as Record<string, unknown>;
         const name = str(file['fileName']) ?? str(file['name']) ?? '附件';
         const mime = str(file['mimeType']);
-        const url = str(file['url']) ?? str(file['depotUri']) ?? str(file['previewUrl']);
+        /*
+         * `depot://sha256:<hash>/<file>` is not a URL a browser can fetch.
+         *
+         * Measured: pasting two PNGs and sending produced
+         * `GET /api/depot/file/depot%3A%2F%2Fsha256%3A…%2Fimage.png` → 404 for each, so the
+         * notification card's thumbnail was always broken. The chat bubble already converts
+         * this form; the card used the raw string.
+         */
+        const url = depotFetchUrl(
+          str(file['url']) ?? str(file['depotUri']) ?? str(file['previewUrl']),
+          name,
+        );
         push({
           id: `attachment:${name}:${now}:${Math.random().toString(36).slice(2, 6)}`,
           kind: 'ATTACHMENT',
