@@ -60,9 +60,17 @@ export function buildWaterSurface(opts: WaterOptions): WaterSurface {
   const uniforms: Record<string, THREE.IUniform> = {
     time: { value: 0 },
     base: { value: opts.base },
-    /** Deep-water colour, and the colour shallow water fades towards. */
-    deep: { value: new THREE.Color('#0b3a52') },
-    shallow: { value: new THREE.Color('#3fa8b0') },
+    /**
+     * Deep-water colour, and the colour shallow water fades towards.
+     *
+     * Both are dark and saturated on purpose. Water absorbs light, so from above a lake is always
+     * darker than the grass around it and it keeps its colour; a shallow tint bright enough to be
+     * "clear turquoise" reads as a swimming pool or a sheet of glass, which is the look this is
+     * meant to avoid. Measured on the deployed build, the old tints put the lake at 174/255 mean
+     * luminance and 0.125 saturation — brighter and greyer than the lawn it sits in.
+     */
+    deep: { value: new THREE.Color('#06283a') },
+    shallow: { value: new THREE.Color('#1c6f7a') },
     /** Sky colours for the soft reflection. */
     skyTop: { value: new THREE.Color('#2f6fd0') },
     skyHorizon: { value: new THREE.Color('#b9d4ee') },
@@ -81,6 +89,15 @@ export function buildWaterSurface(opts: WaterOptions): WaterSurface {
   const material = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
+    /*
+     * The surface is not fogged.
+     *
+     * A custom shader has to apply fog itself, and this one does not — but the flag being unset
+     * still let the scene's `FogExp2` colour bleed in through the transparent blend, which is what
+     * greyed the water out to a pale wash at board distance. Fog is right for the land, which is
+     * kilometres deep, and wrong for a lake the camera looks straight down into.
+     */
+    fog: false,
     uniforms,
     vertexShader: /* glsl */ `
       varying vec2 vLocal;
@@ -100,7 +117,6 @@ export function buildWaterSurface(opts: WaterOptions): WaterSurface {
       uniform vec3 shallow;
       uniform vec3 skyTop;
       uniform vec3 skyHorizon;
-      uniform vec3 sunDirection;
       uniform vec3 sunColor;
       uniform float skyAmount;
       uniform float light;
@@ -163,28 +179,36 @@ export function buildWaterSurface(opts: WaterOptions): WaterSurface {
          */
         float fres = pow(1.0 - clamp(dot(view, n), 0.0, 1.0), 2.6);
 
-        // Body: shallow is bright and clear, deep is dark. The bed shows through the shallows.
+        // Body: shallow is a clear teal, deep is dark. The bed shows through the shallows.
         vec3 body = mix(shallow, deep, smoothstep(0.0, 0.62, depth));
 
-        // A soft sky, not a mirror: the reflection is the sky's own gradient by view angle.
+        /*
+         * A soft sky, not a mirror: the reflection is the sky's own gradient by view angle.
+         *
+         * It is capped hard, and it falls away in the shallows. The camera looks down on the lake
+         * from a high angle, so physically there is almost no reflection here at all — what the eye
+         * expects is dark water with the colour of the depth in it. Letting the sky through at full
+         * strength is what turned the middle of the lake into a pale sheet, and the shallow rim,
+         * which is the brightest part of a real lake, was being lit twice: once by its own tint and
+         * once by the sky on top.
+         */
         vec3 sky = mix(skyHorizon, skyTop, clamp(view.y * 1.6 + 0.25, 0.0, 1.0));
-        vec3 c = mix(body, sky, fres * clamp(skyAmount, 0.0, 1.0) * 0.85);
+        float skyMix = fres * clamp(skyAmount, 0.0, 1.0) * 0.34 * smoothstep(0.0, 0.45, depth);
+        vec3 c = mix(body, sky, skyMix);
 
         /*
-         * Sun glitter with a wide lobe. A tight lobe gives single-pixel sparkle, which reads as
-         * glitter on a mirror; a wide one gives a broad sheen that slides across the swell, which
-         * is what low sunlight on water looks like.
+         * No sun glint.
+         *
+         * There used to be one here, to give the surface some life, and it did the opposite. The
+         * swell's wavelength (175–330 units) is about the lake's own radius, so wherever the normal
+         * happened to line up with the sun the highlight covered a patch a quarter of the lake
+         * wide. Tightening the lobe only made the patch smaller and brighter: on a surface with no
+         * fine structure there is nothing for a specular highlight to break up into, so it arrives
+         * as a soft white blob that reads as a reflection of a cloud — the "反光" look.
+         *
+         * The movement now comes from the swell's own shading below, which is what the eye reads
+         * as water moving. A real glint needs ripples an order of magnitude finer than the lake.
          */
-        // GLSL ES reserves the names half and reflect, and three reports shader errors only in a
-        // development build, so a local named after either fails silently in production.
-        vec3 halfway = normalize(sunDirection + view);
-        /*
-         * A broad sheen rather than glitter. The lobe is wide and the whole term is capped well
-         * below white: a tight lobe gives single-pixel sparkle that reads as glitter on a mirror,
-         * and an uncapped one blows out into hard white patches wherever the swell lines up.
-         */
-        float sheen = pow(max(dot(n, halfway), 0.0), 24.0);
-        c += sunColor * min(sheen, 1.0) * 0.26 * (1.0 - frozen * 0.8) * step(0.02, skyAmount);
 
         /*
          * Light on the shallows, where the bed is close enough to catch it. It has to follow the
@@ -193,10 +217,18 @@ export function buildWaterSurface(opts: WaterOptions): WaterSurface {
          * So it reads the same height field, banded by the wave crest.
          */
         float ripple = smoothstep(0.35, 1.0, h0 * 0.5 + 0.5);
-        c += sunColor * ripple * 0.07 * (1.0 - depth) * (1.0 - frozen);
+        c += sunColor * ripple * 0.035 * (1.0 - depth) * (1.0 - frozen);
 
-        // Ice is pale, matte and faintly blue.
-        c = mix(c, vec3(0.78, 0.86, 0.92) * (0.55 + 0.45 * light), frozen * 0.82);
+        /*
+         * Ice is pale, matte and faintly blue — and it is lit by the sky, not by itself.
+         *
+         * It used to be a fixed pale colour scaled only by the light uniform, which was never driven,
+         * so a frozen lake stayed near-white at midnight and glowed against the dark lawn. Ice
+         * reflects the sky it sits under, so it takes the ambient level directly: the same
+         * brightness the grass has, just cooler and paler.
+         */
+        vec3 ice = mix(vec3(0.20, 0.27, 0.36), vec3(0.78, 0.86, 0.92), smoothstep(0.0, 1.0, light));
+        c = mix(c, ice, frozen * 0.82);
 
         /*
          * Fade out at the shore rather than ending at a polygon edge. A hard edge is what makes

@@ -660,12 +660,16 @@ export function buildLandscape(
   update(0);
 
   /*
-   * The lake's brightness and its sun colour are two inputs to the same uniform: the water shader
-   * uses `sunColor` for the broad sheen. Time of day drives the brightness and the preset drives
-   * the hue, so they are combined here rather than whichever setter happened to run last winning.
+   * The lake's brightness and its sun colour.
+   *
+   * The shader multiplies its whole output by `light`, so that is what has to carry the time of
+   * day. It used to be left at its initial value of 1 and only `sunColor` was driven, which meant
+   * the lake stayed at full brightness while the rest of the scene went dark: on a winter night the
+   * frozen lake rendered as a glowing white slab — measured at 189/255 against a lawn at 36.
    */
   const sunTint = new THREE.Color(0xffffff);
   const applySun = (): void => {
+    (waterUniforms.light as { value: number }).value = lightAmount;
     (waterUniforms.sunColor as { value: THREE.Color }).value
       .copy(sunTint)
       .multiplyScalar(lightAmount);
