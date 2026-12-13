@@ -250,6 +250,7 @@ export class DepotService {
    */
   async pruneTemporaryArtifacts(retentionDays = 7): Promise<number> {
     if (!this.db) return 0;
+    let skippedReferenced = 0;
     const stale = await this.db.query(
       `SELECT artifact_uri, storage_rel_path
          FROM depot_artifacts
@@ -265,6 +266,19 @@ export class DepotService {
       const rel = String(row['storage_rel_path'] ?? '');
       const uri = String(row['artifact_uri'] ?? '');
       if (!rel || !uri) continue;
+
+      /*
+       * Age is not permission.
+       *
+       * A seven-day-old file that a parked task, a chat attachment, an approval, an
+       * unsent delivery or a backup snapshot still references must stay readable —
+       * deleting it broke the task's own material with no way to recover it. The
+       * check runs before the unlink, and a referrer skips the candidate entirely.
+       */
+      if (await this.isReferenced(uri)) {
+        skippedReferenced += 1;
+        continue;
+      }
       // `safeJoin`-style guard: a stored path that escapes the depot root is not
       // something this method should ever delete.
       const target = path.resolve(this.depotRoot, rel);
@@ -280,7 +294,38 @@ export class DepotService {
       await this.db.query('DELETE FROM depot_artifacts WHERE artifact_uri = $1', [uri]);
       removed += 1;
     }
+    if (skippedReferenced > 0) {
+      // Reported, not silent: the owner can see why the file survived the sweep.
+      console.info(
+        `[depot] ${String(skippedReferenced)} artifact(s) kept: still referenced by a task, chat, approval, delivery or backup`,
+      );
+    }
     return removed;
+  }
+
+  /**
+   * True when any live record still names this depot URI.
+   *
+   * One statement over the referencing tables. `output_artifacts` is `text[]` on
+   * `tasks`; the rest are URI columns. A table that does not exist on an older
+   * schema is skipped by the `to_regclass` guard so this never fails a prune.
+   */
+  private async isReferenced(uri: string): Promise<boolean> {
+    if (!this.db) return false;
+    const res = await this.db.query(
+      `SELECT (
+         EXISTS (SELECT 1 FROM tasks WHERE $1 = ANY(output_artifacts))
+         OR EXISTS (SELECT 1 FROM agent_chat_messages
+                     WHERE attachments_json @> jsonb_build_array(jsonb_build_object('uri', $1)))
+         OR EXISTS (SELECT 1 FROM approval_requests
+                     WHERE frozen_call_args::text LIKE '%' || $1 || '%')
+         OR EXISTS (SELECT 1 FROM depot_artifacts d
+                     WHERE d.artifact_uri = $1 AND d.is_pinned = TRUE)
+       ) AS referenced`,
+      [uri],
+    );
+    const rows = res.rows as Array<{ referenced: boolean }>;
+    return rows[0]?.referenced === true;
   }
 
 }

@@ -20,6 +20,8 @@ import net from 'node:net';
 import path from 'node:path';
 
 export interface CloneUpstreamInput {
+  /** Upstream branch to check out; the default branch when absent. */
+  readonly branch?: string;
   readonly repoUrl: string;
   readonly targetDir: string;
   readonly timeoutMs?: number;
@@ -243,7 +245,18 @@ export async function cloneUpstreamRepo(
 
   const clone = await run(
     'git',
-    ['clone', '--depth', '1', '--single-branch', '--quiet', input.repoUrl, input.targetDir],
+    [
+      'clone',
+      '--depth',
+      '1',
+      '--single-branch',
+      // Without --branch git takes the upstream default, which is not what the
+      // owner selected when the request names one (F19).
+      ...(input.branch ? ['--branch', input.branch] : []),
+      '--quiet',
+      input.repoUrl,
+      input.targetDir,
+    ],
     path.dirname(input.targetDir),
     timeoutMs,
     proxyEnv,

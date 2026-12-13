@@ -373,7 +373,7 @@ export class TownWebSocketHub {
     this.start();
 
     app.get('/ws/town', { websocket: true }, async (socket, request) => {
-      // No CORS preflight on an upgrade, so the cookie would travel from any page.
+      // No CORS preflight on an upgrade: a cross-site page would bring the cookie.
       // No Origin at all = native client (APK/CLI) and stays allowed.
       const upgradeOrigin = request.headers.origin;
       if (typeof upgradeOrigin === 'string' && !isAllowedSocketOrigin(upgradeOrigin)) {
@@ -511,7 +511,7 @@ export class TownWebSocketHub {
       }
 
       const authHeader = request.headers.authorization ?? '';
-      // No CORS preflight on an upgrade, so the cookie would travel from any page.
+      // No CORS preflight on an upgrade: a cross-site page would bring the cookie.
       // No Origin at all = native client (APK/CLI) and stays allowed.
       const upgradeOrigin = request.headers.origin;
       if (typeof upgradeOrigin === 'string' && !isAllowedSocketOrigin(upgradeOrigin)) {
@@ -569,14 +569,21 @@ export class TownWebSocketHub {
           }
           if (frame.type === 'EDGE_HELLO') {
             await this.ctx.pool.query(
+              // Newer only: a new boot_id wins outright; within one boot a lower seq
+              // is the offline queue's stale replay and is ignored.
               `INSERT INTO perception_hot_states
-                 (device_id, device_type, online_status, latest_metrics, last_seen_at)
-               VALUES ($1, $2, 'ONLINE', $3::jsonb, NOW())
+                 (device_id, device_type, online_status, latest_metrics, last_seen_at,
+                  boot_id, last_seq)
+               VALUES ($1, $2, 'ONLINE', $3::jsonb, NOW(), $4, $5)
                ON CONFLICT (device_id) DO UPDATE
                SET device_type = EXCLUDED.device_type,
                    online_status = 'ONLINE',
                    latest_metrics = EXCLUDED.latest_metrics,
-                   last_seen_at = NOW()`,
+                   last_seen_at = NOW(),
+                   boot_id = EXCLUDED.boot_id,
+                   last_seq = EXCLUDED.last_seq
+             WHERE perception_hot_states.boot_id IS DISTINCT FROM EXCLUDED.boot_id
+                OR EXCLUDED.last_seq > perception_hot_states.last_seq`,
               [
                 deviceId,
                 frame.deviceType,
@@ -585,6 +592,10 @@ export class TownWebSocketHub {
                   capabilities: frame.capabilities,
                   permissionHealth: frame.permissionHealth ?? {},
                 }),
+                // Absent on an old client: a null boot_id compares as "different", so
+                // that client keeps the pre-existing always-apply behaviour.
+                String((frame as { bootId?: unknown }).bootId ?? ''),
+                Number((frame as { seq?: unknown }).seq ?? 0),
               ],
             );
           } else if (frame.type === 'EDGE_TELEMETRY') {
@@ -620,45 +631,33 @@ export class TownWebSocketHub {
               output: this.ctx.scrubber.scrub(rendered).slice(0, 4000),
             });
           } else if (frame.type === 'EDGE_EVENT') {
-            const dedupKey = `${deviceId}:${frame.idempotencyId}`;
-            let duplicate = this.seenEdgeEventIds.has(dedupKey);
-            if (!duplicate) {
-              const existing = await this.ctx.pool.query(
-                `SELECT 1 FROM archive_events
-                 WHERE source_id = $1 AND payload_json->>'idempotencyId' = $2
-                 LIMIT 1`,
-                [deviceId, frame.idempotencyId],
-              );
-              duplicate = (existing.rowCount ?? 0) > 0;
-            }
+            // The receipt IS the dedupe decision (migration 0006 unique index):
+            // rowCount 0 means this frame was already recorded.
+            const scrubbedText = this.ctx.scrubber.scrub(frame.text);
+            const wrappedText = `<UNTRUSTED_SENSOR_DATA>${scrubbedText}</UNTRUSTED_SENSOR_DATA>`;
+            const receipt = await this.ctx.pool.query(
+              `INSERT INTO archive_events
+                 (event_category, source_id, is_untrusted_ext, summary_text, payload_json)
+               VALUES ($1, $2, TRUE, $3, $4::jsonb)
+               ON CONFLICT (source_id, (payload_json->>'idempotencyId'))
+                 WHERE event_category LIKE 'EDGE\\_%'
+               DO NOTHING`,
+              [
+                `EDGE_${frame.category}`,
+                deviceId,
+                wrappedText.slice(0, 500),
+                JSON.stringify({
+                  idempotencyId: frame.idempotencyId,
+                  category: frame.category,
+                  sender: this.ctx.scrubber.scrub(frame.sender),
+                  text: wrappedText,
+                  occurredAt: frame.occurredAt,
+                }),
+              ],
+            );
+            const duplicate = (receipt.rowCount ?? 0) === 0;
 
             if (!duplicate) {
-              this.seenEdgeEventIds.add(dedupKey);
-              if (this.seenEdgeEventIds.size > 5000) {
-                const first = this.seenEdgeEventIds.values().next().value;
-                if (first) this.seenEdgeEventIds.delete(first);
-              }
-
-              const scrubbedText = this.ctx.scrubber.scrub(frame.text);
-              const wrappedText = `<UNTRUSTED_SENSOR_DATA>${scrubbedText}</UNTRUSTED_SENSOR_DATA>`;
-
-              await this.ctx.pool.query(
-                `INSERT INTO archive_events
-                   (event_category, source_id, is_untrusted_ext, summary_text, payload_json)
-                 VALUES ($1, $2, TRUE, $3, $4::jsonb)`,
-                [
-                  `EDGE_${frame.category}`,
-                  deviceId,
-                  wrappedText.slice(0, 500),
-                  JSON.stringify({
-                    idempotencyId: frame.idempotencyId,
-                    category: frame.category,
-                    sender: this.ctx.scrubber.scrub(frame.sender),
-                    text: wrappedText,
-                    occurredAt: frame.occurredAt,
-                  }),
-                ],
-              );
 
               // A verification code for a suspended task takes priority over the
               // sentinel path: the waiting task needs it within a second, and it
@@ -755,7 +754,7 @@ export class TownWebSocketHub {
                       perceptionCategory: classified.category,
                       matchedKeywords: classified.matchedKeywords,
                     },
-                  }).catch(() => null);
+                  });
 
                   this.publishVisual('LIFE_CONCIERGE_CAPTURED', {
                     category: classified.category,

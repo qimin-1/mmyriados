@@ -17,7 +17,8 @@ import type {
   TownZone,
 } from '../types/town';
 import type { WeatherReport } from '../world/worldTypes';
-import { requestJson } from './request';
+import { screenApi } from './screen-api.js';
+import { ApiError, requestJson } from './request';
 import { reusePartialBatch } from './batch-partial';
 import { promptApi } from './prompt-api';
 import { vaultApi } from './vault-api';
@@ -261,18 +262,8 @@ export const townApi = {
    * Answers 409 when nothing is parked in that zone: there is no task to act on, and a
    * tap that silently went nowhere is what the sentinel path did.
    */
-  /** The task waiting for a person in this zone, or null. */
-  getScreenHandoff: (zoneId: string) =>
-    requestJson<{ handoff: { taskId: string; agentId: string | null; title: string } | null }>(
-      `/api/screen/${encodeURIComponent(zoneId)}/handoff`,
-    ),
-
-  postScreenTap: (zoneId: string, body: { x: number; y: number; taskId?: string }) =>
-    requestJson<{ ok: boolean; taskId?: string; agentId?: string }>(
-      `/api/screen/${encodeURIComponent(zoneId)}/tap`,
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
-
+  // Screen control lives in ./screen-api to keep this file under the rail.
+  ...screenApi(requestJson),
   abortAgent: (agentId: string) =>
     requestJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/abort`, { method: 'POST' }),
 
@@ -778,11 +769,25 @@ export const townApi = {
       },
     ),
 
-  dispatchMechanicHeal: (healActionId: string) =>
-    requestJson<{ ok: boolean; message?: string }>('/api/foundry/wish', {
-      method: 'POST',
-      body: JSON.stringify({ wishText: `自动巡检并自愈异常 [${healActionId}]` }),
-    }),
+  /**
+   * Heals the failing task named by a heal action id. The button used to POST
+   * `/api/foundry/wish`, starting a new zone build instead of fixing anything (F24).
+   */
+  dispatchMechanicHeal: (healActionId: string) => {
+    const taskId = healActionId.startsWith('task:') ? healActionId.slice('task:'.length) : '';
+    if (taskId.length === 0) {
+      return Promise.reject(
+        new ApiError(
+          400,
+          `无法定位要修复的工单（heal id: ${healActionId}）。请打开该异常详情后重试。`,
+        ),
+      );
+    }
+    return requestJson<{ ok: boolean; message?: string }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/heal`,
+      { method: 'POST' },
+    );
+  },
 };
 
 // The socket client moved to ./ws-client (tail: line-count rail). Re-exported

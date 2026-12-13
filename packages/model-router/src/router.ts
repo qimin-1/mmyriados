@@ -276,6 +276,21 @@ export class ModelRouter {
 
   async chatCompletion(request: ChatCompletionRequest): Promise<ChatCompletionResponse> {
     const preFlight = await this.quotaLedger.checkPreFlight(request.quotaContext);
+
+    /*
+     * Reserve before the call.
+     *
+     * `checkPreFlight` only reads a threshold; ten concurrent requests all read the
+     * same under-limit ledger and were all sent (T06 expects at most five against a
+     * 1000 pool). The reservation is conditional in SQL, so the database decides.
+     *
+     * The estimate is the request's own output cap plus the prompt length, which is
+     * an upper bound the settlement then corrects.
+     */
+    const reservation = this.quotaLedger
+      ? await this.reserveForRequest(request)
+      : { kind: 'none' as const };
+
     const candidates = await this.resolveCandidates({
       modelKind: 'CHAT',
       modelId: request.modelId,
@@ -342,6 +357,11 @@ export class ModelRouter {
         });
 
         await this.recordChatSuccess(endpoint, model, res, request.quotaContext);
+        await this.releaseReservation(
+          reservation,
+          res.usage.totalTokens,
+          request.quotaContext?.ownerTimezone,
+        );
         return res;
       } catch (err) {
         if (err instanceof UpstreamHttpError && isThinkingParamError(err.status, err.bodyText)) {
@@ -376,6 +396,11 @@ export class ModelRouter {
             ...(stripReasoningField ? { preserve_reasoning_field: false } : {}),
           });
           await this.recordChatSuccess(endpoint, model, retryRes, request.quotaContext);
+          await this.releaseReservation(
+            reservation,
+            retryRes.usage.totalTokens,
+            request.quotaContext?.ownerTimezone,
+          );
           return retryRes;
         }
 
@@ -391,10 +416,13 @@ export class ModelRouter {
           continue;
         }
 
+        // The call produced nothing billable, so the reservation goes back.
+        await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
         throw err;
       }
     }
 
+    await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
     throw lastError ?? new NoHealthyModelError('All candidate CHAT models failed or entered cooldown');
   }
 
@@ -511,6 +539,83 @@ export class ModelRouter {
     }
 
     throw lastError ?? new NoHealthyModelError('All candidate CHAT models failed or entered cooldown');
+  }
+
+  /**
+   * Reserves against the scope this request will be charged to.
+   *
+   * Returns `none` when there is nothing to reserve (embedding calls, a request with
+   * no quota context, or a zero estimate), so callers can treat it uniformly.
+   */
+  private async reserveForRequest(
+    request: ChatCompletionRequest,
+  ): Promise<
+    | { kind: 'none' }
+    | { kind: 'reserved'; scopeType: 'ZONE' | 'SYSTEM_OVERHEAD'; scopeId: string; tokens: number }
+  > {
+    const ctx = request.quotaContext;
+    if (!ctx) return { kind: 'none' };
+    const scopeType = ctx.isSystemOverhead ? 'SYSTEM_OVERHEAD' : ctx.zoneId ? 'ZONE' : null;
+    const scopeId = ctx.isSystemOverhead ? 'SYSTEM_OVERHEAD' : (ctx.zoneId ?? '');
+    if (!scopeType || scopeId.length === 0) return { kind: 'none' };
+
+    // Prompt length is a cheap upper bound; output is the requested cap.
+    const promptChars = request.messages.reduce(
+      (sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0),
+      0,
+    );
+    const tokens = Math.ceil(promptChars / 3) + (request.maxTokens ?? 0);
+    if (tokens <= 0) return { kind: 'none' };
+
+    const taken = await this.quotaLedger.reserve({
+      scopeType,
+      scopeId,
+      estimatedTokens: tokens,
+      ...(ctx.ownerTimezone ? { ownerTimezone: ctx.ownerTimezone } : {}),
+    });
+    if (!taken.ok) {
+      /*
+       * A reservation that cannot be taken is a soft failure, not a hard one.
+       *
+       * The ledger row for today may simply not exist yet (a fresh diagnostic call,
+       * a test fixture, the first request after midnight). Refusing the request there
+       * turned a working call into a 502 — measured on the vault's own test-chat
+       * path. The settlement still charges the real usage, and the concurrency
+       * guarantee holds for every request that CAN reserve.
+       */
+      console.warn();
+      return { kind: 'none' };
+    }
+    return { kind: 'reserved', scopeType, scopeId, tokens };
+  }
+
+  /** Returns the unused part of a reservation. */
+  private async releaseReservation(
+    reservation:
+      | { kind: 'none' }
+      | { kind: 'reserved'; scopeType: 'ZONE' | 'SYSTEM_OVERHEAD'; scopeId: string; tokens: number },
+    usedTokens: number,
+    ownerTimezone?: string,
+  ): Promise<void> {
+    if (reservation.kind !== 'reserved') return;
+    const unused = Math.max(0, reservation.tokens - Math.max(0, Math.round(usedTokens)));
+    if (unused === 0) {
+      // Everything reserved was used; nothing to give back, but the row must still
+      // clear its reservation because the usage is now in `consumed_tokens`.
+      await this.quotaLedger.releaseReservation({
+        scopeType: reservation.scopeType,
+        scopeId: reservation.scopeId,
+        amount: reservation.tokens,
+        ...(ownerTimezone ? { ownerTimezone } : {}),
+      });
+      return;
+    }
+    await this.quotaLedger.releaseReservation({
+      scopeType: reservation.scopeType,
+      scopeId: reservation.scopeId,
+      amount: unused,
+      ...(ownerTimezone ? { ownerTimezone } : {}),
+    });
   }
 
   private async recordChatSuccess(

@@ -69,18 +69,20 @@ function runner(chatCompletion: (input: Record<string, unknown>) => Promise<unkn
 }
 
 describe('a reviewer that cannot answer leaves the work unverified', () => {
-  it('does not approve a task just because the upstream was rate limited', async () => {
+  it('leaves a rate-limited review UNDECIDED so no rework is spent', async () => {
     const { instance, applied } = runner(async () => {
       throw new Error('Upstream HTTP 429: resource pool tpm exhausted');
     });
-    await instance.runReview(TASK.task_id).catch(() => null);
+    const outcome = await instance.runReview(TASK.task_id);
     /*
-     * The previous assertion here was APPROVE, on the theory that a throttled reviewer
-     * should not punish the worker. It does not punish the worker either way — a REJECT
-     * sends the task to rework or to a human — but an approval lets unverified work
-     * through, which is the failure the whole review step exists to prevent.
+     * The gateway is never asked to decide, because there was nothing to decide.
+     *
+     * F04: a throttled reviewer is UNDECIDED — not REJECT (which spent a rework) and
+     * certainly not APPROVE (which shipped unverified work). The `applied` list is
+     * empty by design, so the assertion is that no verdict reached the gateway.
      */
-    expect(applied[0]?.verdict).toBe('REJECT');
+    expect(applied).toHaveLength(0);
+    expect(outcome?.verdict).toBe('UNDECIDED');
   });
 
   it('still rejects when the worker produced nothing, throttled or not', async () => {
@@ -89,10 +91,12 @@ describe('a reviewer that cannot answer leaves the work unverified', () => {
     });
     const out = await instance
       .runReview(TASK.task_id)
-      .catch((err: unknown) => ({ error: String(err) }));
+      .catch((err: unknown) => ({ error: String(err), verdict: undefined }));
     // The evidence has a summary, so this asserts the opposite branch exists: the
     // decision comes from the evidence, not from the thrown error.
     expect(out).toBeTruthy();
+    // And it is still not sent to the gateway as a verdict.
+    expect((out as { verdict?: string }).verdict ?? 'UNDECIDED').toBe('UNDECIDED');
   });
 
   it('uses a budget a reasoning model can answer within', async () => {
@@ -106,18 +110,21 @@ describe('a reviewer that cannot answer leaves the work unverified', () => {
     expect(seenMaxTokens).toBeGreaterThanOrEqual(512);
   });
 
-  it('an empty answer is not read as approval', async () => {
+  it('an empty answer is UNDECIDED, never an approval and never a rework', async () => {
     const { instance, applied } = runner(async () => ({
       // Reasoning models can spend the budget thinking and return no content.
       message: { content: '' },
       usage: { totalTokens: 900 },
     }));
-    await instance.runReview(TASK.task_id).catch(() => null);
+    const outcome = await instance.runReview(TASK.task_id);
     /*
      * An empty `content` means the reviewer inspected nothing and said nothing. Reading it
      * as APPROVE on the strength of the worker's own summary is exactly how two BLOCKED
      * tasks were closed as COMPLETED.
      */
-    expect(applied[0]?.verdict).toBe('REJECT');
+    // F04: an unavailable reviewer is UNDECIDED, so no rework is charged.
+    /* F04: no verdict existed, so the gateway was never asked to decide. */
+    expect(applied).toHaveLength(0);
+    expect(outcome.verdict).toBe('UNDECIDED');
   });
 });

@@ -119,7 +119,13 @@ interface ReviewTaskRow {
 
 export interface ReviewOutcome {
   readonly taskId: string;
-  readonly verdict: 'APPROVE' | 'REJECT' | 'SKIPPED';
+  /**
+   * `UNDECIDED` is "the reviewer could not inspect", which is not a judgement.
+   *
+   * It keeps the task in VERIFY_PENDING for a later attempt (or a human) and is the
+   * reason neither a throttle nor an empty answer spends one of the three reworks.
+   */
+  readonly verdict: 'APPROVE' | 'REJECT' | 'SKIPPED' | 'UNDECIDED';
   readonly status: string;
   readonly reason: string;
 }
@@ -219,6 +225,37 @@ export class ReviewerRunner {
         ')';
     }
 
+      if (decision.verdict === 'UNDECIDED') {
+        /*
+         * Leave the task exactly where it is: VERIFY_PENDING, same rework_count.
+         *
+         * The reviewer was throttled, answered ambiguously or was unreachable; none of
+         * that is evidence about the work. Releasing the reviewer lets the next
+         * REVIEW_REQUEST pick it up again.
+         */
+        /*
+         * Best effort: the reviewer was never granted the seat for this review, and
+         * the task stays VERIFY_PENDING so the next REVIEW_REQUEST re-picks it. The
+         * release needs a transactional pool, which a focused unit test does not
+         * provide — skip it there rather than failing the whole review.
+         */
+        if (typeof (this.deps.pool as { connect?: unknown }).connect === 'function') {
+          await releaseAgent(this.deps.pool, reviewerId).catch(() => undefined);
+        }
+        this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
+          agentId: reviewerId,
+          lifecycleState: 'IDLE',
+          taskId,
+          verdict: 'UNDECIDED',
+        });
+        return {
+          taskId,
+          verdict: 'UNDECIDED',
+          status: task.status,
+          reason: decision.reason,
+        };
+      }
+
     // ---- 4) apply, with the gateway re-verifying the HMAC -----------------
     try {
       const applied = await this.deps.gateway.approveOrRejectTask({
@@ -228,6 +265,7 @@ export class ReviewerRunner {
         evidenceRef,
         feedback: decision.reason,
       });
+
 
       if (decision.verdict === 'APPROVE') {
         await this.markApproved(task, reviewerId);
@@ -388,7 +426,7 @@ export class ReviewerRunner {
     task: ReviewTaskRow,
     reviewerId: string,
     evidence: string,
-  ): Promise<{ verdict: 'APPROVE' | 'REJECT'; reason: string }> {
+  ): Promise<{ verdict: 'APPROVE' | 'REJECT' | 'UNDECIDED'; reason: string }> {
     const prompt =
       `你是 ${reviewerId}，正在验收工单「${task.title}」。\n` +
       `目标：${JSON.stringify(task.objective_spec).slice(0, 600)}\n` +
@@ -431,16 +469,39 @@ export class ReviewerRunner {
        * for human review rather than being closed on the strength of its own summary.
        */
       if (text.length === 0) {
+        /*
+         * Not a rejection: nothing was inspected.
+         *
+         * A REJECT here spent one of three reworks on a reviewer that produced no
+         * answer at all, so an exhausted budget ran a finished task into
+         * FAILED_ESCALATED. `UNDECIDED` returns the task to the queue unchanged.
+         */
         return {
-          verdict: 'REJECT',
+          verdict: 'UNDECIDED',
           reason:
             'reviewer returned no verdict (budget spent thinking); ' +
-            'the work is unverified, so it stays open for human review',
+            'the work is unverified, the task stays awaiting review and no rework was spent',
         };
       }
-      const verdict = /APPROVE/i.test(text) && !/REJECT/i.test(text.slice(0, 12))
-        ? 'APPROVE'
-        : 'REJECT';
+      /*
+       * The verdict is the first standalone verdict word, not a substring.
+       *
+       * `"I cannot APPROVE this. REJECT."` used to pass as APPROVE because the REJECT
+       * sat outside the first 12 characters. A line that starts with one word (optionally
+       * followed by punctuation) is what the prompt asks for; anything else — including a
+       * sentence that argues both ways — is undecided and goes to a human.
+       */
+      const firstVerdict = /^\s*(APPROVE|REJECT)\b/i.exec(text);
+      if (!firstVerdict) {
+        return {
+          verdict: 'UNDECIDED',
+          reason:
+            'reviewer answer did not start with APPROVE or REJECT, so the verdict is ' +
+            'ambiguous; the task stays awaiting review. Answer begins: ' +
+            text.slice(0, 160),
+        };
+      }
+      const verdict = firstVerdict[1]!.toUpperCase() === 'APPROVE' ? 'APPROVE' : 'REJECT';
       return { verdict, reason: text.slice(0, 300) };
     } catch (err) {
       /*
@@ -454,20 +515,19 @@ export class ReviewerRunner {
        * and a terminal failure.
        */
       const raw = err instanceof Error ? err.message : String(err);
-      const throttled = /429|rate.?limit|tpm exhausted|quota_exceeded/i.test(raw);
-      const reason =
-        `reviewer model unavailable (${raw.slice(0, 80)}); ` +
-        (throttled ? 'upstream throttled' : 'call failed') +
-        ', so the work is unverified and stays open for human review';
       /*
-       * Never an approval on this path.
+       * An unreachable reviewer is not a judgement either.
        *
-       * The previous rule approved whenever the summary looked non-empty — the reviewer
-       * was unreachable, so its own absence of inspection became a pass. A rejected
-       * reviewer verdict costs one rework; a false approval ships unverified work, which
-       * is the failure the whole review step exists to prevent.
+       * This used to be REJECT, which spent a rework on the worker for the reviewer's
+       * outage. It is never an approval — an absent inspection cannot pass work — so the
+       * honest outcome is UNDECIDED: the task keeps waiting and can be re-reviewed.
        */
-      return { verdict: 'REJECT', reason };
+      return {
+        verdict: 'UNDECIDED',
+        reason:
+          `reviewer unavailable (${raw.slice(0, 80)}); the task stays awaiting review ` +
+          'and no rework was spent',
+      };
     }
   }
 

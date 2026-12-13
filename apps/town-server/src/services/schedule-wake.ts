@@ -320,6 +320,8 @@ export async function runScheduledWake(
   });
   let reply = '';
   let toolRuns = 0;
+  /** Tool calls that returned ok; a run of only failures is not progress. */
+  let toolRunsOk = 0;
   const toolNotes: string[] = [];
   /*
    * What the patrol cost.
@@ -410,6 +412,7 @@ export async function runScheduledWake(
         content: err instanceof Error ? err.message : String(err),
       }));
       toolRuns += 1;
+      if (outcome.ok) toolRunsOk += 1;
       toolNotes.push(`${name}: ${outcome.ok ? 'ok' : 'failed'}`);
       messages.push({
         role: 'tool',
@@ -419,8 +422,20 @@ export async function runScheduledWake(
     }
   }
 
-  const isNoop = toolRuns === 0 && (reply.length === 0 || reply.includes('[NOOP]'));
-  const summary = toolRuns > 0 ? `${String(toolRuns)} tool run(s): ${toolNotes.join(', ')}` : reply;
+  /*
+   * No-op means "nothing worked", not "no call was made".
+   *
+   * `toolRuns === 0` treated a patrol whose every tool failed as productive: it reset
+   * the no-op streak, kept full cadence and wrote COMPLETED for work that never
+   * happened. A run counts as progress only when at least one tool returned ok or the
+   * model produced a real reply (not `[NOOP]`).
+   */
+  const replied = reply.length > 0 && !reply.includes('[NOOP]');
+  const isNoop = toolRunsOk === 0 && !replied;
+  const summary =
+    toolRuns > 0
+      ? `${String(toolRuns)} tool run(s), ${String(toolRunsOk)} ok: ${toolNotes.join(', ')}`
+      : reply;
 
   await writeActivation(deps.pool, {
     agentId: input.agentId,

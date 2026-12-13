@@ -211,10 +211,19 @@ export async function decideApprovalTx(
 
   const outcome = await runInTx(input, async (tx) => {
 
+  /*
+   * An expired approval cannot be decided.
+   *
+   * `expires_at IS NULL` is the old behaviour (no deadline), so this only rejects a
+   * row that carries an explicit window that has already closed — the "midnight card
+   * opened at 08:10" case. It returns the refusal rather than throwing so the console
+   * can say exactly why, and the row is left PENDING for the owner to re-request.
+   */
   const res = await tx.query<Record<string, unknown>>(
     `UPDATE approval_requests
         SET status = $2, decided_by = $3, decided_at = NOW()
       WHERE approval_id = $1 AND status = 'PENDING'
+        AND (expires_at IS NULL OR expires_at > NOW())
       RETURNING *`,
     [input.approvalId, input.decision, input.decidedBy],
   );

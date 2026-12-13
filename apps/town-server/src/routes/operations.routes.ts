@@ -172,31 +172,41 @@ export function registerOperationsRoutes(
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
 
-    const created = await ctx.pool.query<{ task_id: string }>(
-      `INSERT INTO tasks
-         (title, target_zone_id, assigned_agent_id, reviewer_agent_id, status,
-          priority, objective_spec, virtual_token_limit)
-       VALUES ($1, $2, $3, $4, 'QUEUED', $5, $6::jsonb, $7)
-       RETURNING task_id`,
-      [
-        parsed.data.title,
-        parsed.data.targetZoneId,
-        parsed.data.assignedAgentId,
-        parsed.data.reviewerAgentId ?? null,
-        parsed.data.priority ?? 50,
-        JSON.stringify(parsed.data.objectiveSpec ?? {}),
-        // Spec §5.3: a normal task's soft budget is 150,000, matching the schema default.
-        parsed.data.virtualTokenLimit ?? 150_000,
-      ],
-    );
-    const taskId = created.rows[0]!.task_id;
-
-    await ctx.eventQueue.enqueueEvent(ctx.pool, {
-      eventType: 'TASK_DISPATCH',
-      targetAgentId: parsed.data.assignedAgentId,
-      priority: 100,
-      urgent: true,
-      payload: { taskId },
+    /*
+     * The row and its dispatch event are one unit.
+     *
+     * They were written on two different connections, so a failure between them left
+     * a QUEUED task with no event — invisible to every dispatcher until the 120 s
+     * queued sweep noticed it — and a retry made a second task. One transaction means
+     * either both exist or neither does.
+     */
+    const taskId = await withTransaction(ctx.pool, async (client) => {
+      const created = await client.query<{ task_id: string }>(
+        `INSERT INTO tasks
+           (title, target_zone_id, assigned_agent_id, reviewer_agent_id, status,
+            priority, objective_spec, virtual_token_limit)
+         VALUES ($1, $2, $3, $4, 'QUEUED', $5, $6::jsonb, $7)
+         RETURNING task_id`,
+        [
+          parsed.data.title,
+          parsed.data.targetZoneId,
+          parsed.data.assignedAgentId,
+          parsed.data.reviewerAgentId ?? null,
+          parsed.data.priority ?? 50,
+          JSON.stringify(parsed.data.objectiveSpec ?? {}),
+          // Spec §5.3: a normal task's soft budget is 150,000, matching the schema default.
+          parsed.data.virtualTokenLimit ?? 150_000,
+        ],
+      );
+      const id = created.rows[0]!.task_id;
+      await ctx.eventQueue.enqueueEvent(client as never, {
+        eventType: 'TASK_DISPATCH',
+        targetAgentId: parsed.data.assignedAgentId,
+        priority: 100,
+        urgent: true,
+        payload: { taskId: id },
+      });
+      return id;
     });
 
     return reply.code(201).send({ ok: true, taskId });
@@ -618,8 +628,24 @@ export function registerOperationsRoutes(
 
   app.post('/api/schedules/:id/trigger-now', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const res = await ctx.pool.query<{ target_agent_id: string; zone_id: string; wake_reason: string }>(
-      `SELECT target_agent_id, zone_id, wake_reason FROM agent_schedules WHERE schedule_id = $1`,
+    /*
+     * A manual run carries the schedule's REAL configuration.
+     *
+     * The old payload had only id/zone/reason, so the consumer fell back to
+     * `AI_SELF_TIMER` and a 50000-token budget regardless of what the schedule said:
+     * a 20000-budget system pulse ran as a self-timer with 2.5x the allowance. It also
+     * marked the event as a manual run so the schedule's no-op streak is not touched
+     * by an on-demand trigger.
+     */
+    const res = await ctx.pool.query<{
+      target_agent_id: string;
+      zone_id: string;
+      wake_reason: string;
+      schedule_kind: string;
+      per_run_token_budget: string | number;
+    }>(
+      `SELECT target_agent_id, zone_id, wake_reason, schedule_kind, per_run_token_budget
+         FROM agent_schedules WHERE schedule_id = $1`,
       [id],
     );
     const row = res.rows[0];
@@ -629,7 +655,14 @@ export function registerOperationsRoutes(
       targetAgentId: row.target_agent_id,
       urgent: true,
       priority: 80,
-      payload: { scheduleId: id, zoneId: row.zone_id, wakeReason: row.wake_reason },
+      payload: {
+        scheduleId: id,
+        zoneId: row.zone_id,
+        wakeReason: row.wake_reason,
+        scheduleKind: row.schedule_kind,
+        perRunTokenBudget: Number(row.per_run_token_budget),
+        manualRun: true,
+      },
     });
     return { ok: true, eventId: ev.eventId };
   });

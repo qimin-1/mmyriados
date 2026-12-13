@@ -45,6 +45,11 @@ export async function releaseStaleProcessingEvents(
    * One statement decides both outcomes, so an event cannot be counted twice by two
    * sweeps racing: the row is moved in the same UPDATE that reads its attempt count.
    */
+  /*
+   * Staleness is measured from the CLAIM, not from creation: an event that waited six
+   * minutes in PENDING and was claimed a second ago is not stale, and judging by
+   * `created_at` reset it under a running handler.
+   */
   const res = await pool.query<{ status: string }>(
     `UPDATE event_queue
         SET status = CASE
@@ -54,6 +59,8 @@ export async function releaseStaleProcessingEvents(
                      END,
             payload_json = payload_json
               || jsonb_build_object('attempts', COALESCE((payload_json->>'attempts')::int, 0) + 1),
+            claimed_at = NULL,
+            claim_owner = NULL,
             available_at = CASE
                              WHEN COALESCE((payload_json->>'attempts')::int, 0) + 1 >= $2
                                THEN available_at
@@ -65,7 +72,7 @@ export async function releaseStaleProcessingEvents(
                              ELSE NULL
                            END
       WHERE status = 'PROCESSING'
-        AND created_at <= NOW() - ($1 * INTERVAL '1 second')
+        AND COALESCE(claimed_at, created_at) <= NOW() - ($1 * INTERVAL '1 second')
       RETURNING status`,
     [staleSeconds, maxAttempts],
   );

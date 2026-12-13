@@ -15,7 +15,8 @@ import type { Pool } from 'pg';
 
 /** The queue surface this loop needs. */
 export interface DrainQueue {
-  markDone(pool: Pool, eventId: EventId): Promise<void>;
+  // A boolean lets the caller report a lost claim; implementations may return void.
+  markDone(pool: Pool, eventId: EventId, generation?: number): Promise<void | boolean>;
   retryOrDeadLetter(
     pool: Pool,
     eventId: EventId,
@@ -37,6 +38,8 @@ export type EventId = string | number;
 
 export interface DrainedEvent {
   readonly eventId: EventId;
+  /** The claim the batch was handed out under; settlement echoes it back. */
+  readonly claimGeneration?: number;
 }
 
 export interface DrainResult {
@@ -68,8 +71,14 @@ export async function drainEventBatch(
   for (const event of events) {
     const outcome = byId.get(event.eventId);
     if (outcome?.handled) {
-      await queue.markDone(pool, event.eventId);
-      done += 1;
+      /*
+       * A `false` here means another claimant already owns this row: the work this
+       * generation did must not close it. Counted as requeued, not done, so the
+       * summary reports that something was not settled.
+       */
+      const closed = await queue.markDone(pool, event.eventId, event.claimGeneration);
+      if (closed === false) requeued += 1;
+      else done += 1;
       continue;
     }
     const stillQueued = await queue.retryOrDeadLetter(

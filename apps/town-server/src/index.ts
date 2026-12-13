@@ -18,6 +18,8 @@ import { bootTelegramFromTown } from './services/telegram-intake.js';
 import { decideApprovalTx } from './services/approval-decision.js';
 import { approvalDeps } from './services/approval-deps.js';
 import { runBootRecovery } from './services/boot-recovery.js';
+import { createHumanAssistNotifier } from './services/human-assist.js';
+import { readEmergencyStop } from './services/emergency-stop.js';
 import { installShutdownHandlers } from './services/shutdown-hooks.js';
 import { drainEventBatch } from './services/event-drain.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
@@ -363,26 +365,11 @@ async function main(): Promise<void> {
         payload: { taskId, zoneId },
       });
     },
-    /** Spec §8.3 #8: a worker that needs a human must say so on every channel. */
-    notifyHumanAssist: async ({ taskId, agentId, zoneId, reason }) => {
-      await pool.query(
-        "INSERT INTO approval_requests (task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args, status) VALUES ($1, $2, $3, 'HUMAN_SCREEN_ASSIST', $4, $5::jsonb, 'PENDING')",
-        [
-          taskId,
-          agentId,
-          zoneId,
-          reason,
-          JSON.stringify({ action: 'HUMAN_SCREEN_ASSIST', taskId, zoneId }),
-        ],
-      );
-      // Also reach the phones: a captcha usually appears when nobody is at a desk.
-      ctx.wsHub.pushApprovalToEdgeDevices({
-        taskId,
-        zoneId,
-        reason,
-        otpWindowMinutes: 5,
-      });
-    },
+    /** Spec §8.3 #8: the approval row and the device push belong together. */
+    notifyHumanAssist: createHumanAssistNotifier({
+      pool,
+      pushApprovalToEdgeDevices: (input) => ctx.wsHub.pushApprovalToEdgeDevices(input as never),
+    }),
     municipal: {
       pool,
       sanitizer: ctx.sanitizer,
@@ -459,6 +446,11 @@ async function main(): Promise<void> {
     wsHub: ctx.wsHub,
     eventQueue: ctx.eventQueue,
     scrubber: ctx.scrubber,
+    /*
+     * The executor loop calls this synchronously on every hop, so it reads the
+     * mirrored boolean. The mirror is refreshed from `system_configs` on boot and by
+     * the stop/resume routes, so a restart no longer clears a stop.
+     */
     isEmergencyStopped: () => ctx.emergencyStopped,
     activeAbortControllers,
     memorySearch: ctx.memorySearch,
@@ -728,6 +720,14 @@ async function main(): Promise<void> {
       return { indexed: indexed.indexed };
     },
   });
+
+  // Restore the persisted stop BEFORE any loop starts (F01): a restart must not
+  // resume a town the owner halted.
+  {
+    const stop = await readEmergencyStop(pool);
+    ctx.emergencyStopped = stop.stopped;
+    if (stop.stopped) console.warn(`[boot] town stopped (epoch ${String(stop.epoch)})`);
+  }
 
   // Spec 2.3: nothing a crash left behind may stay stranded.
   await runBootRecovery(pool, ctx.eventQueue);

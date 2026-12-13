@@ -23,6 +23,8 @@ export interface BackfillPort {
 }
 
 export interface BackfillOptions {
+  /** Which model is current; rows produced by another model are re-embedded. */
+  readonly activeModelId?: string | null;
   readonly batchSize?: number;
   /** Hard stop so a runaway backfill cannot hammer the provider. */
   readonly maxBatches?: number;
@@ -72,6 +74,8 @@ export async function backfillMemoryEmbeddings(
   port: BackfillPort,
   options: BackfillOptions = {},
 ): Promise<BackfillResult> {
+  // Rows from another model are re-embedded even at the same dimension (F23).
+  const activeModelId = options.activeModelId ?? null;
   const batchSize = Math.max(1, Math.min(200, options.batchSize ?? 40));
   const maxBatches = Math.max(1, options.maxBatches ?? 50);
 
@@ -81,8 +85,19 @@ export async function backfillMemoryEmbeddings(
 
   for (let round = 0; round < maxBatches; round += 1) {
     const pending = await pool.query<PendingRow>(
-      'SELECT memory_id AS id, content FROM memories WHERE embedding IS NULL OR embedding_dim IS DISTINCT FROM $1 ORDER BY created_at ASC LIMIT $2',
-      [activeDim, batchSize],
+      /*
+       * Also re-embed when the vector came from another model.
+       *
+       * Same dimension does not mean same space: switching models at 1024 dims left
+       * every vector untouched and mixed two spaces in one index. `$2` is the active
+       * model id; a NULL there (an unknown/legacy model) keeps the old behaviour.
+       */
+      `SELECT memory_id AS id, content FROM memories
+        WHERE embedding IS NULL
+           OR embedding_dim IS DISTINCT FROM $1
+           OR ($2::text IS NOT NULL AND embedding_model IS DISTINCT FROM $2)
+        ORDER BY created_at ASC LIMIT $3`,
+      [activeDim, activeModelId, batchSize],
     );
     if (pending.rows.length === 0) {
       return { scanned, embedded, batches, stopped: 'done' };
@@ -137,6 +152,8 @@ export async function backfillPlaybookEmbeddings(
   port: BackfillPort,
   options: BackfillOptions = {},
 ): Promise<BackfillResult> {
+  // Rows from another model are re-embedded even at the same dimension (F23).
+  const activeModelId = options.activeModelId ?? null;
   const batchSize = Math.max(1, Math.min(200, options.batchSize ?? 40));
   const maxBatches = Math.max(1, options.maxBatches ?? 50);
 
@@ -146,8 +163,14 @@ export async function backfillPlaybookEmbeddings(
 
   for (let round = 0; round < maxBatches; round += 1) {
     const pending = await pool.query<PendingRow>(
-      "SELECT playbook_id::text AS id, when_scenario || ' ' || pitfall_warning || ' ' || proven_solution AS content FROM experience_playbooks WHERE embedding IS NULL OR embedding_dim IS DISTINCT FROM $1 ORDER BY updated_at ASC LIMIT $2",
-      [activeDim, batchSize],
+      `SELECT playbook_id::text AS id,
+              when_scenario || ' ' || pitfall_warning || ' ' || proven_solution AS content
+         FROM experience_playbooks
+        WHERE embedding IS NULL
+           OR embedding_dim IS DISTINCT FROM $1
+           OR ($2::text IS NOT NULL AND embedding_model IS DISTINCT FROM $2)
+        ORDER BY updated_at ASC LIMIT $3`,
+      [activeDim, activeModelId, batchSize],
     );
     if (pending.rows.length === 0) {
       return { scanned, embedded, batches, stopped: 'done' };

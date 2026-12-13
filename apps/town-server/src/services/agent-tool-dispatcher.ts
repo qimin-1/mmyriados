@@ -49,7 +49,8 @@ import { inspectProbeTool } from './dispatcher-inspect-tools.js';
 import { runZoneHttpTool } from './dispatcher-zone-http.js';
 import { grantReserveQuotaTool, registerAsyncJobTool } from './dispatcher-quota-tools.js';
 import { connectZoneTool, disconnectZoneTool, readLogSliceTool } from './zone-hop-tools.js';
-import { TASK_REQUIRED } from './task-bound-tools.js';
+import { READ_ONLY_TOOLS, TASK_REQUIRED } from './task-bound-tools.js';
+import { refuseWriteWhileStopped } from './emergency-stop.js';
 import { resolveZoneSecrets } from './zone-secrets.js';
 import { readZoneToolsMap } from './zone-tools-map.js';
 
@@ -330,6 +331,11 @@ export class AgentToolDispatcher {
     // A patrol carries no task; task-bound tools must refuse instead of guessing one.
     if (!input.agent.taskId && TASK_REQUIRED.has(input.toolName)) {
       return { content: `ERROR: ${input.toolName} requires an active task`, productive: false };
+    }
+    // Stopped town: reads only (spec §02.3, F01).
+    if (!READ_ONLY_TOOLS.has(input.toolName)) {
+      const refused = await refuseWriteWhileStopped(this.deps.pool, input.toolName);
+      if (refused !== null) return { content: refused, productive: false };
     }
     const agent = { ...input.agent, taskId: input.agent.taskId ?? '' };
     const { toolName, args } = input;
@@ -661,9 +667,8 @@ export class AgentToolDispatcher {
     if (!agent.taskId) return { content: 'ERROR: zone tools require an active task', productive: false };
     const zoneDir = path.join(this.deps.dataDir, 'zones', agent.zoneId);
 
-    // Through the shared loader: it accepts root and adapters/, and the foundry
-    // prompt tells authors to write adapters/. Reading only the root answered
-    // "unknown tool" for every foundry-built zone.
+    // Through the shared loader (root and adapters/, where the foundry prompt tells
+    // authors to write); reading only the root answered "unknown tool" for those.
     const loaded = await readZoneToolsMap(this.deps.dataDir, agent.zoneId);
     // The loader's typed definitions are read here by key, so view them as records.
     const tools: Array<Record<string, unknown>> = loaded.tools as unknown as Array<

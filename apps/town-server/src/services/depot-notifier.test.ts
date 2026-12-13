@@ -41,7 +41,7 @@ function makeDeps(rows: Row[]) {
     imNotifier: {
       send: async (message: { title: string; body: string; urgent: boolean }) => {
         imCalls.push(message);
-        return { delivered: 0, suppressed: 0, failed: 0 };
+        return { delivered: 1, suppressed: 0, failed: 0 };
       },
     } as never,
     wsHub: {

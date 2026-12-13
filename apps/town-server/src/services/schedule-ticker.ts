@@ -5,6 +5,7 @@
  * It does not run the wakeups itself — the event queue owns dispatch, retries and
  * dead-lettering, so there is exactly one execution path.
  */
+import { isEmergencyStopped } from './emergency-stop.js';
 import type { Pool } from 'pg';
 import { nextCronRunAfter } from '@ai-town/kernel-core';
 import type { TownWebSocketHub } from '../ws/town-hub.js';
@@ -70,7 +71,18 @@ export class ScheduleTicker {
 
   /** One pass over due schedules. Safe to call from a test or a route. */
   async tick(): Promise<number> {
+    /*
+     * A stopped town fires nothing.
+     *
+     * The ticker used to enqueue SCHEDULE_DUE regardless of the stop flag, so a
+     * scheduled pulse re-woke a town the owner had deliberately halted. The dues are
+     * not lost: `next_run_at` is left alone, so the tick after resume picks them up.
+     */
+    if (await isEmergencyStopped(this.deps.pool)) {
+      return 0;
+    }
     if (this.ticking) return 0;
+
     this.ticking = true;
 
     try {
@@ -169,10 +181,18 @@ export class ScheduleTicker {
     }
 
     const timeZone = this.deps.ownerTimezone ?? 'Asia/Shanghai';
-    // Spec 2.4.4: after 3 no-op runs the interval doubles, capped by the factor.
+    /*
+     * The factor is READ here, not computed.
+     *
+     * It used to be doubled again from the column the consumer had already doubled,
+     * and the two caps disagreed (16 here, 8 there), so the cadence collapsed faster
+     * than the spec's 1,1,2,2,2,4 and the stored value oscillated. `schedule-wake` is
+     * the single writer of `current_backoff_factor`; the ticker only applies it.
+     */
     const streak = row.consecutive_noop_runs;
     const backoffThreshold = this.deps.noopBackoffStreak ?? 3;
-    const nextFactor = streak >= backoffThreshold ? Math.min(8, row.current_backoff_factor * 2) : 1;
+    const storedFactor = Math.max(1, row.current_backoff_factor);
+    const nextFactor = streak >= backoffThreshold ? storedFactor : 1;
 
     let nextRunAt: Date;
     if (row.cron_expr) {
@@ -199,7 +219,6 @@ export class ScheduleTicker {
     await client.query(
       `UPDATE agent_schedules
           SET runs_completed = $2,
-              current_backoff_factor = $3,
               next_run_at = $4,
               last_run_at = NOW()
         WHERE schedule_id = $1`,

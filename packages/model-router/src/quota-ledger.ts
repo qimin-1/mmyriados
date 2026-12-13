@@ -234,6 +234,70 @@ export class QuotaLedgerService {
     return ledger?.threshold_state === 'RED_LOCKED';
   }
 
+  /**
+   * Takes an in-flight reservation for one request.
+   *
+   * Returns a token that `releaseReservation` needs. The UPDATE is conditional, so
+   * the row only grows while `consumed + reserved + requested` still fits the
+   * effective ceiling — the database decides who gets in, which is the only way
+   * concurrent requests cannot all pass the same stale read.
+   */
+  async reserve(params: {
+    scopeType: QuotaScopeType;
+    scopeId: string;
+    estimatedTokens: number;
+    ownerTimezone?: string;
+    now?: Date;
+  }): Promise<{ ok: true; reservationId: string } | { ok: false; reason: string }> {
+    const tz = params.ownerTimezone ?? this.ownerTimezone;
+    const ledgerDate = getOwnerDateString(tz, params.now);
+    const want = Math.max(0, Math.round(params.estimatedTokens));
+    if (want === 0) return { ok: true, reservationId: 'zero' };
+
+    const res = await this.pool.query(
+      `UPDATE quota_ledgers
+          SET reserved_tokens = reserved_tokens + $4,
+              updated_at = NOW()
+        WHERE ledger_date = $1::date
+          AND scope_type = $2
+          AND scope_id = $3
+          AND consumed_tokens + reserved_tokens + $4
+              <= virtual_limit_tokens + manual_topup_tokens
+        RETURNING ledger_date::text AS d`,
+      [ledgerDate, params.scopeType, params.scopeId, want],
+    );
+    if ((res.rowCount ?? 0) === 0) {
+      return { ok: false, reason: `${params.scopeType}:${params.scopeId} cannot reserve ${String(want)} tokens` };
+    }
+    return { ok: true, reservationId: `${ledgerDate}|${params.scopeType}|${params.scopeId}|${String(want)}` };
+  }
+
+  /**
+   * Releases a reservation without charging it.
+   *
+   * Used when the call failed before anything was billed. `amount` defaults to the
+   * whole reservation; settlement passes the unused remainder instead.
+   */
+  async releaseReservation(params: {
+    scopeType: QuotaScopeType;
+    scopeId: string;
+    amount: number;
+    ownerTimezone?: string;
+    now?: Date;
+  }): Promise<void> {
+    const tz = params.ownerTimezone ?? this.ownerTimezone;
+    const ledgerDate = getOwnerDateString(tz, params.now);
+    const amount = Math.max(0, Math.round(params.amount));
+    if (amount === 0) return;
+    await this.pool.query(
+      `UPDATE quota_ledgers
+          SET reserved_tokens = GREATEST(0, reserved_tokens - $4),
+              updated_at = NOW()
+        WHERE ledger_date = $1::date AND scope_type = $2 AND scope_id = $3`,
+      [ledgerDate, params.scopeType, params.scopeId, amount],
+    );
+  }
+
   async checkPreFlight(context?: QuotaChargeContext): Promise<{
     yellowActive: boolean;
   }> {

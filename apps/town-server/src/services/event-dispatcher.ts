@@ -8,6 +8,7 @@
  * Each handler is explicit, and an unknown event type is reported rather than
  * swallowed, so a typo in an enqueue call shows up immediately.
  */
+import { isEmergencyStopped, readEmergencyStop } from './emergency-stop.js';
 import type { Pool } from 'pg';
 
 import type { TaskExecutor } from './executor-lifecycle.js';
@@ -147,6 +148,18 @@ export class EventDispatcher {
   }
 
   private async route(event: QueuedEvent): Promise<string> {
+    /*
+     * While stopped, an event is recorded but not acted on.
+     *
+     * The queue kept delivering dispatches and review requests to a halted town, so
+     * work restarted itself from events that were already queued when the owner
+     * pressed stop. Returning a reason (not throwing) keeps the event out of the
+     * dead-letter path — the spec wants it held, not discarded.
+     */
+    if (await isEmergencyStopped(this.deps.pool)) {
+      return `town stopped (epoch ${String((await readEmergencyStop(this.deps.pool)).epoch)}); ${event.eventType} held`;
+    }
+
     switch (event.eventType) {
       case 'TASK_DISPATCH':
         return this.onTaskDispatch(event);

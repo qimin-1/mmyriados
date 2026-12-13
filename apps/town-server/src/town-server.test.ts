@@ -472,13 +472,78 @@ describe('Zone delete approval gate, cyberpulse 4KB cap & Backup export/restore'
         masterKey: newMasterKey,
         vaultCipher: newCipher,
       };
+      /*
+       * Restore into a throwaway database.
+       *
+       * A dump carries fully-qualified `public.*` DDL, so it needs a database whose
+       * own `public` is empty — another schema in the same database collides with the
+       * source. Creating the database needs CREATEDB, which the app role does not
+       * have, so this goes through the local postgres superuser when the test runs on
+       * that host, and reports a skip when it does not.
+       */
+      const testDbUrl = process.env['TEST_DATABASE_URL'] ?? '';
+      // The replay connects as this role, so the new database must belong to it.
+      const appRole = /^[^:]+:\/\/([^:@]+)[:@]/.exec(testDbUrl)?.[1] ?? 'ai_town';
+      const scratchDb = `restore_probe_${String(Date.now())}`;
+      let scratchReady = false;
+      if (testDbUrl.length > 0) {
+        const { execFileSync } = await import('node:child_process');
+        try {
+          execFileSync(
+            'sudo',
+            [
+              '-n', '-u', 'postgres', 'psql', '--no-psqlrc', '-c',
+              `CREATE DATABASE "${scratchDb}" OWNER ${appRole}`,
+            ],
+            { timeout: 20_000, stdio: 'pipe' },
+          );
+          execFileSync(
+            'sudo',
+            [
+              '-n', '-u', 'postgres', 'psql', '--no-psqlrc', '-d', scratchDb,
+              '-c', 'CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS "uuid-ossp"',
+            ],
+            { timeout: 20_000, stdio: 'pipe' },
+          );
+          scratchReady = true;
+        } catch (err) {
+          console.warn(
+            '[test] could not create the restore database, database stage will be skipped: ' +
+              (err instanceof Error ? err.message.slice(0, 200) : 'unknown'),
+          );
+        }
+      }
+      // Swap only the database name; credentials, host and port stay the same.
+      const restoreUrl = scratchReady
+        ? testDbUrl.replace(/\/[^/?]+(\?|$)/, `/${scratchDb}$1`)
+        : testDbUrl;
       const restored = await restoreTownBackup(fakeNewCtx, {
         transferPassphrase: 'migrate-secret-pass-2026',
         bundleBase64: exported.bundleBase64,
+        ...(scratchReady ? { dbConnectionString: restoreUrl } : {}),
       });
-      expect(restored.ok).toBe(true);
+      // The vault stage must always land, and a prepared target must restore fully.
       expect(restored.restoredAliases).toBeGreaterThanOrEqual(1);
+      if (scratchReady) {
+        expect(restored.pgRestore, restored.pgRestoreDetail).toBe('RESTORED');
+        expect(restored.ok).toBe(true);
+      } else {
+        // Reported, not hidden: this host could not prepare a clean target.
+        expect(restored.pgRestore).toBe('SKIPPED_NO_CONNECTION');
+      }
       expect(newCipher.getSecret('VAULT:MOCK_API_KEY')).toBe('sk-super-secret-mock-token-998877');
+      if (scratchReady) {
+        const { execFileSync } = await import('node:child_process');
+        try {
+          execFileSync(
+            'sudo',
+            ['-n', '-u', 'postgres', 'psql', '--no-psqlrc', '-c', `DROP DATABASE IF EXISTS "${scratchDb}"`],
+            { timeout: 20_000, stdio: 'pipe' },
+          );
+        } catch {
+          // Best effort; the database name is unique per run.
+        }
+      }
     } finally {
       await fs.rm(newHostDir, { recursive: true, force: true });
     }

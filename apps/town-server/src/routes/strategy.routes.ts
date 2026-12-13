@@ -221,6 +221,21 @@ export function registerStrategyRoutes(app: FastifyInstance, ctx: TownServerCont
     // Spec 8.3 #6: a verdict is only useful if it leaves a trace. The cascade is
     // best-effort on purpose — the resolution itself is already committed, and a
     // failing archive write must not make the caller think the verdict was lost.
+    /*
+     * An aborted or still-open round table gets no cascade.
+     *
+     * The archive/campaign/revisit chain ran for every resolve, so an ABORTED session
+     * whose trigger already named a campaign left the goal alive — the live database
+     * has exactly that pair. Only a genuine resolution creates downstream objects;
+     * an abort records the abort and stops.
+     */
+    if (session.status === 'ABORTED') {
+      return reply.code(409).send({
+        error: 'WAR_ROOM_ABORTED',
+        message: 'this round table was aborted; re-open it before resolving, and no goal was created',
+      });
+    }
+
     const cascade = await applyWarRoomCascade(ctx, session).catch((err: unknown) => ({
       ok: false as const,
       error: err instanceof Error ? err.message : 'cascade failed',

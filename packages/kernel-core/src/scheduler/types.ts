@@ -53,6 +53,13 @@ export interface QueuedEventRecord {
   readonly availableAt: Date;
   readonly processedAt: Date | null;
   readonly createdAt: Date;
+  /**
+   * The claim this record was handed out under.
+   *
+   * Settlement passes it back so a row re-claimed by a newer generation is left
+   * alone; absent means "not claimed through this path".
+   */
+  readonly claimGeneration?: number;
 }
 
 export interface DeadLetterAlert {

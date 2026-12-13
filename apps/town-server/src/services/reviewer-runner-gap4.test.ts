@@ -140,7 +140,7 @@ describe('the blocked-signal detector', () => {
 });
 
 describe('a reviewer that answers nothing', () => {
-  it('rejects instead of approving when content is empty', async () => {
+  it('returns UNDECIDED (not REJECT) when content is empty — no rework is spent', async () => {
     const { pool } = makePool({ summary: '状态：BLOCKED，未宣称修复。' });
     const { deps } = makeDeps(pool);
     // The shape a budget-exhausted reasoning model actually returns.
@@ -151,12 +151,12 @@ describe('a reviewer that answers nothing', () => {
     const runner = new ReviewerRunner(deps);
     const outcome = await runner.runReview('t-1');
 
-    expect(outcome.verdict).toBe('REJECT');
+    expect(outcome.verdict).toBe('UNDECIDED');
     expect(outcome.status).not.toBe('COMPLETED');
     expect(outcome.reason).toContain('unverified');
   });
 
-  it('rejects instead of approving when the upstream throws', async () => {
+  it('returns UNDECIDED (not REJECT) when the upstream throws — no rework is spent', async () => {
     const { pool } = makePool({ summary: '状态：FAILED，未能修复' });
     const { deps } = makeDeps(pool);
     (deps as { modelRouter: { chatCompletion: unknown } }).modelRouter.chatCompletion = vi.fn(
@@ -168,11 +168,11 @@ describe('a reviewer that answers nothing', () => {
     const runner = new ReviewerRunner(deps);
     const outcome = await runner.runReview('t-1');
 
-    expect(outcome.verdict).toBe('REJECT');
+    expect(outcome.verdict).toBe('UNDECIDED');
     expect(outcome.status).not.toBe('COMPLETED');
   });
 
-  it('rejects a throttled reviewer rather than treating silence as a pass', async () => {
+  it('returns UNDECIDED for a throttled reviewer — silence is not a pass and not a rework', async () => {
     const { pool } = makePool({ summary: 'done' });
     const { deps } = makeDeps(pool);
     (deps as { modelRouter: { chatCompletion: unknown } }).modelRouter.chatCompletion = vi.fn(
@@ -184,7 +184,7 @@ describe('a reviewer that answers nothing', () => {
     const runner = new ReviewerRunner(deps);
     const outcome = await runner.runReview('t-1');
 
-    expect(outcome.verdict).toBe('REJECT');
+    expect(outcome.verdict).toBe('UNDECIDED');
     expect(outcome.status).not.toBe('COMPLETED');
   });
 });
@@ -201,6 +201,7 @@ describe('a model that says APPROVE over a blocked summary', () => {
     const runner = new ReviewerRunner(deps);
     const outcome = await runner.runReview('t-1');
 
+    // A blocked summary is a real judgement about the work, so the verdict stays REJECT.
     expect(outcome.verdict).toBe('REJECT');
     expect(outcome.reason).toContain('blocked by evidence');
   });

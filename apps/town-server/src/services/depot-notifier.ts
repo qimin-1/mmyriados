@@ -106,7 +106,7 @@ export class DepotNotifier {
         const fileName = this.deps.scrubber.scrub(row.file_name);
         const size = formatBytes(Number(row.byte_size));
 
-        await this.deps.imNotifier.send({
+        const result = await this.deps.imNotifier.send({
           title: `驿站新成品 · ${fileName}`,
           body: `${row.producer_zone_id} 产出 ${fileName}（${size}，${row.mime_type}）`,
           // Products are not time-critical; quiet hours may hold them.
@@ -130,9 +130,15 @@ export class DepotNotifier {
            */
           previewUrl: depotFilePath(row.artifact_uri, fileName),
         });
-        // Recorded only after the send landed, so a failure is retried next poll.
-        this.announced.add(row.artifact_uri);
-        sent += 1;
+        /*
+         * Recorded only when a channel accepted it. A quiet-hours or no-channel send
+         * returns delivered: 0, and marking it announced meant the artifact card was
+         * never sent at all.
+         */
+        if (result.delivered > 0) {
+          this.announced.add(row.artifact_uri);
+          sent += 1;
+        }
       }
       return sent;
     } catch (err) {

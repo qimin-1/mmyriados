@@ -420,7 +420,25 @@ export function registerKnowledgeBackupRoutes(
       })
       .safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT' });
-    return ctx.nexus.cascadeSyncAndVerify(ctx.pool, parsed.data.nodeId, parsed.data);
+    /*
+     * No prober on this route, so nothing here can verify a resource.
+     *
+     * `cascadeSyncAndVerify` without a verifier falls back to "pointer-sync-ok": the
+     * pointer write was reported as health, and the graph turned green for nodes
+     * nobody checked. Passing an explicit verifier that refuses makes the result
+     * honest — the nodes are marked unverified and the caller can schedule a real
+     * probe.
+     */
+    const outcome = await ctx.nexus.cascadeSyncAndVerify(
+      ctx.pool,
+      parsed.data.nodeId,
+      parsed.data,
+      async () => ({
+        ok: false,
+        detail: 'unverified: this route has no resource prober; run a real probe before treating the pointer as health',
+      }),
+    );
+    return { ...outcome, allVerified: false };
   });
 
   // Concierge

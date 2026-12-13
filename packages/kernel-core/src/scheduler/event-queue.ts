@@ -34,6 +34,7 @@ interface EventQueueRow {
   available_at: Date | string;
   processed_at: Date | string | null;
   created_at: Date | string;
+  claim_generation?: number | string | null;
 }
 
 function toDate(val: Date | string): Date {
@@ -54,6 +55,9 @@ function mapEventRow(row: EventQueueRow): QueuedEventRecord {
     availableAt: toDate(row.available_at),
     processedAt: row.processed_at ? toDate(row.processed_at) : null,
     createdAt: toDate(row.created_at),
+    ...(row.claim_generation === undefined || row.claim_generation === null
+      ? {}
+      : { claimGeneration: Number(row.claim_generation) }),
   };
 }
 
@@ -76,6 +80,9 @@ export class EventQueueScheduler {
   private draining = false;
   /** Last drain failure, for diagnostics; a failure never stops the queue. */
   private lastDrainError: string | null = null;
+  /** Identifies this process in `claim_owner`, for diagnosing a lost claim. */
+  private readonly consumerId = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+
   private drainQueued = false;
 
   constructor(options: EventQueueSchedulerOptions = {}) {
@@ -279,6 +286,11 @@ export class EventQueueScheduler {
     pool: PgQueryable,
     limit: number = 20,
   ): Promise<QueuedEventRecord[]> {
+    /*
+     * The claim stamps the time and bumps the generation. `claimed_at` is what the
+     * staleness sweep measures against; the generation lets a late `markDone` from an
+     * older claim be rejected instead of closing a row a newer claimant owns.
+     */
     const res = await pool.query<EventQueueRow>(
       `WITH claimed AS (
          SELECT event_id
@@ -290,13 +302,17 @@ export class EventQueueScheduler {
          LIMIT $1
        )
        UPDATE event_queue eq
-       SET status = 'PROCESSING'
+       SET status = 'PROCESSING',
+           claimed_at = clock_timestamp(),
+           claim_owner = $2,
+           claim_generation = eq.claim_generation + 1
        FROM claimed
        WHERE eq.event_id = claimed.event_id
        RETURNING eq.event_id, eq.event_type, eq.target_agent_id, eq.coalesce_key,
                  eq.correlation_id, eq.hop_depth, eq.priority, eq.payload_json,
-                 eq.status, eq.available_at, eq.processed_at, eq.created_at`,
-      [limit],
+                 eq.status, eq.available_at, eq.processed_at, eq.created_at,
+                 eq.claim_generation`,
+      [limit, this.consumerId],
     );
 
     return res.rows
@@ -304,11 +320,23 @@ export class EventQueueScheduler {
       .sort((a, b) => (b.priority !== a.priority ? b.priority - a.priority : a.eventId - b.eventId));
   }
 
-  async markDone(client: PgQueryable, eventId: number): Promise<void> {
-    await client.query(
-      `UPDATE event_queue SET status = 'DONE', processed_at = NOW() WHERE event_id = $1`,
-      [eventId],
+  /**
+   * Completes an event, but only for the claim generation that owns it.
+   *
+   * `generation` is optional so an un-upgraded caller keeps working; when supplied,
+   * a row already re-claimed by a newer generation is left alone and the caller is
+   * told so — the spec's "an old process may only append observation, never overwrite
+   * the current result".
+   */
+  async markDone(client: PgQueryable, eventId: number, generation?: number): Promise<boolean> {
+    const res = await client.query(
+      `UPDATE event_queue
+          SET status = 'DONE', processed_at = NOW()
+        WHERE event_id = $1
+          AND ($2::int IS NULL OR claim_generation = $2)`,
+      [eventId, generation ?? null],
     );
+    return (res.rowCount ?? 0) > 0;
   }
 
   async markDeadLetter(client: PgQueryable, eventId: number, reason?: string): Promise<void> {

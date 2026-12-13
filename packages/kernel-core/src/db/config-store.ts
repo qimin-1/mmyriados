@@ -79,6 +79,52 @@ export class SystemConfigStore {
   /** Listeners told about each successful write; see `onPatched`. */
   private readonly changeListeners = new Set<(key: string) => void>();
 
+  /**
+   * Applies several keys as ONE revision.
+   *
+   * The route looped `patchConfig`, one transaction per key, so a batch with two keys
+   * could commit the first and fail the second. Here every key is written under the
+   * same advisory lock and the same `config_version`, which is what "one revision
+   * describes this change" means.
+   */
+  async patchConfigBatch(
+    updates: Record<string, unknown>,
+    updatedBy = 'OWNER',
+  ): Promise<SystemConfigSnapshot> {
+    const entries = Object.entries(updates);
+    if (entries.length === 0) return this.getSnapshot();
+
+    const nextSnapshot = await withTransaction(this.pool, async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [CONFIG_PATCH_LOCK_KEY]);
+      await this.seedMissingDefaults(client, 'SYSTEM');
+      const verRes = await client.query<{ next_ver: string | number }>(
+        'SELECT COALESCE(MAX(config_version), 0) + 1 AS next_ver FROM system_configs',
+      );
+      const nextVersion = Number(verRes.rows[0]?.next_ver ?? 1);
+
+      for (const [key, value] of entries) {
+        if (!key || key.trim().length === 0) {
+          throw new Error('Config key must be a non-empty string');
+        }
+        await client.query(
+          `INSERT INTO system_configs (config_key, config_value_json, config_version, updated_by, updated_at)
+           VALUES ($1, $2::jsonb, $3, $4, NOW())
+           ON CONFLICT (config_key) DO UPDATE
+           SET config_value_json = EXCLUDED.config_value_json,
+               config_version = EXCLUDED.config_version,
+               updated_by = EXCLUDED.updated_by,
+               updated_at = NOW()`,
+          [key, JSON.stringify(value ?? null), nextVersion, updatedBy],
+        );
+      }
+      return this.loadFromClient(client);
+    });
+
+    this.snapshot = nextSnapshot;
+    for (const listener of this.changeListeners) listener('*');
+    return nextSnapshot;
+  }
+
   async patchConfig(
     key: string,
     value: unknown,

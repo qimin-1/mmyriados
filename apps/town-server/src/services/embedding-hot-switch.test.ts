@@ -71,7 +71,7 @@ describe('backfillMemoryEmbeddings', () => {
   it('embeds pending rows and stores the vector at the active width', async () => {
     const { pool, calls } = fakePool([
       [
-        'FROM memories WHERE embedding IS NULL',
+        'FROM memories',
         once([
           { id: 'm1', content: 'alpha' },
           { id: 'm2', content: 'beta' },
@@ -94,7 +94,7 @@ describe('backfillMemoryEmbeddings', () => {
 
   it('skips a vector whose width does not match the active dimension', async () => {
     const { pool, calls } = fakePool([
-      ['FROM memories WHERE embedding IS NULL', once([{ id: 'm1', content: 'alpha' }])],
+      ['FROM memories', once([{ id: 'm1', content: 'alpha' }])],
       ...WRITE_ROUTES,
     ]);
 
@@ -109,7 +109,7 @@ describe('backfillMemoryEmbeddings', () => {
 
   it('stops instead of looping when the provider returns nothing', async () => {
     const { pool } = fakePool([
-      ['FROM memories WHERE embedding IS NULL', [{ id: 'm1', content: 'alpha' }]],
+      ['FROM memories', [{ id: 'm1', content: 'alpha' }]],
     ]);
     const result = await backfillMemoryEmbeddings(pool, 4, { embed: async () => [] });
     expect(result.stopped).toBe('no-model');
@@ -118,7 +118,7 @@ describe('backfillMemoryEmbeddings', () => {
 
   it('reports a refusal when every text came back null', async () => {
     const { pool } = fakePool([
-      ['FROM memories WHERE embedding IS NULL', [{ id: 'm1', content: 'alpha' }]],
+      ['FROM memories', [{ id: 'm1', content: 'alpha' }]],
     ]);
     const refusals: Array<{ scanned: number; embedded: number }> = [];
     const result = await backfillMemoryEmbeddings(
@@ -137,7 +137,7 @@ describe('backfillMemoryEmbeddings', () => {
 
   it('reports a refusal when the whole batch has the wrong width', async () => {
     const { pool } = fakePool([
-      ['FROM memories WHERE embedding IS NULL', [{ id: 'm1', content: 'alpha' }]],
+      ['FROM memories', [{ id: 'm1', content: 'alpha' }]],
     ]);
     const refusals: number[] = [];
     const result = await backfillMemoryEmbeddings(
@@ -151,7 +151,7 @@ describe('backfillMemoryEmbeddings', () => {
   });
 
   it('reports done immediately when nothing is pending', async () => {
-    const { pool } = fakePool([['FROM memories WHERE embedding IS NULL', []]]);
+    const { pool } = fakePool([['FROM memories', []]]);
     const result = await backfillMemoryEmbeddings(pool, 4, { embed: async () => [[1, 2, 3, 4]] });
     expect(result).toEqual({ scanned: 0, embedded: 0, batches: 0, stopped: 'done' });
   });

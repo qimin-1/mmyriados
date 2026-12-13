@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { withTransaction } from '@ai-town/kernel-core';
 import { SESSION_COOKIE_NAME, WS_TICKET_PREFIX } from '../auth-hook.js';
 import type { TownServerContext } from '../context.js';
+import { readEmergencyStop, writeEmergencyStop } from '../services/emergency-stop.js';
 import { SESSION_TTL_DAYS, sessionCookieSecure } from '../services/cookie-policy.js';
 import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
@@ -402,35 +403,64 @@ export function registerAuthBootstrapRoutes(
     if ('key' in parsed.data) {
       snapshot = await ctx.configStore.patchConfig(parsed.data.key, parsed.data.value, updatedBy);
     } else {
-      for (const [k, v] of Object.entries(parsed.data.updates)) {
-        snapshot = await ctx.configStore.patchConfig(k, v, updatedBy);
-      }
+      /*
+       * The whole batch commits or none of it does.
+       *
+       * Each `patchConfig` is its own transaction, so a two-key batch could apply the
+       * first and fail on the second — a half-state that no `config_version` describes
+       * and no reader can detect. `patchConfigBatch` writes every key in one
+       * transaction and bumps the version once.
+       */
+      snapshot = await ctx.configStore.patchConfigBatch(parsed.data.updates, updatedBy);
     }
 
     ctx.wsHub.publishVisual('CONFIG_UPDATED', { version: snapshot.version });
     return snapshot;
   });
 
-  app.post('/api/town/emergency-stop', async () => {
+  app.post('/api/town/emergency-stop', async (request) => {
+    /*
+     * Persisted before anything else runs.
+     *
+     * The order matters: if the process dies between the write and the shutdown,
+     * the restart sees `stopped: true` and stays stopped. The reverse order left a
+     * window where zones were stopped but the flag was not durable.
+     */
+    const by = request.townUser?.username ?? 'OWNER';
+    const state = await writeEmergencyStop(ctx.pool, true, by);
     ctx.emergencyStopped = true;
     await ctx.supervisor.shutdownAll();
     ctx.wsHub.publishAlert('EMERGENCY_STOP', {
       emergencyStopped: true,
-      ts: new Date().toISOString(),
+      epoch: state.epoch,
+      by: state.by,
+      ts: state.at,
     });
-    return { ok: true, emergencyStopped: true };
+    return { ok: true, emergencyStopped: true, epoch: state.epoch };
   });
 
-  app.post('/api/town/resume', async () => {
+  app.post('/api/town/resume', async (request) => {
+    // Owner resume is the only lever that lifts the stop; a restart, a quota reset,
+    // a pulse or a device coming online must not (spec §02.3).
+    const by = request.townUser?.username ?? 'OWNER';
+    const state = await writeEmergencyStop(ctx.pool, false, by);
     ctx.emergencyStopped = false;
-    // Owner resume is the one lever that overrides the burst breaker mid-window.
-    // Without this, a town that tripped its 5-minute ceiling stayed silent
-    // until someone restarted the process.
     ctx.quotaLedger.burstBreaker.reset();
     ctx.wsHub.publishAlert('TOWN_RESUMED', {
       emergencyStopped: false,
-      ts: new Date().toISOString(),
+      epoch: state.epoch,
+      by: state.by,
+      ts: state.at,
     });
-    return { ok: true, emergencyStopped: false };
+    return { ok: true, emergencyStopped: false, epoch: state.epoch };
+  });
+
+  /**
+   * Read-only view of the stop state, so the console can show it after a restart
+   * without waiting for the next poll.
+   */
+  app.get('/api/town/emergency-stop', async () => {
+    const state = await readEmergencyStop(ctx.pool);
+    return { ok: true, ...state };
   });
 }

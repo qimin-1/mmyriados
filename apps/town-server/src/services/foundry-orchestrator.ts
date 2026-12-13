@@ -47,7 +47,8 @@ export interface FoundryDeps {
   cloneUpstream?: (
     repoUrl: string,
     targetDir: string,
-  ) => Promise<{ commitSha: string; files: string[]; license?: string }>;
+    branch?: string,
+  ) => Promise<{ commitSha: string; files: string[]; license?: string; branch?: string }>;
   /** Host binaries the generated adapter may rely on. */
   probeHostTools?: () => Promise<string[]>;
   /**
@@ -195,7 +196,21 @@ export class FoundryOrchestrator {
         const upstreamDir = path.join(workspaceRoot, 'upstream-repo');
         this.pulse(task.taskId, 'cloning upstream repository');
         try {
-          const cloned = await this.deps.cloneUpstream(task.repoUrl, upstreamDir);
+          /*
+           * The requested branch is part of the request.
+           *
+           * `branch` was stored on the task and never passed down, so the shallow
+           * clone landed on the upstream default and the build used a revision the
+           * owner did not pick. `cloneUpstream` gained an optional third argument.
+           */
+          const requestedBranch = String(
+            (task as { branch?: unknown }).branch ?? '',
+          ).trim();
+          const cloned = await this.deps.cloneUpstream(
+            task.repoUrl,
+            upstreamDir,
+            requestedBranch.length > 0 ? requestedBranch : undefined,
+          );
           upstream = cloned;
           this.pulse(task.taskId, `upstream at ${cloned.commitSha.slice(0, 8)}`);
         } catch (err) {
@@ -205,6 +220,17 @@ export class FoundryOrchestrator {
           return { ok: false, reason: `upstream clone failed: ${detail}`, rounds: 0 };
         }
       }
+
+      /*
+       * One deadline for the whole build.
+       *
+       * The author phase and the smoke phase each received the full configured
+       * timeout, so a build could occupy twice the budget the spec allows. The
+       * deadline is computed once here and every later phase draws from it.
+       */
+      const buildBudgetMs = this.deps.roundTimeoutMs;
+      const buildDeadlineAt = Date.now() + buildBudgetMs;
+      const remainingMs = (): number => Math.max(1_000, buildDeadlineAt - Date.now());
 
       const hostTools = this.deps.probeHostTools ? await this.deps.probeHostTools() : [];
       const promptTask: PromptTask = {
@@ -236,7 +262,8 @@ export class FoundryOrchestrator {
           taskId: task.taskId,
           workdir: zoneDir,
           prompt,
-          timeoutMs: this.deps.roundTimeoutMs,
+          // Shared deadline: authoring may not spend the smoke phase's budget too.
+          timeoutMs: remainingMs(),
         });
         if (!authored.ok) {
           lastReason = `author: ${authored.reason}`;
@@ -261,7 +288,9 @@ export class FoundryOrchestrator {
         const smoke = await smokeTestTool({
           zoneDir,
           tool: firstTool,
-          timeoutMs: this.deps.roundTimeoutMs,
+          // Whatever the author phase left. A build that already used its budget
+          // gets the 1s floor and fails honestly instead of doubling the total.
+          timeoutMs: remainingMs(),
           run: runProcessWithTimeout,
         });
         if (!smoke.ok) {
@@ -443,9 +472,63 @@ export class FoundryOrchestrator {
       this.pulse('', `relocated ${String(moves.length)} colliding zone(s)`);
     }
 
-    // Install the package: replace whatever was there so a rebuild is clean.
-    await fs.rm(target, { recursive: true, force: true });
-    await fs.cp(zoneDir, target, { recursive: true, force: true });
+    /*
+     * Install by atomic swap, never by delete-then-copy.
+     *
+     * The old code removed `target` first and copied second: a failure mid-copy left
+     * the live zone directory missing and the previous working version unrecoverable.
+     * The staged copy is verified before it replaces anything, and the rename chain
+     * always leaves one complete directory at `target`.
+     */
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const staging = `${target}.staging-${stamp}`;
+    const previous = `${target}.old-${stamp}`;
+    await fs.rm(staging, { recursive: true, force: true });
+    await fs.cp(zoneDir, staging, { recursive: true, force: true });
+
+    // Verify the staged copy before it can replace the live one.
+    const stagedManifestRaw = await fs
+      .readFile(path.join(staging, 'zone.manifest.json'), 'utf8')
+      .catch(() => '');
+    if (stagedManifestRaw.length === 0) {
+      await fs.rm(staging, { recursive: true, force: true });
+      return { ok: false, reason: 'staged package has no readable zone.manifest.json; the live zone was left untouched' };
+    }
+    try {
+      JSON.parse(stagedManifestRaw);
+    } catch {
+      await fs.rm(staging, { recursive: true, force: true });
+      return { ok: false, reason: 'staged package has an unparsable zone.manifest.json; the live zone was left untouched' };
+    }
+
+    let hadPrevious = true;
+    try {
+      await fs.rename(target, previous);
+    } catch {
+      // Nothing to replace on a first publish.
+      hadPrevious = false;
+    }
+    try {
+      await fs.rename(staging, target);
+    } catch (swapErr) {
+      // Put the old directory back before reporting: a failed swap must not leave
+      // the zone missing.
+      if (hadPrevious) {
+        await fs.rename(previous, target).catch(() => undefined);
+      }
+      await fs.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      return {
+        ok: false,
+        reason:
+          'could not move the staged package into place: ' +
+          (swapErr instanceof Error ? swapErr.message : 'unknown') +
+          '; the previous version was restored',
+      };
+    }
+    if (hadPrevious) {
+      // Only after the new tree is in place is the old one safe to drop.
+      await fs.rm(previous, { recursive: true, force: true }).catch(() => undefined);
+    }
 
     const manifestRaw = await fs.readFile(path.join(target, 'zone.manifest.json'), 'utf8');
     const manifest = JSON.parse(manifestRaw) as Record<string, unknown>;

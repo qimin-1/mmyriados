@@ -73,6 +73,35 @@ async function restorePostgres(
   if (!connectionString) {
     return { status: 'SKIPPED_NO_CONNECTION' };
   }
+  /*
+   * A restore replays DDL, so the target must not already have the town schema.
+   *
+   * Measured: restoring onto the database the export came from died at the first
+   * `CREATE FUNCTION` with "already exists". That is the right answer, but the
+   * failure said nothing about WHY — a partial restore now stops here, before any
+   * statement runs, and says the target must be a fresh database.
+   */
+  try {
+    const probe = await execFileAsync(
+      'psql',
+      ['--no-psqlrc', '-tAc', "SELECT to_regclass('tasks') IS NOT NULL", connectionString],
+      { timeout: 10_000 },
+    );
+    if (probe.stdout.trim() === 't') {
+      return {
+        status: 'FAILED',
+        detail:
+          'the target this connection resolves to already has the town schema (tasks exists); a restore replays DDL and must run against a fresh database or a clean schema',
+      };
+    }
+  } catch (err) {
+    // The probe failing means psql cannot reach the target at all — let the replay
+    // report that with its own message.
+    console.warn(
+      '[backup] restore preflight could not probe the target: ' +
+        (err instanceof Error ? err.message.slice(0, 200) : 'unknown'),
+    );
+  }
   try {
     await execFileAsync(
       'psql',
@@ -89,8 +118,17 @@ async function restorePostgres(
     );
     return { status: 'RESTORED' };
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return { status: 'FAILED', detail: detail.slice(0, 500) };
+    /*
+     * psql puts the failing statement and its message on stderr, and execFile's
+     * message carries only the exit summary. The dump's own error is what tells an
+     * operator which statement broke, so it goes into the detail.
+     */
+    const asExec = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
+    const stderr = typeof asExec.stderr === 'string' ? asExec.stderr.trim() : '';
+    const stdout = typeof asExec.stdout === 'string' ? asExec.stdout.trim() : '';
+    const message = err instanceof Error ? err.message : String(err);
+    const detail = [message, stderr, stdout].filter((part) => part.length > 0).join(' | ');
+    return { status: 'FAILED', detail: detail.slice(0, 900) };
   }
 }
 
@@ -153,11 +191,47 @@ export async function exportTownBackup(
       process.env['TEST_DATABASE_URL'];
     if (connStr) {
       try {
+        const dumpPath = path.join(stageDir, 'db.sql');
+        /*
+         * `--schema=public` only: the town lives there, and without it the dump
+         * carried every schema in the cluster — including probe schemas other tools
+         * left behind, which then failed on replay with "already exists".
+         */
         await execFileAsync(
           'pg_dump',
-          ['--no-owner', '--no-privileges', '--file', path.join(stageDir, 'db.sql'), connStr],
+          ['--no-owner', '--no-privileges', '--schema=public', '--file', dumpPath, connStr],
           { timeout: 30_000 },
         );
+        /*
+         * Extensions are provisioned by the deploy, not by the dump.
+         *
+         * The dump carried `CREATE EXTENSION pg_trgm`, and a replay as a non-superuser
+         * failed with "must be owner of extension pg_trgm", so a restore onto a host
+         * that already has the extensions could never succeed. Removing those
+         * statements is safe: the target is required to have them (they are listed as
+         * deployment prerequisites) and the objects the dump creates are ordinary
+         * tables that only need the extension to exist.
+         */
+        const dumpText = await fs.readFile(dumpPath, 'utf8');
+        const withoutExtensions = dumpText
+          .split('\n')
+          /*
+           * Provisioned by the target, not by the dump: the extensions (which need a
+           * superuser) and the `public` schema that every database already has. Only
+           * the ordered, per-statement lines are filtered — multi-line CREATE EXTENSION
+           * bodies keep their statement head, and the dump writes them on one line.
+           */
+          .filter(
+            (line) =>
+              !/^\s*CREATE EXTENSION/i.test(line) &&
+              !/^\s*COMMENT ON EXTENSION/i.test(line) &&
+              !/^\s*CREATE SCHEMA public;/i.test(line) &&
+              !/^\s*COMMENT ON SCHEMA public/i.test(line),
+          )
+          .join('\n');
+        if (withoutExtensions !== dumpText) {
+          await fs.writeFile(dumpPath, withoutExtensions, 'utf8');
+        }
         pgDumpIncluded = true;
       } catch (err) {
         // A move-out bundle without the database is not a backup: restoring it
@@ -242,13 +316,21 @@ export async function restoreTownBackup(
     dbConnectionString?: string;
   },
 ): Promise<{
-  ok: true;
+  /**
+   * True only when every attempted stage succeeded. A failed database restore
+   * returns false and leaves the live tree untouched (F02).
+   */
+  ok: boolean;
+  reason?: string;
+  detail?: string;
   restoredAliases: number;
   restoredDataDirs: string[];
-  zoneEnvRebuild?: 'STARTED';
+  zoneEnvRebuild?: 'STARTED' | 'NOT_STARTED';
   pgRestore: PgRestoreStatus;
   pgRestoreDetail?: string;
   configRestored: boolean;
+  /** Per-stage result for the console; present on success. */
+  stages?: Record<string, string>;
 }> {
   if (params.transferBundle && !params.bundleBase64) {
     ctx.vaultCipher.importTransferBundle(
@@ -293,9 +375,39 @@ export async function restoreTownBackup(
       process.env['TEST_DATABASE_URL'];
     const pg = await restorePostgres(path.join(extractDir, 'db.sql'), connStr);
     if (pg.status === 'FAILED') {
+      /*
+       * Stop here. The database is the authority for every other stage — tasks,
+       * artifacts, dossiers, ledger dates — so copying four data directories over a
+       * live instance whose database was not restored produces exactly the mixed
+       * state the spec forbids. Nothing below this line has touched the live tree
+       * yet, which is why the refusal is honest rather than a rollback.
+       */
       ctx.wsHub.publishAlert('TOAST_ERROR', {
-        reason: `database restore failed: ${pg.detail ?? 'unknown error'}`.slice(0, 240),
+        reason: `database restore failed: ${pg.detail ?? 'unknown error'}; nothing else was overwritten`.slice(0, 240),
       });
+      return {
+        ok: false,
+        reason: 'DATABASE_RESTORE_FAILED',
+        detail: pg.detail ?? 'unknown error',
+        /*
+         * The vault import already ran (it precedes the replay), so report it. A
+         * partial restore shown as total failure is as misleading as the reverse:
+         * the operator needs to know their secrets were replaced.
+         */
+        restoredAliases: ctx.vaultCipher.listAliases().length,
+        restoredDataDirs: [],
+        zoneEnvRebuild: 'NOT_STARTED',
+        pgRestore: pg.status,
+        pgRestoreDetail: pg.detail,
+        configRestored: false,
+        stages: {
+          database: 'FAILED: ' + (pg.detail ?? 'unknown error').slice(0, 160),
+          vault: `replaced (${String(ctx.vaultCipher.listAliases().length)} aliases) BEFORE the database failed`,
+          dataDirs: 'not attempted',
+          config: 'not attempted',
+          zoneEnv: 'not attempted',
+        },
+      };
     }
 
     const restoredDataDirs: string[] = [];
@@ -338,6 +450,13 @@ export async function restoreTownBackup(
       });
     });
 
+    /*
+     * Per-stage status, not one boolean.
+     *
+     * The console needs to show "database: restored / vault: 12 aliases / zones,
+     * depot: restored / config: not in this bundle" so a partial restore is visible
+     * as partial. `ok: true` now means every stage that was attempted succeeded.
+     */
     return {
       ok: true,
       restoredAliases: aliases.length,
@@ -346,6 +465,13 @@ export async function restoreTownBackup(
       pgRestore: pg.status,
       pgRestoreDetail: pg.detail,
       configRestored,
+      stages: {
+        database: pg.status,
+        vault: `restored (${String(aliases.length)} aliases)`,
+        dataDirs: restoredDataDirs.length > 0 ? restoredDataDirs.join(', ') : 'none in bundle',
+        config: configRestored ? 'restored' : 'not in bundle',
+        zoneEnv: 'rebuild started in background',
+      },
     };
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
