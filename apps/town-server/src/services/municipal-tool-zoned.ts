@@ -557,11 +557,27 @@ async function cascadeNexus(
   const nodeId = String(args['nodeId'] ?? '');
   if (!nodeId) return { content: 'ERROR: nodeId is required', productive: false };
 
+  /*
+   * No verifier means no health claim (F21).
+   *
+   * `cascadeSyncAndVerify` falls back to "pointer-sync-ok" when it is given no
+   * verifier: the graph turned green for nodes nobody checked. An agent tool has no
+   * way to probe a downstream resource, so it says so instead of inventing a pass.
+   */
   const result = await withTransaction(deps.pool, (client) =>
-    deps.nexus.cascadeSyncAndVerify(client, nodeId, {
-      ...(args['endpointUrl'] ? { endpointUrl: String(args['endpointUrl']) } : {}),
-      ...(args['secretAlias'] ? { secretAlias: String(args['secretAlias']) } : {}),
-    }),
+    deps.nexus.cascadeSyncAndVerify(
+      client,
+      nodeId,
+      {
+        ...(args['endpointUrl'] ? { endpointUrl: String(args['endpointUrl']) } : {}),
+        ...(args['secretAlias'] ? { secretAlias: String(args['secretAlias']) } : {}),
+      },
+      async () => ({
+        ok: false,
+        detail:
+          'unverified: an agent tool cannot probe downstream resources; run a real probe before treating the pointer as health',
+      }),
+    ),
   );
 
   return {

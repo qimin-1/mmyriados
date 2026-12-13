@@ -440,6 +440,17 @@ export class ModelRouter {
     },
   ): Promise<StreamChatResult> {
     const preFlight = await this.quotaLedger.checkPreFlight(request.quotaContext);
+    /*
+     * Reserve before the stream, exactly as the blocking path does (F09).
+     *
+     * `chatCompletion` gained the reservation and this one did not, so the concurrency
+     * guarantee held only for a call the product does not use: every chat turn in the
+     * UI is streamed. Ten simultaneous turns therefore all passed `checkPreFlight` on
+     * the same under-limit ledger, which is the over-spend T06 describes.
+     */
+    const reservation = this.quotaLedger
+      ? await this.reserveForRequest(request)
+      : { kind: 'none' as const };
     const candidates = await this.resolveCandidates({
       modelKind: 'CHAT',
       modelId: request.modelId,
@@ -448,6 +459,7 @@ export class ModelRouter {
     });
 
     if (candidates.length === 0) {
+      await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
       throw new NoHealthyModelError(
         `No healthy CHAT model available (modelId=${request.modelId ?? 'auto'}, tag=${request.routingTag ?? 'any'})`,
       );
@@ -521,6 +533,11 @@ export class ModelRouter {
           latencyMs: streamed.latencyMs,
           tokensPerSec: streamed.tokensPerSec,
         });
+        await this.releaseReservation(
+          reservation,
+          streamed.usage.totalTokens,
+          request.quotaContext?.ownerTimezone,
+        );
 
         return streamed;
       } catch (err) {
@@ -534,10 +551,13 @@ export class ModelRouter {
           lastError = err;
           continue;
         }
+        // Nothing was billed on this attempt, so the reservation goes back.
+        await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
         throw err;
       }
     }
 
+    await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
     throw lastError ?? new NoHealthyModelError('All candidate CHAT models failed or entered cooldown');
   }
 

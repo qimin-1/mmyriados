@@ -202,9 +202,17 @@ export async function checkDeleteBoundary(input: {
   let approvalRequestId: string | undefined;
   if (input.recordApprovalIfBlocked && input.pool) {
     const res = await input.pool.query(
+      /*
+       * The deadline is computed by the database (F17).
+       *
+       * kernel-core/zone-gateway must not depend on the server's own helpers, and a
+       * client-clock deadline could disagree with the decision guard's `NOW()`. A
+       * row created here is decidable for twelve hours and then it is not.
+       */
       `INSERT INTO approval_requests (
-        task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args
-      ) VALUES ($1, $2, $3, 'DELETE_OP', $4, $5::jsonb)
+        task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args,
+        status, expires_at
+      ) VALUES ($1, $2, $3, 'DELETE_OP', $4, $5::jsonb, 'PENDING', NOW() + INTERVAL '12 hours')
       RETURNING approval_id`,
       [
         input.taskId,

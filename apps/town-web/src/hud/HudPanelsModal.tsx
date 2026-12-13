@@ -367,8 +367,33 @@ function SettingsPanel() {
   const handleRestoreBackup = async () => {
     if (!passphrase.trim() || !restorePath.trim()) return;
     try {
-      await townApi.restoreBackup(passphrase.trim(), restorePath.trim());
-      addToast({ title: '搬家包恢复成功', message: '密钥已完成无感重封装', level: 'info' });
+      const result = await townApi.restoreBackup(passphrase.trim(), restorePath.trim());
+      /*
+       * Read the per-stage result (F02).
+       *
+       * The route used to answer `ok: true` for a restore whose database replay had
+       * failed — the vault was replaced, the data tree was untouched, and this toast
+       * still said "成功". A partial restore must be shown as partial.
+       */
+      const database = result.pgRestore ?? 'UNKNOWN';
+      const stagesText = result.stages
+        ? Object.entries(result.stages)
+            .map(([stage, state]) => `${stage}: ${state}`)
+            .join(' · ')
+        : '（未提供分项状态）';
+      if (result.ok) {
+        addToast({
+          title: '搬家包恢复完成',
+          message: `数据库 ${database} · ${stagesText}`,
+          level: 'info',
+        });
+      } else {
+        addToast({
+          title: '搬家包只恢复了一部分',
+          message: `数据库 ${database} · ${stagesText}`,
+          level: 'error',
+        });
+      }
     } catch (err) {
       addToast({ title: '恢复失败', message: err instanceof Error ? err.message : '失败', level: 'error' });
     }

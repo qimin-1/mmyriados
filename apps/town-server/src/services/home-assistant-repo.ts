@@ -69,8 +69,9 @@ export async function parkHaServiceCall(
   await pool.query(
     `INSERT INTO approval_requests
        (approval_id, task_id, agent_id, zone_id, risk_category,
-        action_summary, frozen_call_args, status)
-     VALUES ($1, NULL, $2, 'zone.perception', 'PROD_CONFIG', $3, $4::jsonb, 'PENDING')`,
+        action_summary, frozen_call_args, status, expires_at)
+     VALUES ($1, NULL, $2, 'zone.perception', 'PROD_CONFIG', $3, $4::jsonb, 'PENDING',
+             NOW() + INTERVAL '12 hours')`,
     [input.approvalId, input.requestedBy, input.actionSummary, JSON.stringify(input.frozenArgs)],
   );
 }

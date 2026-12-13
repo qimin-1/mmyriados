@@ -58,6 +58,19 @@ export interface WakeDeps {
    */
   patrolTools?: readonly unknown[];
   /**
+   * Hands a queued task to the executor and reports whether it really started.
+   *
+   * Without this the wake could only announce an existing backlog. Finding a QUEUED
+   * row is not work: the row needs a `TASK_DISPATCH`, and the executor is the thing
+   * that turns one into a run (F13).
+   */
+  dispatchQueuedTask?: (input: {
+    readonly taskId: string;
+    readonly agentId: string;
+    readonly zoneId: string;
+    readonly reason: string;
+  }) => Promise<boolean>;
+  /**
    * Runs one tool call from the patrol, using the same dispatcher every other
    * agent step uses, so RBAC and workspace rules apply unchanged.
    */
@@ -82,41 +95,15 @@ export interface ScheduledWakeResult {
   readonly summary: string;
 }
 
-/** Marks a schedule's wake as productive or not; the ticker reads the streak. */
-/** Consecutive empty runs before the interval doubles (spec default 3). */
-const NOOP_BACKOFF_THRESHOLD = 3;
-
-export async function markScheduleOutcome(
-  pool: Pool,
-  scheduleId: string,
-  productive: boolean,
-): Promise<void> {
-  if (productive) {
-    // Real work happened: reset the streak and the factor together.
-    await pool.query(
-      `UPDATE agent_schedules
-          SET consecutive_noop_runs = 0, current_backoff_factor = 1
-        WHERE schedule_id = $1`,
-      [scheduleId],
-    );
-    return;
-  }
-
-  // Increment the streak and, once it reaches the threshold, double the factor.
-  // Without the second half the streak was recorded but never acted on, so a
-  // schedule that kept producing nothing kept running at full cadence.
-  await pool.query(
-    `UPDATE agent_schedules
-        SET consecutive_noop_runs = consecutive_noop_runs + 1,
-            current_backoff_factor = CASE
-              WHEN consecutive_noop_runs + 1 >= $2
-                THEN LEAST(current_backoff_factor * 2, 16)
-              ELSE current_backoff_factor
-            END
-      WHERE schedule_id = $1`,
-    [scheduleId, NOOP_BACKOFF_THRESHOLD],
-  );
-}
+/*
+ * There is no producer-side backoff here (F14).
+ *
+ * This module used to export `markScheduleOutcome`, which incremented the no-op
+ * streak and doubled the factor up to 16 on its own. The chrono engine's
+ * `advanceSchedule` does the same thing for the same row, so the same empty run was
+ * counted twice. The engine is the single owner: it is the one place that knows the
+ * next planned time, and it caps the factor at 8 as the spec requires.
+ */
 
 /**
  * Runs one scheduled wakeup.
@@ -156,8 +143,16 @@ export async function runScheduledWake(
     }
   }
 
-  // A wake with an agent that has queued work is productive by definition: it
-  // hands the work to the executor.
+  /*
+   * Finding a QUEUED task is not work (F13).
+   *
+   * The branch below used to publish a visual frame and return `productive: true`
+   * without dispatching anything, so a wake that merely noticed a backlog cleared
+   * the no-op streak. A backlog in the DB may also belong to another dispatcher's
+   * CURRENT run, which made "someone else took it" look like this wake's output.
+   * The hand-off below goes through the executor; productivity is reported only if
+   * it actually accepted the task.
+   */
   const queued = await deps.pool.query<{ task_id: string }>(
     `SELECT task_id FROM tasks
       WHERE assigned_agent_id = $1 AND status = 'QUEUED'
@@ -167,12 +162,27 @@ export async function runScheduledWake(
   const taskId = queued.rows[0]?.task_id;
 
   if (taskId) {
+    const dispatched =
+      (await deps.dispatchQueuedTask?.({
+        taskId,
+        agentId: input.agentId,
+        zoneId: input.zoneId,
+        reason: input.wakeReason,
+      })) ?? false;
     deps.wsHub.publishVisual('SCHEDULE_WAKE_DISPATCHED', {
       agentId: input.agentId,
       taskId,
       wakeReason: input.wakeReason,
+      dispatched,
     });
-    return { productive: true, summary: `dispatched queued task ${taskId}` };
+    /*
+     * A task the executor refused (no agent, parked, already finished) is reported
+     * as found-but-not-run, not as output. It is also NOT a noop: the wake did
+     * reach a real queued row, so the streak should neither advance nor reset on it.
+     */
+    return dispatched
+      ? { productive: true, summary: `dispatched queued task ${taskId}` }
+      : { productive: false, summary: `queued task ${taskId} was not dispatched` };
   }
 
   /*

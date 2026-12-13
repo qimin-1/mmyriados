@@ -19,22 +19,18 @@ import { decideApprovalTx } from './services/approval-decision.js';
 import { approvalDeps } from './services/approval-deps.js';
 import { runBootRecovery } from './services/boot-recovery.js';
 import { createHumanAssistNotifier } from './services/human-assist.js';
+import { createSecretParkGate, createZoneRegisterGate } from './services/foundry-approvals.js';
 import { readEmergencyStop } from './services/emergency-stop.js';
 import { installShutdownHandlers } from './services/shutdown-hooks.js';
 import { drainEventBatch } from './services/event-drain.js';
 import { ReviewerRunner } from './services/reviewer-runner.js';
-import { markScheduleOutcome, runScheduledWake } from './services/schedule-wake.js';
+import { runScheduledWake } from './services/schedule-wake.js';
 import { KERNEL_TOOL_DEFINITIONS } from './services/kernel-tools.js';
 import { createChatToolEntryPoints } from './services/chat-tool-wiring.js';
 import { createReviewerGateway } from './services/reviewer-gateway.js';
 import { createPatrolToolRunner } from './services/patrol-tools.js';
 import { promoteHorizonForClosedTask } from './services/scout-brief.js';
 import { buildWorldDigest } from './services/world-digest.js';
-import { decideZoneAdmission } from './services/zone-admission-policy.js';
-import {
-  decideSecretPark,
-  findMissingSecrets,
-} from './services/zone-secret-requirement.js';
 import { FoundryOrchestrator } from './services/foundry-orchestrator.js';
 import { scoutForWish } from './services/foundry-scout.js';
 import { FoundryAuthor } from './services/foundry-author.js';
@@ -137,120 +133,12 @@ async function main(): Promise<void> {
      * modes. The mode is read per publish, so switching it in the console
      * applies to the next build without a restart.
      */
-    gateZoneRegister: async (input: {
-      zoneId: string;
-      displayName: string;
-      stagedDir: string;
-      taskId: string;
-    }) => {
-      const mode = await ctx.configStore
-        .getValue('global.autonomy_mode')
-        .then((value) => (typeof value === 'string' ? value : 'FULL_OPEN_SANDBOX'))
-        .catch(() => 'FULL_OPEN_SANDBOX');
-
-      const decision = decideZoneAdmission({
-        zoneId: input.zoneId,
-        displayName: input.displayName,
-        stagedDir: input.stagedDir,
-        autonomyMode: mode as 'FULL_OPEN_SANDBOX' | 'BALANCED_GUARDED' | 'STRICT_SUPERVISED',
-      });
-      if (!decision.requiresApproval || !decision.request) {
-        return { requiresApproval: false, reason: decision.reason };
-      }
-
-      // Recording the request lives here, next to the other approval writers, so
-      // the policy module stays free of statements.
-      const res = await pool.query<{ approval_id: string }>(
-        `INSERT INTO approval_requests
-           (task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'PENDING')
-         RETURNING approval_id`,
-        [
-          input.taskId,
-          decision.request.agentId,
-          decision.request.zoneId,
-          decision.request.riskCategory,
-          decision.request.actionSummary,
-          JSON.stringify({ ...decision.request.frozenCallArgs, stagedDir: input.stagedDir }),
-        ],
-      );
-      const approvalId = res.rows[0]!.approval_id;
-      ctx.wsHub.publishAlert('APPROVAL_REQUIRED', {
-        approvalId,
-        riskCategory: 'NEW_ZONE_INSTALL',
-        zoneId: input.zoneId,
-        actionSummary: decision.request.actionSummary,
-      });
-      return { requiresApproval: true, approvalId, reason: decision.reason };
-    },
-    /**
+    gateZoneRegister: createZoneRegisterGate(ctx, pool),
+    /*
      * Spec §7.2 step 4: a manifest that names secrets the vault lacks parks the
-     * build. The manifest is read from the staged package, not from `zones`,
-     * because nothing is registered yet.
+     * build. Both gates live in `./services/foundry-approvals`.
      */
-    parkForMissingSecrets: async (input: {
-      zoneId: string;
-      displayName: string;
-      stagedDir: string;
-      taskId: string;
-    }) => {
-      // `node:fs` here is the synchronous API; the manifest is small and this
-      // runs once per published zone.
-      let manifestRaw: string;
-      try {
-        manifestRaw = fs.readFileSync(path.join(input.stagedDir, 'zone.manifest.json'), 'utf8');
-      } catch {
-        return { requiresOwner: false, reason: 'no manifest to inspect' };
-      }
-
-      let declared: string[] = [];
-      try {
-        const parsed = JSON.parse(manifestRaw) as { allowed_secret_aliases?: unknown };
-        declared = Array.isArray(parsed.allowed_secret_aliases)
-          ? parsed.allowed_secret_aliases.filter((a): a is string => typeof a === 'string')
-          : [];
-      } catch {
-        return { requiresOwner: false, reason: 'manifest is not valid JSON' };
-      }
-      if (declared.length === 0) return { requiresOwner: false, reason: 'zone declares no secrets' };
-
-      const report = findMissingSecrets({
-        declaredAliases: declared,
-        configured: (alias) => ctx.vaultCipher.hasSecret(alias),
-      });
-      const park = decideSecretPark({
-        zoneId: input.zoneId,
-        displayName: input.displayName,
-        report,
-      });
-      if (!park.requiresApproval || !park.request) {
-        return { requiresOwner: false, reason: park.reason };
-      }
-
-      const res = await pool.query<{ approval_id: string }>(
-        `INSERT INTO approval_requests
-           (task_id, agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'PENDING')
-         RETURNING approval_id`,
-        [
-          input.taskId,
-          park.request.agentId,
-          park.request.zoneId,
-          park.request.riskCategory,
-          park.request.actionSummary,
-          JSON.stringify({ ...park.request.frozenCallArgs, stagedDir: input.stagedDir }),
-        ],
-      );
-      const approvalId = res.rows[0]!.approval_id;
-      // The console turns this into the vault intake card; the phone shows a card.
-      ctx.wsHub.publishAlert('VAULT_SECRET_REQUIRED', {
-        approvalId,
-        zoneId: input.zoneId,
-        aliases: park.request.frozenCallArgs['vaultIntakeAliases'],
-        summary: park.request.actionSummary,
-      });
-      return { requiresOwner: true, approvalId, reason: park.reason };
-    },
+    parkForMissingSecrets: createSecretParkGate(ctx, pool),
     author: new FoundryAuthor({
       piCliPath: foundryPiCliPath,
       agentDir: path.join(ctx.dataDir, 'zones', 'zone.foundry', 'runtime', '.pi-agent'),
@@ -285,11 +173,20 @@ async function main(): Promise<void> {
      * Real `git clone` for import-repo tasks. Without it the task scaffolded a
      * blank template and told the agent to import a repo that was never fetched.
      */
-    cloneUpstream: async (repoUrl: string, targetDir: string) => {
+    cloneUpstream: async (repoUrl: string, targetDir: string, branch?: string) => {
       const proxy = await ctx.configStore.getValue('network.proxy_url').catch(() => null);
+      /*
+       * The branch has to reach git (F19).
+       *
+       * The orchestrator has passed it as a third argument since the port gained one,
+       * but this closure declared only two parameters, so the value was silently
+       * dropped and `git clone` landed on the upstream default — the build then used a
+       * revision the owner never picked.
+       */
       return cloneUpstreamRepo({
         repoUrl,
         targetDir,
+        ...(branch === undefined || branch.length === 0 ? {} : { branch }),
         timeoutMs: 120_000,
         ...(typeof proxy === 'string' && proxy ? { proxyUrl: proxy } : {}),
       });
@@ -689,8 +586,22 @@ async function main(): Promise<void> {
     // Perception triage is the one dispatcher path that needs a model: it judges
     // the urgency of untrusted sensor text. Everything else stays deterministic.
     modelRouter: ctx.modelRouter as never,
+    /*
+     * The chrono engine owns the no-op streak (F14).
+     *
+     * A second partial UPDATE in `schedule-wake.ts` doubled the factor on its own
+     * while this engine advanced the next run from the same row, so one empty run
+     * was counted twice and the two caps disagreed. `recordRunOutcome` is the one
+     * function that knows the planned time, the streak and the cap together.
+     */
     markScheduleOutcome: async (scheduleId: string, productive: boolean) => {
-      await markScheduleOutcome(pool, scheduleId, productive);
+      const tz = String(
+        await ctx.configStore
+          .getValue('global.owner_timezone')
+          .then((v) => (typeof v === 'string' && v ? v : 'Asia/Shanghai'))
+          .catch(() => 'Asia/Shanghai'),
+      );
+      await ctx.chrono.recordRunOutcome(pool, scheduleId, productive, tz);
     },
     runScheduledWake: async (input) =>
       runScheduledWake(
@@ -712,6 +623,23 @@ async function main(): Promise<void> {
            */
           patrolTools: KERNEL_TOOL_DEFINITIONS,
           runPatrolTool: createPatrolToolRunner(pool, dispatcher),
+          /*
+           * F13: a wake that finds a QUEUED task has to hand it over.
+           *
+           * `runTask` is the executor's own entry point — the same one the
+           * TASK_DISPATCH handler calls — so there is one way a task starts. It
+           * returns void, so success is read back from the status the executor
+           * moved the row to: only a row that left QUEUED counts as dispatched.
+           */
+          dispatchQueuedTask: async ({ taskId }) => {
+            await taskExecutor.runTask(taskId);
+            const after = await pool.query<{ status: string }>(
+              'SELECT status FROM tasks WHERE task_id = $1',
+              [taskId],
+            );
+            const status = after.rows[0]?.status;
+            return status !== undefined && status !== 'QUEUED';
+          },
         },
         input,
       ),

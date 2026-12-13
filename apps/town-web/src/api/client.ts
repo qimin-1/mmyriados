@@ -17,8 +17,9 @@ import type {
   TownZone,
 } from '../types/town';
 import type { WeatherReport } from '../world/worldTypes';
+import { dispatchMechanicHeal } from './heal-router.js';
 import { screenApi } from './screen-api.js';
-import { ApiError, requestJson } from './request';
+import { requestJson } from './request';
 import { reusePartialBatch } from './batch-partial';
 import { promptApi } from './prompt-api';
 import { vaultApi } from './vault-api';
@@ -761,7 +762,13 @@ export const townApi = {
     };
   },
   restoreBackup: (transferPassphrase: string, bundleBase64: string) =>
-    requestJson<{ ok: boolean; pgRestore?: string; configRestored?: boolean }>(
+    requestJson<{
+      ok: boolean;
+      pgRestore?: string;
+      pgRestoreDetail?: string;
+      configRestored?: boolean;
+      stages?: Record<string, string>;
+    }>(
       '/api/backup/restore',
       {
         method: 'POST',
@@ -769,25 +776,8 @@ export const townApi = {
       },
     ),
 
-  /**
-   * Heals the failing task named by a heal action id. The button used to POST
-   * `/api/foundry/wish`, starting a new zone build instead of fixing anything (F24).
-   */
-  dispatchMechanicHeal: (healActionId: string) => {
-    const taskId = healActionId.startsWith('task:') ? healActionId.slice('task:'.length) : '';
-    if (taskId.length === 0) {
-      return Promise.reject(
-        new ApiError(
-          400,
-          `无法定位要修复的工单（heal id: ${healActionId}）。请打开该异常详情后重试。`,
-        ),
-      );
-    }
-    return requestJson<{ ok: boolean; message?: string }>(
-      `/api/tasks/${encodeURIComponent(taskId)}/heal`,
-      { method: 'POST' },
-    );
-  },
+  // Routing a heal id to the object it names lives in ./heal-router (F24).
+  dispatchMechanicHeal: (healActionId: string) => dispatchMechanicHeal(requestJson, healActionId),
 };
 
 // The socket client moved to ./ws-client (tail: line-count rail). Re-exported

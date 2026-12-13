@@ -214,6 +214,25 @@ export function registerStrategyRoutes(app: FastifyInstance, ctx: TownServerCont
     if (!exists) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: 'War room not found' });
     }
+    /*
+     * Judge the round table's state BEFORE writing it (F11).
+     *
+     * The guard used to read the status the UPDATE had just produced, which was
+     * self-defeating twice: an abort was committed and then answered 409, and a
+     * table that had already been decided was silently re-decided.
+     */
+    if (exists.status === 'ABORTED') {
+      return reply.code(409).send({
+        error: 'WAR_ROOM_ABORTED',
+        message: 'this round table was aborted; a closed table takes no further verdict',
+      });
+    }
+    if (exists.status === 'RESOLVED') {
+      return reply.code(409).send({
+        error: 'WAR_ROOM_ALREADY_RESOLVED',
+        message: 'this round table already has a resolution; a second verdict is refused',
+      });
+    }
     const session = await withTransaction(ctx.pool, (client) =>
       warRoom.resolveWarRoom(client, id, parsed.data.finalResolution, parsed.data.status),
     );
@@ -222,21 +241,32 @@ export function registerStrategyRoutes(app: FastifyInstance, ctx: TownServerCont
     // best-effort on purpose — the resolution itself is already committed, and a
     // failing archive write must not make the caller think the verdict was lost.
     /*
-     * An aborted or still-open round table gets no cascade.
+     * An abort records the abort and stops (F11).
      *
      * The archive/campaign/revisit chain ran for every resolve, so an ABORTED session
      * whose trigger already named a campaign left the goal alive — the live database
-     * has exactly that pair. Only a genuine resolution creates downstream objects;
-     * an abort records the abort and stops.
+     * has exactly that pair. An abort creates no goal, no schedule and no revisit.
      */
     if (session.status === 'ABORTED') {
-      return reply.code(409).send({
-        error: 'WAR_ROOM_ABORTED',
-        message: 'this round table was aborted; re-open it before resolving, and no goal was created',
+      ctx.wsHub.publishVisual('WAR_ROOM_ABORTED', {
+        warRoomId: session.warRoomId,
+        abortDetail: session.finalResolution,
       });
+      const aborted: WarRoomAbortResult = { ok: true, aborted: true };
+      return { session, cascade: aborted };
     }
 
-    const cascade = await applyWarRoomCascade(ctx, session).catch((err: unknown) => ({
+    /*
+     * One transaction for archive + campaign + link (F11).
+     *
+     * As three statements on the pool they could half-apply: the campaign row
+     * inserted, then the war-room link failing, leaving a goal whose origin was never
+     * recorded. The revisit alarm stays outside the transaction because it is a
+     * separate service with its own id.
+     */
+    const cascade = await withTransaction(ctx.pool, (client) =>
+      applyWarRoomCascade(ctx, client, session),
+    ).catch((err: unknown) => ({
       ok: false as const,
       error: err instanceof Error ? err.message : 'cascade failed',
     }));
@@ -273,6 +303,14 @@ interface WarRoomCascadeResult {
   readonly dossierEventId: number;
   readonly campaignId: string | null;
   readonly revisitScheduleId: string | null;
+  /** Present when the decree was archived but its follow-up alarm failed. */
+  readonly revisitError?: string;
+}
+
+/** What an aborted round table produces: a record, and nothing downstream. */
+interface WarRoomAbortResult {
+  readonly ok: true;
+  readonly aborted: true;
 }
 
 /**
@@ -284,6 +322,8 @@ interface WarRoomCascadeResult {
  */
 async function applyWarRoomCascade(
   ctx: TownServerContext,
+  /** The transaction client: the three writes below must land together. */
+  db: import('pg').PoolClient,
   session: {
     readonly warRoomId: string;
     readonly campaignId: string | null;
@@ -301,7 +341,7 @@ async function applyWarRoomCascade(
 
   // 1) Five-level archive: the verdict becomes a level-5 original voucher under a
   //    "war room verdict" case file, so the ministry annals can be drilled down to it.
-  const archived = await appendArchiveEvent(ctx.pool, {
+  const archived = await appendArchiveEvent(db as unknown as import('pg').Pool, {
     eventCategory: 'WAR_ROOM_VERDICT',
     sourceId: session.warRoomId,
     summaryText: `圆桌拍板 [${session.status}] ${session.topic}: ${resolutionText}`,
@@ -325,7 +365,7 @@ async function applyWarRoomCascade(
   //    belongs to one, otherwise register the verdict as its own campaign.
   let campaignId = session.campaignId;
   if (campaignId === null) {
-    const created = await ctx.pool.query<{ campaign_id: string }>(
+    const created = await db.query<{ campaign_id: string }>(
       `INSERT INTO campaigns (title, user_raw_goal, status, trigger_spec, outcome_metrics_json)
        VALUES ($1, $2, 'ACTIVE', $3::jsonb, $4::jsonb)
        RETURNING campaign_id`,
@@ -337,12 +377,12 @@ async function applyWarRoomCascade(
       ],
     );
     campaignId = created.rows[0]!.campaign_id;
-    await ctx.pool.query(
+    await db.query(
       `UPDATE war_room_sessions SET campaign_id = $2 WHERE war_room_id = $1`,
       [session.warRoomId, campaignId],
     );
   } else {
-    await ctx.pool.query(
+    await db.query(
       `UPDATE campaigns
        SET outcome_metrics_json = outcome_metrics_json || $2::jsonb,
            updated_at = NOW()
@@ -356,18 +396,35 @@ async function applyWarRoomCascade(
   const ownerTz = String(
     await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai'),
   );
-  const revisit = await ctx.chrono.createSchedule(ctx.pool, {
-    scheduleKind: 'AI_SELF_TIMER',
-    creatorAgentId: session.convenerAgentId,
-    targetAgentId: session.convenerAgentId,
-    zoneId: 'zone.citadel',
-    triggerMode: 'DELAY_ONCE',
-    delayMinutes: 24 * 60,
-    wakeReason: `圆桌法令回访：${session.topic.slice(0, 120)}`,
-    maxRuns: 1,
-    perRunTokenBudget: 20_000,
-    timeZone: ownerTz,
-  }).catch(() => null);
+  /*
+   * The revisit alarm is reported, never silently dropped (F11).
+   *
+   * It used to be `.catch(() => null)`, so a decree that could not schedule its own
+   * follow-up looked identical to one that did. The decree itself is still valid —
+   * the alarm is a separate service — so the failure travels with the result.
+   */
+  let revisit: { scheduleId: string } | null = null;
+  let revisitError: string | undefined;
+  try {
+    revisit = await ctx.chrono.createSchedule(ctx.pool, {
+      scheduleKind: 'AI_SELF_TIMER',
+      creatorAgentId: session.convenerAgentId,
+      targetAgentId: session.convenerAgentId,
+      zoneId: 'zone.citadel',
+      triggerMode: 'DELAY_ONCE',
+      delayMinutes: 24 * 60,
+      wakeReason: `圆桌法令回访：${session.topic.slice(0, 120)}`,
+      maxRuns: 1,
+      perRunTokenBudget: 20_000,
+      timeZone: ownerTz,
+    });
+  } catch (err) {
+    revisitError = err instanceof Error ? err.message : 'revisit schedule failed';
+    ctx.wsHub.publishAlert('TOAST_ERROR', {
+      reason: `圆桌法令已归档，但回访排班失败: ${revisitError}`.slice(0, 240),
+      warRoomId: session.warRoomId,
+    });
+  }
 
   ctx.wsHub.publishVisual('WAR_ROOM_RESOLVED', {
     warRoomId: session.warRoomId,
@@ -381,6 +438,7 @@ async function applyWarRoomCascade(
     dossierEventId: archived.event.eventId,
     campaignId,
     revisitScheduleId: revisit?.scheduleId ?? null,
+    ...(revisitError === undefined ? {} : { revisitError }),
   };
 }
 }

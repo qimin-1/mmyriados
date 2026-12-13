@@ -2,6 +2,7 @@ import { AutonomyModeSchema } from '@ai-town/shared-types';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
+import { approvalExpiresAt } from '../services/approval-ttl.js';
 import { isDestructiveTool } from '../services/delete-intent.js';
 import { isMunicipalTool } from '../services/municipal-tool-executor.js';
 import { readZoneToolsMap } from '../services/zone-tools-map.js';
@@ -259,14 +260,15 @@ export function registerZonesFoundryRoutes(
 
     const approvalRes = await ctx.pool.query<{ approval_id: string }>(
       `INSERT INTO approval_requests
-         (agent_id, zone_id, risk_category, action_summary, frozen_call_args, status)
-       VALUES ($1, $2, 'DELETE_OP', $3, $4::jsonb, 'PENDING')
+         (agent_id, zone_id, risk_category, action_summary, frozen_call_args, status, expires_at)
+       VALUES ($1, $2, 'DELETE_OP', $3, $4::jsonb, 'PENDING', $5)
        RETURNING approval_id`,
       [
         request.townUser?.username ?? 'OWNER',
         id,
         `Permanent delete zone ${id}`,
         JSON.stringify({ action: 'DELETE_ZONE', zoneId: id }),
+        approvalExpiresAt(),
       ],
     );
     const approvalId = approvalRes.rows[0]!.approval_id;

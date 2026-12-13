@@ -507,10 +507,16 @@ export function registerKnowledgeBackupRoutes(
   });
 
   app.post('/api/depot/cleanup', async () => {
-    const res = await ctx.pool.query(
-      `DELETE FROM depot_artifacts WHERE is_pinned = FALSE AND expires_at IS NOT NULL AND expires_at < NOW()`,
-    );
-    return { ok: true, deletedCount: res.rowCount ?? 0 };
+    /*
+     * Same prune as the ticker, not a bare DELETE (F07).
+     *
+     * The old statement removed the row and left the file: it ignored `is_pinned`'s
+     * referrers entirely and produced orphan files on disk. `pruneTemporaryArtifacts`
+     * checks references (task outputs, chat attachments, frozen approvals, pins),
+     * unlinks the file, then deletes the row — the two paths now share one rule.
+     */
+    const removed = await ctx.depot.pruneTemporaryArtifacts(7);
+    return { ok: true, deletedCount: removed };
   });
 
   app.get('/api/telemetry/overview', async () => {

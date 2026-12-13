@@ -63,6 +63,9 @@ class EdgeUploaderService : Service() {
      */
     private var telemetryJob: Job? = null
 
+    /** Rows per drain page: 50 matches the handoff's measured batch. */
+    private val PAGE_SIZE = 50
+
     /** Consecutive failed attempts; drives the backoff below. */
     private var attempt = 0
 
@@ -381,14 +384,37 @@ class EdgeUploaderService : Service() {
         )
     }
 
-    /** Sends every queued row once; acked rows are deleted by the listener. */
+    /**
+     * Sends the queued rows, page by page; acked rows are deleted by the listener.
+     *
+     * One page of 50 is not the whole queue: measured in the handoff, a single
+     * reconnect with 121 queued events sent 50 and left 71 waiting until some unrelated
+     * event or reconnect happened to trigger another drain. The loop below keeps going
+     * while pages keep emptying, and stops as soon as a page makes no progress — which
+     * is what happens when the socket's buffer is full or the ACKs have not arrived
+     * yet. Nothing here waits on the ACK: the send is idempotent and the ACK deletes.
+     */
     private suspend fun drainOnce() {
         val ws = socket ?: return
         if (!connected.get()) return
         val dao = TownDatabaseProvider.get(applicationContext).pendingEvents()
-        val batch = dao.peek(50)
-        for (event in batch) {
-            ws.send(toFrame(event))
+        var previousFirstId: String? = null
+        while (true) {
+            if (!connected.get()) return
+            val batch = dao.peek(PAGE_SIZE)
+            if (batch.isEmpty()) return
+            /*
+             * A page whose head did not move means the ACKs for it have not landed:
+             * re-sending the same rows adds nothing (the receipt is idempotent, but the
+             * socket buffer is finite), so leave the rest for the next tick.
+             */
+            val firstId = batch.first().idempotencyId
+            if (firstId == previousFirstId) return
+            previousFirstId = firstId
+            for (event in batch) {
+                ws.send(toFrame(event))
+            }
+            if (batch.size < PAGE_SIZE) return
         }
     }
 

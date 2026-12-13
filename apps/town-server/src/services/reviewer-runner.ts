@@ -162,13 +162,20 @@ export class ReviewerRunner {
       [reviewerId],
     );
     if (reviewerRes.rows.length === 0) {
-      // A missing reviewer must not deadlock the queue: close it and say why.
-      await this.closeWithoutReviewer(taskId, `reviewer ${reviewerId} not found`);
+      /*
+       * A missing reviewer parks the task, it does not finish it (F03).
+       *
+       * `closeWithoutReviewer` marked the row COMPLETED, so a task nobody ever
+       * inspected was recorded as passed — exactly the "缺人也能结案" the handoff
+       * forbids. The task stays VERIFY_PENDING with the reason on it, the agent is
+       * released so the zone is not blocked, and the owner is told who to appoint.
+       */
+      await this.parkWithoutReviewer(taskId, `reviewer ${reviewerId} not found`);
       return {
         taskId,
         verdict: 'SKIPPED',
-        status: 'COMPLETED',
-        reason: `reviewer ${reviewerId} missing; closed without review`,
+        status: 'VERIFY_PENDING',
+        reason: `reviewer ${reviewerId} missing; task parked awaiting a reviewer`,
       };
     }
 
@@ -653,11 +660,20 @@ export class ReviewerRunner {
     });
   }
 
-  /** Closes a task whose reviewer cannot exist, so the queue never blocks. */
-  private async closeWithoutReviewer(taskId: string, why: string): Promise<void> {
+  /**
+   * Parks a task whose reviewer cannot exist.
+   *
+   * The row stays VERIFY_PENDING — a task nobody inspected is not a passed task —
+   * but the agent and its slot are released so the zone is not blocked, and the
+   * reason travels to the console instead of a 3D orb.
+   */
+  private async parkWithoutReviewer(taskId: string, why: string): Promise<void> {
     await this.deps.pool.query(
-      `UPDATE tasks SET status = 'COMPLETED', completed_at = NOW() WHERE task_id = $1`,
-      [taskId],
+      `UPDATE tasks
+          SET objective_spec = objective_spec || jsonb_build_object('parkedReason', $2::text),
+              updated_at = NOW()
+        WHERE task_id = $1`,
+      [taskId, why.slice(0, 300)],
     );
     /*
      * Through `releaseAgent`, not a hand-written UPDATE.
@@ -673,12 +689,13 @@ export class ReviewerRunner {
     for (const row of holders.rows) {
       if (row.assigned_agent_id) await releaseAgent(this.deps.pool, row.assigned_agent_id);
     }
-    // A closure is a closure: if this task was H1, the next plan still starts now.
-    if (this.deps.promoteHorizon) {
-      await this.deps.promoteHorizon(taskId).catch((err: unknown) =>
-        console.warn('[reviewer] horizon promotion failed: ' + (err instanceof Error ? err.message : 'unknown')),
-      );
-    }
+    /*
+     * The horizon does NOT advance here.
+     *
+     * Promotion is what moves a plan past a milestone, and this task has no verdict;
+     * advancing on a missing reviewer would let an uninspected result stand as the
+     * milestone's evidence (F03).
+     */
     this.deps.wsHub.publishVisual('TOAST_ERROR', { reason: why, taskId });
   }
 }

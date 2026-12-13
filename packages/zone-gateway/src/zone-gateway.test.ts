@@ -316,7 +316,10 @@ describe('ZoneGatewayService PG integration (ai_town_os_test)', () => {
         risk_category VARCHAR(32) NOT NULL,
         action_summary TEXT NOT NULL,
         frozen_call_args JSONB NOT NULL,
-        status VARCHAR(16) NOT NULL DEFAULT 'PENDING'
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+        -- Migration 0009: the decision guard refuses an expired approval, so the
+        -- fixture has to carry the column the production writer now sets.
+        expires_at TIMESTAMPTZ
       );
       INSERT INTO zones (zone_id, display_name, max_action_slots, lease_ttl_sec) VALUES
         ('zone.foundry', 'Foundry', 1, 180),

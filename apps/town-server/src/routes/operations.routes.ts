@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { withTransaction } from '@ai-town/kernel-core';
 import { recordPlaybookOutcome } from '@ai-town/municipal-zones';
 import { approveOrRejectTaskTx, recordInspectionProbeTx } from '@ai-town/zone-gateway';
+import { approvalExpiresAt } from '../services/approval-ttl.js';
 import type { TownServerContext } from '../context.js';
 
 /**
@@ -384,14 +385,15 @@ export function registerOperationsRoutes(
       await client.query(
         `INSERT INTO approval_requests
            (task_id, agent_id, zone_id, risk_category, action_summary,
-            frozen_call_args, status)
-         VALUES ($1, $2, $3, 'HUMAN_SCREEN_ASSIST', $4, $5::jsonb, 'PENDING')`,
+            frozen_call_args, status, expires_at)
+         VALUES ($1, $2, $3, 'HUMAN_SCREEN_ASSIST', $4, $5::jsonb, 'PENDING', $6)`,
         [
           id,
           task.assigned_agent_id ?? 'owner',
           zoneId,
           parsed.data.reason,
           JSON.stringify({ action: 'HUMAN_SCREEN_ASSIST', taskId: id, zoneId }),
+          approvalExpiresAt(),
         ],
       );
     });
