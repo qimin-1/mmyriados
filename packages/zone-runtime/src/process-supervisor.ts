@@ -192,6 +192,17 @@ export class ProcessSupervisor {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    /*
+     * A spawn failure (ENOENT for a missing bin, EACCES for a non-executable one)
+     * arrives as an `'error'` event, and an EventEmitter without a listener turns it
+     * into an uncaught exception — that killed the whole town server, not just the
+     * zone. Log it and let the health wait fail on its own deadline; the zone is
+     * removed from the map by the caller's error path.
+     */
+    child.once('error', (err: Error) => {
+      console.error(`[supervisor] spawn failed for ${spec.zoneId}: ${err.message}`);
+    });
+
     const now = Date.now();
     const record: AwakeZoneRecord = {
       zoneId: spec.zoneId,
@@ -266,6 +277,15 @@ export class ProcessSupervisor {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    /*
+     * Same reason as the long-lived spawn above: without an `'error'` listener a
+     * missing/non-executable bin raises an uncaught exception and takes the server
+     * down. The background path has no promise to reject, so it only reports.
+     */
+    child.once('error', (err: Error) => {
+      console.error('[supervisor] background spawn failed: ' + err.message);
+    });
+
     if (options.asyncBackground && options.jobId) {
       let tail = '';
       child.stdout?.on('data', (d: Buffer) => {
@@ -282,10 +302,17 @@ export class ProcessSupervisor {
       let stderr = '';
       let timedOut = false;
 
+      /*
+       * The timeout has to take the process tree, not just the direct child.
+       *
+       * A CLI that ignores SIGTERM used to hang this promise forever, and its
+       * grandchildren kept the ports and file locks (the next start then failed with
+       * EADDRINUSE that nothing explained). `killProcessTree` escalates to SIGKILL.
+       */
       const timer = options.timeoutMs
         ? setTimeout(() => {
             timedOut = true;
-            child.kill('SIGTERM');
+            void killProcessTree(child, { graceMs: 2000 }).catch(() => undefined);
           }, options.timeoutMs)
         : null;
 

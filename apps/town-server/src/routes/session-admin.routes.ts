@@ -104,12 +104,21 @@ export function registerSessionAdminRoutes(
   app.post('/api/sessions/:id/revoke', async (request, reply) => {
     const { id } = request.params as { id: string };
 
+    /*
+     * Scoped to the caller's own sessions.
+     *
+     * The statement matched any session id, so any authenticated account could log
+     * the operator — or every user — out by id. An OWNER may still act on another
+     * user's session, which is the only legitimate cross-user case.
+     */
+    const isOwner = request.townUser?.role === 'OWNER';
     const res = await ctx.pool.query<{ session_id: string; revoked_at: string | null }>(
       `UPDATE auth_sessions
           SET revoked_at = COALESCE(revoked_at, NOW())
         WHERE session_id = $1
+          AND ($2::boolean OR user_id = $3)
         RETURNING session_id, revoked_at`,
-      [id],
+      [id, isOwner, request.townUser?.userId ?? null],
     );
 
     const updated = res.rows[0];
@@ -133,13 +142,19 @@ export function registerSessionAdminRoutes(
       return reply.code(401).send({ error: 'UNAUTHORIZED', message: 'No session' });
     }
 
+    /*
+     * "Revoke others" means the caller's own other sessions, not everyone's.
+     *
+     * Without the user_id filter this button logged out every user in the town.
+     */
     const res = await ctx.pool.query(
       `UPDATE auth_sessions
           SET revoked_at = NOW()
         WHERE revoked_at IS NULL
           AND expires_at > NOW()
-          AND session_id <> $1`,
-      [currentId],
+          AND session_id <> $1
+          AND ($2::boolean OR user_id = $3)`,
+      [currentId, request.townUser?.role === 'OWNER', request.townUser?.userId ?? null],
     );
 
     return { ok: true, revokedCount: res.rowCount ?? 0, keptSessionId: currentId };

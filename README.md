@@ -42,7 +42,7 @@ pnpm install
 
 # 2. 执行数据库迁移（35 张核心表 + 不可篡改触发器）
 #    town-server 启动时也会自动调用 @ai-town/kernel-core 的 runMigrations(pool)
-npx tsx -e "import 'dotenv/config'; import { createPgPool, runMigrations } from '@ai-town/kernel-core'; const p = createPgPool(process.env.DATABASE_URL!); await runMigrations(p); await p.end();"
+npx tsx -e "import 'dotenv/config'; import { createDbPool, runMigrations } from '@ai-town/kernel-core'; const p = createPgPool(process.env.DATABASE_URL!); await runMigrations(p); await p.end();"
 
 # 3. 全量质量门禁（类型检查 + ESLint + Vitest 单元测试/防漂移测试 + 前后端构建）
 pnpm check

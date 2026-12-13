@@ -30,6 +30,11 @@ export class TownWsClient {
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private backoffMs = 1000;
+
+  /** Set once a connection has survived long enough to trust. */
+  private stableTimer: number | null = null;
+  /** Last inbound frame time, for half-open detection. */
+  private lastInboundAt = 0;
   private wsTicket: string | null = null;
   /** Bumped by every connect(); a mint that resolves late must not open a stale socket. */
   private attempt = 0;
@@ -80,16 +85,37 @@ export class TownWsClient {
       this.ws = socket;
 
       socket.onopen = () => {
-        this.backoffMs = 1000;
+        /*
+         * Backoff resets only after a connection has stayed up.
+         *
+         * Resetting it on every `open` meant an accept-then-drop cycle (server
+         * restart, code 1001) reconnected at ~1 Hz indefinitely. A connection that
+         * survives the stable window proves the endpoint works; one that drops
+         * immediately keeps the growing delay.
+         */
+        this.stableTimer = window.setTimeout(() => {
+          this.backoffMs = 1000;
+        }, 15_000);
         this.opts.onStatusChange?.(true);
+        this.lastInboundAt = Date.now();
         this.heartbeatTimer = window.setInterval(() => {
           if (this.ws?.readyState === WebSocket.OPEN) {
+            /*
+             * A half-open socket stays `OPEN` from the browser's point of view, so
+             * sending PING forever looked healthy while no frame arrived. If nothing
+             * has come back for two heartbeat windows, drop and reconnect.
+             */
+            if (Date.now() - this.lastInboundAt > 45_000) {
+              this.ws.close();
+              return;
+            }
             this.ws.send(JSON.stringify({ type: 'PING', ts: new Date().toISOString() }));
           }
         }, 20000);
       };
 
       socket.onmessage = (event) => {
+        this.lastInboundAt = Date.now();
         try {
           const parsed = JSON.parse(String(event.data)) as WsFrameEnvelope;
           if (parsed && typeof parsed.type === 'string' && parsed.channel) {
@@ -102,6 +128,10 @@ export class TownWsClient {
 
       socket.onclose = (event: CloseEvent) => {
         this.opts.onStatusChange?.(false);
+        if (this.stableTimer !== null) {
+          window.clearTimeout(this.stableTimer);
+          this.stableTimer = null;
+        }
         this.clearHeartbeat();
         /*
          * 4001 is the server's "your credential is not valid" (see the handshake in

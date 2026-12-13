@@ -74,6 +74,8 @@ export class EventQueueScheduler {
   private pollTimer: NodeJS.Timeout | null = null;
   private running = false;
   private draining = false;
+  /** Last drain failure, for diagnostics; a failure never stops the queue. */
+  private lastDrainError: string | null = null;
   private drainQueued = false;
 
   constructor(options: EventQueueSchedulerOptions = {}) {
@@ -487,7 +489,7 @@ export class EventQueueScheduler {
     this.listenClient = client;
 
     const triggerDrain = (): void => {
-      void this.drain(pool, handler);
+      void this.drainSafely(pool, handler);
     };
 
     client.on('notification', (msg: Notification) => {
@@ -520,6 +522,27 @@ export class EventQueueScheduler {
       } finally {
         client.release();
       }
+    }
+  }
+
+  /**
+   * One drain pass, never rejecting.
+   *
+   * `triggerDrain` calls this with `void`, and Node 24 treats an unhandled
+   * rejection as fatal (`--unhandled-rejections=throw`). A single transient DB error
+   * inside `claimPendingBatch`/`markDone` therefore killed the server process.
+   * The queue already has a fallback poll, so a failed pass is reported and retried
+   * on the next tick instead of taking the process down.
+   */
+  private async drainSafely(
+    pool: Pool,
+    handler: (events: QueuedEventRecord[]) => Promise<void>,
+  ): Promise<void> {
+    try {
+      await this.drain(pool, handler);
+    } catch (err) {
+      this.lastDrainError = err instanceof Error ? err.message : String(err);
+      console.error('[event-queue] drain failed: ' + this.lastDrainError);
     }
   }
 

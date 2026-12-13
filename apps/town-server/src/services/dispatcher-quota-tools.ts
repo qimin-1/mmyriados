@@ -9,6 +9,7 @@ import { getOwnerDateString } from '@ai-town/model-router';
 import { verifyInspectionEvidence } from '@ai-town/zone-gateway';
 import type { Pool } from 'pg';
 
+
 import {
   claimReserveGrant,
   debitReservePool,
@@ -18,6 +19,51 @@ import {
   suspendedAgentIds,
   topupZoneQuota,
 } from './tool-repo-quota.js';
+
+/**
+ * Claims a reserve grant, debits the pool and raises the zone ceiling atomically.
+ *
+ * Returns the pool's remaining tokens on success. A refusal leaves every one of the
+ * three writes untouched.
+ */
+async function grantReserveAtomically(
+  pool: Pool,
+  input: { taskId: string; zoneId: string; extraTokens: number; ledgerDate: string },
+): Promise<{ ok: true; remaining: number } | { ok: false; reason: string }> {
+  if (typeof pool.connect !== 'function') {
+    // Test pools have no transaction support; preserve the old sequential behaviour.
+    const granted = await claimReserveGrant(pool, input.taskId);
+    if (!granted) return { ok: false, reason: `reserve grants exhausted for task ${input.taskId} (max 2)` };
+    const draw = await debitReservePool(pool, input.extraTokens, input.ledgerDate);
+    if (!draw.ok) return { ok: false, reason: `${draw.reason} (remaining ${String(draw.remaining)} tokens)` };
+    await topupZoneQuota(pool, input.zoneId, input.extraTokens, input.ledgerDate);
+    return { ok: true, remaining: draw.remaining };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const draw = await debitReservePool(client as unknown as Pool, input.extraTokens, input.ledgerDate);
+    if (!draw.ok) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: `${draw.reason} (remaining ${String(draw.remaining)} tokens)` };
+    }
+    const granted = await claimReserveGrant(client as unknown as Pool, input.taskId);
+    if (!granted) {
+      await client.query('ROLLBACK');
+      return { ok: false, reason: `reserve grants exhausted for task ${input.taskId} (max 2)` };
+    }
+    await topupZoneQuota(client as unknown as Pool, input.zoneId, input.extraTokens, input.ledgerDate);
+    await client.query('COMMIT');
+    return { ok: true, remaining: draw.remaining };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 
 export interface QuotaToolResult {
   content: string;
@@ -144,15 +190,6 @@ export async function grantReserveQuotaTool(
     receiptNote = '; receipt NOT checked (no signing secret configured)';
   }
 
-  const granted = await claimReserveGrant(deps.pool, targetTaskId);
-  if (!granted) {
-    return {
-      content:
-        `ERROR: reserve grants exhausted for task ${targetTaskId} (max 2); nothing was granted`,
-      productive: false,
-    };
-  }
-
   const timezone = (await deps.getOwnerTimezone?.()) ?? 'Asia/Shanghai';
   const ledgerDate = getOwnerDateString(timezone);
 
@@ -160,18 +197,23 @@ export async function grantReserveQuotaTool(
     await deps.reservePool(timezone).catch(() => undefined);
   }
 
-  // The reserve pool is the source of the top-up, so it has to be debited or the
-  // ceiling means nothing. The grant is refused rather than granted when the
-  // pool cannot cover it.
-  const draw = await debitReservePool(deps.pool, extraTokens, ledgerDate);
-  if (!draw.ok) {
-    return {
-      content: `ERROR: ${draw.reason} (remaining ${draw.remaining} tokens); nothing was granted`,
-      productive: false,
-    };
+  /*
+   * Claim, debit and top-up are one transaction, and the claim goes LAST.
+   *
+   * The old order claimed a grant first: an insufficient pool then answered
+   * "nothing was granted" while one of the task's two grants was already spent, and a
+   * failure between debit and top-up charged the pool with no ceiling movement.
+   */
+  const grant = await grantReserveAtomically(deps.pool, {
+    taskId: targetTaskId,
+    zoneId,
+    extraTokens,
+    ledgerDate,
+  });
+  if (!grant.ok) {
+    return { content: `ERROR: ${grant.reason}; nothing was granted`, productive: false };
   }
-
-  await topupZoneQuota(deps.pool, zoneId, extraTokens, ledgerDate);
+  const draw = { remaining: grant.remaining };
 
   /*
    * The task's own ceiling moves with the grant. Without this the task stayed over

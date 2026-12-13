@@ -254,9 +254,21 @@ export async function executeChatCompletionStream(
     );
 
     // Ask for a stream; the request builder already produced the full body.
+    /*
+     * Ask for the usage block.
+     *
+     * OpenAI-compatible providers omit `usage` on a stream unless
+     * `stream_options.include_usage` is set, so every streamed turn recorded zero
+     * tokens and bypassed the ENDPOINT/ZONE quota entirely. Providers that reject the
+     * option are handled by the body-retry below.
+     */
     const body =
       built.body && typeof built.body === 'object'
-        ? { ...(built.body as Record<string, unknown>), stream: true }
+        ? {
+            ...(built.body as Record<string, unknown>),
+            stream: true,
+            stream_options: { include_usage: true },
+          }
         : built.body;
 
     // Bounded first-byte wait: a stalled upstream must not pin this worker.

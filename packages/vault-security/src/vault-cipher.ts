@@ -304,13 +304,32 @@ export class VaultCipher {
     const salt = Buffer.from(parsed.salt, 'base64');
     const { key } = deriveTransferKey(passphrase, salt, parsed.kdf);
     const plaintext = decryptAesGcm(parsed, key);
-    const secrets = JSON.parse(plaintext) as Record<string, string>;
+    const secrets: unknown = JSON.parse(plaintext);
+
+    /*
+     * Validate before replacing the vault.
+     *
+     * The bundle's plaintext was cast straight to `Record<string, string>` and handed
+     * to `writeAll`, which overwrites `vault.enc`. A bundle decrypting to `[]` or
+     * `"x"` therefore bricked `readAll` (it iterates entries) and destroyed every
+     * existing secret with no way back. A malformed bundle is refused instead.
+     */
+    if (
+      secrets === null ||
+      typeof secrets !== 'object' ||
+      Array.isArray(secrets) ||
+      Object.entries(secrets).some(
+        ([name, value]) => name.length === 0 || typeof value !== 'string',
+      )
+    ) {
+      throw new Error('Transfer bundle does not contain a string map; the vault was left untouched');
+    }
 
     const nextVault = new VaultCipher({
       vaultFilePath: targetVaultPath,
       masterKey: newMasterKey,
     });
-    nextVault.writeAll(secrets);
+    nextVault.writeAll(secrets as Record<string, string>);
     return nextVault;
   }
 }

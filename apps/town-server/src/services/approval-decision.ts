@@ -105,6 +105,85 @@ async function runInTx(
   }
 }
 
+/**
+ * Re-reads the approval and, for a DELETE_ZONE, refuses when anything still refers
+ * to the zone. Returns a refusal result or null to proceed.
+ *
+ * Every reference counted here is a real FK child of `zones` (verified against the
+ * live schema): leases, tasks, agents, activation logs, schedules, perception state.
+ * The original three-column check missed the last three, so the gate passed and the
+ * DELETE then raised a foreign-key error.
+ */
+async function checkZoneDeleteDependants(
+  input: DecideApprovalInput,
+): Promise<DecideApprovalResult | null> {
+  if (typeof input.pool.connect !== 'function') return null;
+  const client = await input.pool.connect();
+  try {
+    const row = await client.query<{
+      decision_request: string | null;
+      zone_id: string | null;
+      decision_kind: string | null;
+    }>(
+      `SELECT frozen_call_args->>'kind' AS decision_kind,
+              frozen_call_args->>'decision' AS decision_request,
+              zone_id
+         FROM approval_requests
+        WHERE approval_id = $1 AND status = 'PENDING'`,
+      [input.approvalId],
+    );
+    const pending = row.rows[0];
+    if (!pending || pending.decision_kind !== 'DELETE_ZONE' || input.decision !== 'APPROVED') {
+      return null;
+    }
+    const zoneId = pending.zone_id;
+    if (!zoneId) return null;
+
+    const counts = await client.query<{
+      leases: string;
+      tasks: string;
+      agents: string;
+      activations: string;
+      schedules: string;
+      perception: string;
+    }>(
+      `SELECT
+         (SELECT COUNT(*)::text FROM zone_leases WHERE zone_id = $1) AS leases,
+         (SELECT COUNT(*)::text FROM tasks WHERE target_zone_id = $1) AS tasks,
+         (SELECT COUNT(*)::text FROM agents
+           WHERE home_zone_id = $1 OR current_zone_id = $1
+              OR pinned_zone_id = $1 OR waiting_for_zone_id = $1) AS agents,
+         (SELECT COUNT(*)::text FROM agent_activation_logs WHERE zone_id = $1) AS activations,
+         (SELECT COUNT(*)::text FROM agent_schedules WHERE zone_id = $1) AS schedules,
+         (SELECT COUNT(*)::text FROM perception_hot_states WHERE mapped_zone_id = $1) AS perception`,
+      [zoneId],
+    );
+    const c = counts.rows[0];
+    const blocking =
+      Number(c?.leases ?? 0) +
+      Number(c?.tasks ?? 0) +
+      Number(c?.agents ?? 0) +
+      Number(c?.activations ?? 0) +
+      Number(c?.schedules ?? 0) +
+      Number(c?.perception ?? 0);
+    if (blocking === 0) return null;
+
+    return {
+      ok: false,
+      reason:
+        `cannot delete ${zoneId}: it still has ${String(c?.leases ?? '0')} lease(s), ` +
+        `${String(c?.tasks ?? '0')} task(s), ${String(c?.agents ?? '0')} agent(s), ` +
+        `${String(c?.activations ?? '0')} activation log(s), ` +
+        `${String(c?.schedules ?? '0')} schedule(s) and ` +
+        `${String(c?.perception ?? '0')} perception row(s). ` +
+        'The zone was left running and the approval is still pending.',
+      effects: {},
+    };
+  } finally {
+    client.release();
+  }
+}
+
 export async function decideApprovalTx(
   input: DecideApprovalInput,
 ): Promise<DecideApprovalResult> {
@@ -118,6 +197,18 @@ export async function decideApprovalTx(
    * transition, the dispatch is a queued event), a rollback therefore leaves them retryable,
    * and the DELETE_ZONE refusal above happens before any of them runs.
    */
+  /*
+   * The DELETE_ZONE dependant check runs BEFORE the decision is written.
+   *
+   * It used to run after: the UPDATE set the row to APPROVED, the check found
+   * dependants, and the branch returned `{ok:false}` — which `runInTx` commits. The
+   * caller answered 404, the approval was already approved, the task stayed
+   * SUSPENDED_APPROVAL forever, and a retry answered "already decided". Checking
+   * first leaves the approval PENDING, which is what makes a retry possible.
+   */
+  const preDependants = await checkZoneDeleteDependants(input);
+  if (preDependants) return preDependants;
+
   const outcome = await runInTx(input, async (tx) => {
 
   const res = await tx.query<Record<string, unknown>>(

@@ -38,6 +38,15 @@ const EXEMPT_EXACT_PATHS = new Set<string>([
   '/api/health',
   '/api/auth/setup',
   '/api/auth/login',
+  /*
+   * Read-only first-run probe.
+   *
+   * The console asks "does an owner exist yet?" before it can show either the login
+   * form or the setup form. This route sat behind the hook, answered 401 pre-auth,
+   * the console treated that as "needsUserSetup !== true" and rendered login only —
+   * so a fresh install could never create its first OWNER. It returns only counts.
+   */
+  '/api/bootstrap/status',
   // Pairing is the one call an unpaired device must be able to make: it has no
   // session by definition. The short code plus IP rate limiting is the guard.
   '/api/edge/pair',

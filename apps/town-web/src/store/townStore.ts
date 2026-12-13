@@ -1,3 +1,4 @@
+import { mergeChatSend } from './merge-chat-send.js';
 import { create } from 'zustand';
 import { alertMessage, isBlockingAlert, isToastAlert } from './toast-alerts.js';
 import { useVaultIntake } from './vaultIntakeStore.js';
@@ -58,6 +59,7 @@ const DEFAULT_CHAT_BUCKET: AgentChatBucket = {
   mode: 'SIDEBAND',
 };
 
+
 function loadDraftFromStorage(agentId: string): string {
   try {
     return window.localStorage.getItem(`${DRAFT_PREFIX}${agentId}`) ?? '';
@@ -82,14 +84,9 @@ export interface TownStoreState {
   authUser: TownUser | null;
   authRequired: boolean;
   /**
-   * Whether the session state has been established at all.
-   *
-   * `authRequired` cannot express "not yet known": it is `false` before the
-   * first request returns, so a page opened without a session would render the
-   * town — including placeholder zones and agents — until a later 401 flipped
-   * the flag and a login dialog appeared over the already-painted scene. The
-   * gate reads this flag first and shows the login screen until the server has
-   * actually answered.
+   * Whether the session state has been established at all. `authRequired` cannot
+   * express "not yet known", so a page opened without a session used to paint the
+   * town before a later 401 flipped it.
    */
   authChecked: boolean;
   wsConnected: boolean;
@@ -537,11 +534,12 @@ export const useTownStore = create<TownStoreState>((set, get) => ({
       });
       set((s) => {
         const cur = s.chatByAgent[agentId] ?? DEFAULT_CHAT_BUCKET;
-        const filtered = cur.messages.filter((m) => m.message_seq !== optimisticSeq);
-        const nextMsgs = [...filtered];
-        if (res.userMessage) nextMsgs.push(res.userMessage);
-        else nextMsgs.push(optimisticMsg);
-        if (res.replyMessage) nextMsgs.push(res.replyMessage);
+        const nextMsgs = mergeChatSend(cur.messages, {
+          optimisticSeq,
+          optimisticMsg,
+          userMessage: res.userMessage,
+          replyMessage: res.replyMessage,
+        });
         return {
           chatByAgent: {
             ...s.chatByAgent,

@@ -115,10 +115,23 @@ async function ensureDossierNode(
     return mapDossierRow(existing.rows[0]);
   }
 
+  /*
+   * ON CONFLICT, not a plain INSERT.
+   *
+   * The lookup above is a read-then-write: two workers settling at the same moment
+   * both saw no row and both inserted, which produced duplicate nodes for one
+   * hierarchy path (the unique index added in migration 0004 now backs this clause).
+   * The conflict target repeats the partial index predicate.
+   */
   const inserted = await client.query<Record<string, unknown>>(
     `INSERT INTO archive_dossier_nodes
        (parent_dossier_id, hierarchy_path, level_depth, dossier_type, subject_ref_id, title, executive_summary, linked_event_ids)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint[])
+     ON CONFLICT (hierarchy_path) WHERE hierarchy_path IS NOT NULL
+     DO UPDATE SET
+       executive_summary = EXCLUDED.executive_summary,
+       title = EXCLUDED.title,
+       updated_at = NOW()
      RETURNING *`,
     [
       params.parentDossierId,

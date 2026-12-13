@@ -114,6 +114,36 @@ export function checkFeedUrl(raw: string): FeedUrlCheck {
  * Returns the literal address to dial so the request cannot be re-resolved to a
  * different one between check and use.
  */
+/**
+ * Fetches a feed, validating every redirect hop.
+ *
+ * Returns the final response. A hop whose address is not public is refused, and so
+ * is a redirect chain longer than `maxHops`.
+ */
+export async function fetchFeedFollowingRedirects(
+  url: URL,
+  signal: AbortSignal,
+  maxHops: number,
+): Promise<Response> {
+  let current = url;
+  for (let hop = 0; hop <= maxHops; hop += 1) {
+    await resolvePublicAddress(current.hostname);
+    const response = await fetch(current.toString(), {
+      signal,
+      redirect: 'manual',
+      headers: { accept: 'application/json, text/markdown, text/plain;q=0.9' },
+    });
+    const location = response.headers.get('location');
+    if (response.status < 300 || response.status >= 400 || !location) return response;
+    const next = new URL(location, current);
+    if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+      throw new Error(`feed redirect to unsupported scheme ${next.protocol}`);
+    }
+    current = next;
+  }
+  throw new Error(`feed redirect chain longer than ${String(maxHops)} hops`);
+}
+
 export async function resolvePublicAddress(hostname: string): Promise<string> {
   const literal = net.isIP(hostname) !== 0 ? hostname : null;
   if (literal) {
@@ -158,13 +188,15 @@ export function createFeedReader(options: FeedFetchOptions = {}) {
     const timer = setTimeout(() => controller.abort(), effectiveTimeout);
 
     try {
-      await resolvePublicAddress(check.url.hostname);
-
-      const response = await fetch(check.url.toString(), {
-        signal: controller.signal,
-        redirect: 'follow',
-        headers: { accept: 'application/json, text/markdown, text/plain;q=0.9' },
-      });
+      /*
+       * Redirects are followed by hand.
+       *
+       * `redirect: 'follow'` re-resolves the hostname after the first hop, so the
+       * public-address check above only covered hop zero: a public feed answering
+       * `302 http://169.254.169.254/...` reached the metadata endpoint and its body
+       * was stored as skill text. Every hop is validated before it is fetched.
+       */
+      const response = await fetchFeedFollowingRedirects(check.url, controller.signal, 3);
       if (!response.ok) {
         options.onWarning?.(`feed ${feedUrl} returned HTTP ${response.status}`);
         return null;

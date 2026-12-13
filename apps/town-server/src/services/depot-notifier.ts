@@ -102,7 +102,6 @@ export class DepotNotifier {
       // Oldest first so the owner reads products in production order.
       for (const row of [...res.rows].reverse()) {
         if (this.announced.has(row.artifact_uri)) continue;
-        this.announced.add(row.artifact_uri);
 
         const fileName = this.deps.scrubber.scrub(row.file_name);
         const size = formatBytes(Number(row.byte_size));
@@ -131,6 +130,8 @@ export class DepotNotifier {
            */
           previewUrl: depotFilePath(row.artifact_uri, fileName),
         });
+        // Recorded only after the send landed, so a failure is retried next poll.
+        this.announced.add(row.artifact_uri);
         sent += 1;
       }
       return sent;

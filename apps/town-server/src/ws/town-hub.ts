@@ -1,4 +1,8 @@
 import { createHash } from 'node:crypto';
+
+import { isAllowedSocketOrigin } from './socket-origin.js';
+import { EdgeSocketRegistry } from './edge-sockets.js';
+
 import { EdgeFrameSchema, type WsChannel, type WsEnvelope } from '@ai-town/shared-types';
 import { hashToken } from '@ai-town/vault-security';
 import type { FastifyInstance } from 'fastify';
@@ -16,11 +20,8 @@ export interface ConnectedTownClient {
   readonly socket: WebSocket;
   readonly clientKind: TownClientKind;
   /**
-   * This connection's own CyberPulse cadence, clamped to a safe range.
-   *
-   * `/ws/town?pulseMs=150` is what the Android matrix drawer sends while it is open. The
-   * handshake ignored it, so the drawer received the 500ms mobile cadence and was a slow
-   * picture of a fast stream.
+   * This connection's own pulse cadence, clamped. `/ws/town?pulseMs=150` is the
+   * Android matrix drawer; the handshake used to ignore it and send 500ms.
    */
   readonly pulseMs: number;
   /** Per-connection flush timer at `pulseMs`; cleared when the socket closes. */
@@ -63,14 +64,8 @@ function stripSensorWrapper(value: string): string {
 }
 
 /**
- * Per-address failures allowed on `/ws/edge` before the upgrade is refused.
- *
- * The client fixes stop a current daemon from looping, but an old binary or the
- * Android app cannot be updated by deploying this server — and a rejected credential
- * still costs a database query per attempt. Refusing the upgrade outright for a
- * cooldown is the layer that holds whatever the client does. Twelve attempts a minute
- * is far above a legitimate reconnect (which happens at most every few seconds after
- * a network blip) and far below the 4200/min measured during the flood.
+ * Per-address failures allowed on `/ws/edge` before the upgrade is refused. The
+ * client fixes stop a current daemon from looping; an old binary still gets gated.
  */
 const EDGE_AUTH_MAX_FAILURES = 12;
 const EDGE_AUTH_WINDOW_MS = 60_000;
@@ -83,7 +78,12 @@ export class TownWebSocketHub {
     windowMs: EDGE_AUTH_WINDOW_MS,
   });
   private readonly townClients = new Set<ConnectedTownClient>();
-  private readonly edgeSockets = new Map<string, WebSocket>();
+  private readonly edgeSockets = new EdgeSocketRegistry();
+
+  /** Drops a paired device's live socket; revoking the row alone left it flowing. */
+  disconnectDevice(deviceId: string): boolean {
+    return this.edgeSockets.drop(deviceId);
+  }
 
   /** The live socket for one paired device, if it is connected right now. */
   edgeSocketFor(deviceId: string): WebSocket | undefined {
@@ -138,10 +138,8 @@ export class TownWebSocketHub {
     this.ctx = ctx;
   }
 
-  /** Nothing to start: the cadence belongs to each connection, not to a global timer. */
-  start(): void {
-    // Per-connection timers are created in the `/ws/town` handshake.
-  }
+  /** Nothing to start: each connection owns its cadence (timer set in the handshake). */
+  start(): void {}
 
   stop(): void {
     this.pulseRing.web3d.length = 0;
@@ -246,22 +244,14 @@ export class TownWebSocketHub {
   }
 
   /**
-   * Flushes one client kind's pulse queue.
+   * Flushes one client kind's pulse queue, sending every non-empty kind.
    *
-   * Sends the first envelope and returns it, but every non-empty kind is sent: the old
-   * version picked ONE of the three by comparing lengths and spliced the queue, so the
-   * other two kinds were dropped outright — measured on the live town, a burst carrying
-   * matrix lines and thinking pulses delivered only whichever array happened to be
-   * longest, and the rest was gone.
-   *
-   * Oversized kinds are trimmed by popping entries and are *not* dropped: a frame that
-   * cannot fit is rebuilt with fewer items rather than skipped, which is what made the
-   * loss silent before.
+   * The old version picked ONE of the three by length and spliced the queue, so the
+   * other two were dropped outright. Oversized kinds are trimmed, never skipped.
    */
   flushCyberPulse(clientKind: TownClientKind, client?: ConnectedTownClient): WsEnvelope | null {
     const ring = this.pulseRing[clientKind];
-    // Nothing to send to: consuming the ring on behalf of nobody would drop entries that a
-    // real connection still needs.
+    // No reader: consuming the ring here would drop entries a real connection needs.
     if (ring.length === 0 || !client) return null;
 
     const pending = ring.filter((entry) => entry.seq > client.cursor);
@@ -383,6 +373,14 @@ export class TownWebSocketHub {
     this.start();
 
     app.get('/ws/town', { websocket: true }, async (socket, request) => {
+      // No CORS preflight on an upgrade, so the cookie would travel from any page.
+      // No Origin at all = native client (APK/CLI) and stays allowed.
+      const upgradeOrigin = request.headers.origin;
+      if (typeof upgradeOrigin === 'string' && !isAllowedSocketOrigin(upgradeOrigin)) {
+        socket.close(4003, 'Origin not allowed');
+        return;
+      }
+
       const query = (request.query ?? {}) as Record<string, string | undefined>;
 
       // A socket URL is recorded by every proxy and lands in browser history, so
@@ -504,12 +502,7 @@ export class TownWebSocketHub {
     });
 
     app.get('/ws/edge', { websocket: true }, async (socket, request) => {
-      /*
-       * Checked before the credential is even parsed. The upgrade has already
-       * happened (this handler runs after it), so the socket exists either way; the
-       * saving is the database query and the log line, and the client sees a clean
-       * refusal instead of an unexplained drop.
-       */
+      // Rate-gated before the credential is parsed: saves the DB query and log line.
       const sourceIp = clientIpFor(request, false);
       const gate = this.edgeAuthLimiter.check(sourceIp);
       if (!gate.allowed) {
@@ -518,6 +511,14 @@ export class TownWebSocketHub {
       }
 
       const authHeader = request.headers.authorization ?? '';
+      // No CORS preflight on an upgrade, so the cookie would travel from any page.
+      // No Origin at all = native client (APK/CLI) and stays allowed.
+      const upgradeOrigin = request.headers.origin;
+      if (typeof upgradeOrigin === 'string' && !isAllowedSocketOrigin(upgradeOrigin)) {
+        socket.close(4003, 'Origin not allowed');
+        return;
+      }
+
       const query = (request.query ?? {}) as Record<string, string | undefined>;
       const rawCred = authHeader.startsWith('Bearer ')
         ? authHeader.slice(7).trim()
@@ -546,7 +547,7 @@ export class TownWebSocketHub {
         return;
       }
 
-      // A working credential clears the history, so one bad minute cannot linger.
+      // Success clears the failure history.
       this.edgeAuthLimiter.recordSuccess(sourceIp);
       this.edgeSockets.set(deviceId, socket);
 
@@ -560,10 +561,8 @@ export class TownWebSocketHub {
           }
 
           const frame = validated.data;
-          // Identity comes from the credential that opened the socket, never from
-          // the frame body: a paired phone could otherwise send another device's
-          // id and write telemetry into that row or answer that device's
-          // approvals. A frame that disagrees is a broken (or hostile) client.
+          // Identity is the socket's credential, never the frame body: otherwise a
+          // paired phone could write into another device's row.
           if ('deviceId' in frame && frame.deviceId !== deviceId) {
             socket.send(JSON.stringify({ type: 'EDGE_ERROR', error: 'DEVICE_MISMATCH' }));
             return;

@@ -209,7 +209,10 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
             'X-Accel-Buffering': 'no',
           });
 
-          let finished = false;
+          /** True once a tool-call delta reached the client. */
+          let emittedToolCall = false;
+          /** Upstream's own finish reason, when it sent one. */
+          let realFinish: string | null = null;
           /**
            * True once any delta reached the client. A failure after that cannot
            * be replayed as a whole turn without duplicating text.
@@ -242,7 +245,9 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
                         index: 0,
                         delta: {
                           ...(delta.text ? { content: scrub(delta.text) } : {}),
-                          ...(delta.reasoning ? { reasoning_content: delta.reasoning } : {}),
+                          ...(delta.reasoning
+                            ? { reasoning_content: scrub(delta.reasoning) }
+                            : {}),
                           ...(hasToolCalls
                             ? {
                                 tool_calls: delta.toolCalls.map((call) => ({
@@ -262,7 +267,10 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
                     ],
                   });
                 }
-                if (delta.finishReason) finished = true;
+                if (delta.toolCalls.length > 0) emittedToolCall = true;
+                if (delta.finishReason) {
+                  realFinish = delta.finishReason;
+                }
               },
             });
 
@@ -271,7 +279,19 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
               id: 'chatcmpl-proxy',
               object: 'chat.completion.chunk',
               model: explicitModel?.model_id ?? 'auto',
-              choices: [{ index: 0, delta: {}, finish_reason: finished ? 'tool_calls' : 'stop' }],
+              choices: [
+                {
+                  index: 0,
+                  delta: {},
+                  /*
+                   * The real reason. It used to be `finished ? 'tool_calls' : 'stop'`,
+                   * so an ordinary `stop` or a `length` cut-off was reported to the
+                   * agent as a tool call — pi then waited for a tool result that never
+                   * came.
+                   */
+                  finish_reason: emittedToolCall ? 'tool_calls' : (realFinish ?? 'stop'),
+                },
+              ],
             });
             res.write('data: [DONE]\n\n');
           } catch (err) {
@@ -317,7 +337,7 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
                       delta: {
                         ...(reply.content ? { content: scrub(reply.content) } : {}),
                         ...(reply.reasoning_content
-                          ? { reasoning_content: reply.reasoning_content }
+                          ? { reasoning_content: scrub(reply.reasoning_content) }
                           : {}),
                         ...(toolCalls.length > 0
                           ? {
@@ -327,7 +347,10 @@ export function createInternalProxyHandler(options: InternalProxyHandlerOptions)
                                 type: 'function',
                                 function: {
                                   name: call.function.name,
-                                  arguments: call.function.arguments,
+                                  // Tool arguments are model output and can echo a
+                                  // secret from context; the content field was
+                                  // scrubbed but this one was not.
+                                  arguments: scrub(call.function.arguments),
                                 },
                               })),
                             }

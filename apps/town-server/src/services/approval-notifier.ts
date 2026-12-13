@@ -75,7 +75,14 @@ export class ApprovalNotifier {
       let sent = 0;
       for (const row of res.rows) {
         if (this.announced.has(row.approval_id)) continue;
-        this.announced.add(row.approval_id);
+        /*
+         * Marked only after the send succeeds.
+         *
+         * The marker used to be set before `sendApprovalCard`, and the catch below did
+         * not clear it — so one failed delivery meant that approval card was never
+         * retried, and the pruning pass only drops ids that stopped being PENDING.
+         * The task then waited for a human who was never told.
+         */
 
         await this.deps.imNotifier.sendApprovalCard({
           approvalId: row.approval_id,
@@ -92,6 +99,7 @@ export class ApprovalNotifier {
           riskCategory: row.risk_category,
           zoneId: row.zone_id,
         });
+        this.announced.add(row.approval_id);
         sent += 1;
       }
       return sent;

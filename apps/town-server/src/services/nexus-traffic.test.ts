@@ -34,7 +34,7 @@ function recorder() {
       findCommonCauses: async () => ({
         failingNodeIds: [],
         commonCauses: [
-          { node: { node_id: 'zone:zone.depot' }, totalDistance: 2, maxDistance: 1 },
+          { node: { node_id: 'zone.zone.depot' }, totalDistance: 2, maxDistance: 1 },
         ],
       }),
     },
@@ -55,8 +55,8 @@ describe('P1-14 observed traffic', () => {
     );
 
     expect(r.edges).toHaveLength(1);
-    expect(r.edges[0]!['upstreamNodeId']).toBe('zone:zone.foundry');
-    expect(r.edges[0]!['downstreamNodeId']).toBe('zone:zone.library');
+    expect(r.edges[0]!['upstreamNodeId']).toBe('zone.zone.foundry');
+    expect(r.edges[0]!['downstreamNodeId']).toBe('zone.zone.library');
     expect(r.visual).toContain('NEXUS_TRAFFIC_OBSERVED');
   });
 

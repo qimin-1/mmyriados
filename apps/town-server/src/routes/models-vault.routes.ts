@@ -7,6 +7,7 @@ import {
 } from '@ai-town/shared-types';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { checkModelEndpointUrl } from '../services/configured-url-guard.js';
 import type { TownServerContext } from '../context.js';
 import { clearModelBindings } from '../services/model-fallback.js';
 import { registerModelNode, trySyncEndpointCascade } from '../services/vault-nexus-cascade.js';
@@ -39,11 +40,26 @@ async function reindexQuietly(ctx: TownServerContext): Promise<void> {
   }
 }
 
+const EndpointUrlSchema = z
+  .string()
+  .url()
+  .superRefine((value, ctx) => {
+    /*
+     * An endpoint URL is called by the server, so `file:`, a URL with embedded
+     * credentials, or the cloud metadata address must not be accepted. Loopback and
+     * LAN stay allowed on purpose: self-hosted models and the test mock live there.
+     */
+    const checked = checkModelEndpointUrl(value);
+    if (!checked.ok) {
+      ctx.addIssue({ code: 'custom', message: checked.reason ?? 'unsupported endpoint URL' });
+    }
+  });
+
 const CreateEndpointSchema = z.object({
   endpoint_id: z.string().min(1).max(64),
   display_name: z.string().min(1).max(128),
   protocol_type: ProtocolTypeSchema,
-  base_url: z.string().url(),
+  base_url: EndpointUrlSchema,
   api_key_vault_ref: z.string().min(1).max(128),
   max_concurrency: z.number().int().min(1).max(100).optional(),
   stagger_jitter_ms: z.number().int().min(0).max(10000).optional(),

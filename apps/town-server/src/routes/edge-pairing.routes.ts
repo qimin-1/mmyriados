@@ -283,6 +283,10 @@ export function registerEdgePairingRoutes(
     if (res.rowCount === 0) {
       return reply.code(404).send({ error: 'NOT_FOUND' });
     }
+
+    // Clearing the credential does not cut an already-open socket; the message loop
+    // never re-checks the pairing row, so the socket has to be closed here.
+    ctx.wsHub.disconnectDevice(id);
     return { ok: true, revoked: id };
   });
 }

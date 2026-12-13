@@ -42,7 +42,13 @@ export interface TrafficObserverDeps {
 
 /** Node id for a zone, matching the convention the seed and foundry use. */
 export function zoneNodeId(zoneId: string): string {
-  return `zone:${zoneId}`;
+  /*
+   * `zone.` matches the ids the rest of the system writes (`zone.citadel`,
+   * `zone.foundry`). The `zone:` form produced ids no `nexus_nodes` row ever had, so
+   * every edge insert failed its FK and was swallowed — runtime traffic learning was
+   * dead end to end (live: 0 rows `LIKE 'zone:%'`).
+   */
+  return `zone.${zoneId}`;
 }
 
 /**
@@ -152,7 +158,7 @@ export async function locateCommonCause(
         const match = m as { node?: { node_id?: unknown }; totalDistance?: unknown; maxDistance?: unknown };
         const nodeId = typeof match.node?.node_id === 'string' ? match.node.node_id : '';
         return {
-          zoneId: nodeId.replace(/^zone:/, ''),
+          zoneId: nodeId.replace(/^zone\./, ''),
           totalDistance: Number(match.totalDistance ?? 0),
           maxDistance: Number(match.maxDistance ?? 0),
         };

@@ -22,7 +22,7 @@ export interface ChatToolWiring {
   readonly execute: (input: {
     toolName: string;
     args: Record<string, unknown>;
-    agent: { agentId: string; role: AgentRole; zoneId: string; taskId: string };
+    agent: { agentId: string; role: AgentRole; zoneId: string; taskId?: string };
   }) => Promise<ToolExecutionResult>;
 }
 
@@ -59,7 +59,13 @@ export function createChatToolEntryPoints(
           agentId,
           role: agentRow.role,
           zoneId: agentRow.current_zone_id,
-          taskId: `chat:${agentId}`,
+          /*
+           * No task id. `chat:<agentId>` is not a UUID, and it reached
+           * `task_checkpoints.task_id` / `tasks.parent_task_id` casts as
+           * `invalid input syntax for type uuid`, so every task-bound tool failed in
+           * chat. The dispatcher refuses those tools when the id is absent.
+           */
+          taskId: undefined,
         },
       });
       return { content: result.content, productive: result.productive };

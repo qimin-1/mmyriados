@@ -78,15 +78,27 @@ describe('a probe is executed, not described', () => {
   });
 
   it('kills a probe that hangs instead of holding the review open', async () => {
-    const dataDir = await zoneFixture({});
-    const started = Date.now();
-    const result = await runZoneProbe(probe({ bin: 'sh', args: ['-c', 'sleep 5'] }), {
-      zoneDir: path.join(dataDir, 'zones', 'zone.test'),
-      timeoutMs: 120,
+    /*
+     * A hanging probe, in the only shape a probe may now take.
+     *
+     * `sh -c` was removed on purpose: it let a declaration run arbitrary shell text.
+     * A script-mode interpreter reading a zone-relative file is the supported form,
+     * so the hanging fixture is a script that sleeps.
+     */
+    const dataDir = await zoneFixture({
+      'hang.py': 'import time\ntime.sleep(5)\n',
     });
+    const started = Date.now();
+    const result = await runZoneProbe(
+      probe({ bin: 'python3', args: ['hang.py'] }),
+      {
+        zoneDir: path.join(dataDir, 'zones', 'zone.test'),
+        timeoutMs: 400,
+      },
+    );
 
     expect(result.timedOut).toBe(true);
-    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(Date.now() - started).toBeLessThan(3_000);
   });
 
   it('caps how many probes one review runs', async () => {

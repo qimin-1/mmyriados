@@ -49,12 +49,11 @@ import { inspectProbeTool } from './dispatcher-inspect-tools.js';
 import { runZoneHttpTool } from './dispatcher-zone-http.js';
 import { grantReserveQuotaTool, registerAsyncJobTool } from './dispatcher-quota-tools.js';
 import { connectZoneTool, disconnectZoneTool, readLogSliceTool } from './zone-hop-tools.js';
+import { TASK_REQUIRED } from './task-bound-tools.js';
 import { resolveZoneSecrets } from './zone-secrets.js';
+import { readZoneToolsMap } from './zone-tools-map.js';
 
 export type OrbType = 'TOOL_CALL' | 'INSPECTION' | 'PLAYBOOK' | 'DEPOT' | 'PERCEPTION';
-
-// Task-bound tools: a patrol has none, so they must refuse instead of inventing an id.
-const TASK_REQUIRED: ReadonlySet<string> = new Set(['core_memory_append', 'core_memory_replace', 'save_depot_artifact', 'grant_reserve_quota', 'register_async_job', 'request_human_screen_assist']);
 
 export interface ToolExecutionInput {
   readonly toolName: string;
@@ -662,14 +661,19 @@ export class AgentToolDispatcher {
     if (!agent.taskId) return { content: 'ERROR: zone tools require an active task', productive: false };
     const zoneDir = path.join(this.deps.dataDir, 'zones', agent.zoneId);
 
-    let tools: Array<Record<string, unknown>> = [];
-    try {
-      const parsed = JSON.parse(
-        await fs.readFile(path.join(zoneDir, 'tools.map.json'), 'utf8'),
-      ) as { tools?: Array<Record<string, unknown>> };
-      tools = parsed.tools ?? [];
-    } catch {
-      return { content: `ERROR: unknown tool "${toolName}"`, productive: false };
+    // Through the shared loader: it accepts root and adapters/, and the foundry
+    // prompt tells authors to write adapters/. Reading only the root answered
+    // "unknown tool" for every foundry-built zone.
+    const loaded = await readZoneToolsMap(this.deps.dataDir, agent.zoneId);
+    // The loader's typed definitions are read here by key, so view them as records.
+    const tools: Array<Record<string, unknown>> = loaded.tools as unknown as Array<
+      Record<string, unknown>
+    >;
+    if (tools.length === 0) {
+      return {
+        content: `ERROR: unknown tool "${toolName}"${loaded.error ? ` (${loaded.error})` : ''}`,
+        productive: false,
+      };
     }
 
     const tool = tools.find((entry) => entry['name'] === toolName);
@@ -787,11 +791,4 @@ export class AgentToolDispatcher {
       productive: run.ok,
     };
   }
-}
-
-/** Guards a resolved path to stay inside its root (used for zone tool dirs). */
-export function isInsideZoneDir(candidate: string, zoneRoot: string): boolean {
-  const root = path.resolve(zoneRoot);
-  const target = path.resolve(candidate);
-  return target === root || target.startsWith(root + path.sep);
 }

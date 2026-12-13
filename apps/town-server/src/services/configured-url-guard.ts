@@ -118,3 +118,40 @@ export function checkConfiguredUrl(
   }
   return { ok: true, url };
 }
+
+/**
+ * Validates a **model endpoint** URL.
+ *
+ * Deliberately narrower than `checkConfiguredUrl`: a self-hosted model, a local
+ * proxy and the test suite's mock all live on loopback, so loopback and LAN stay
+ * legitimate here. What a model endpoint can never be is
+ *
+ *   * a non-http(s) scheme (`file:`, `gopher:`),
+ *   * a URL carrying credentials (they would be persisted and logged),
+ *   * the cloud metadata address — `169.254.169.254` is not a model.
+ *
+ * The literal-host check is all this can do; a hostname is resolved at dial time.
+ */
+export function checkModelEndpointUrl(raw: string): ConfigUrlCheck {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { ok: false, reason: 'not a valid URL' };
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return { ok: false, reason: `protocol must be http or https, got ${url.protocol}` };
+  }
+  if (url.username || url.password) {
+    return { ok: false, reason: 'credentials in the URL are not allowed' };
+  }
+  const hostname = url.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+  if (
+    REFUSED_HOSTNAMES.has(hostname) ||
+    hostname === '169.254.169.254' ||
+    hostname === 'fd00:ec2::254'
+  ) {
+    return { ok: false, reason: `host ${hostname} is a metadata endpoint, not a model` };
+  }
+  return { ok: true, url };
+}

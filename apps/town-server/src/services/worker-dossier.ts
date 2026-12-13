@@ -55,11 +55,20 @@ export async function upsertWorkerDossier(pool: Pool, input: WorkerDossierInput)
     return;
   }
 
+  /*
+   * The lookup above is still a read-then-write; the unique index from migration
+   * 0004 plus ON CONFLICT makes the race safe instead of duplicating the volume.
+   */
   await pool.query(
     `INSERT INTO archive_dossier_nodes
        (hierarchy_path, level_depth, dossier_type, subject_ref_id, title, executive_summary,
         linked_event_ids)
-     VALUES ($1, 3, 'WORKER_SPECIALTY', $2, $3, $4, ARRAY[]::bigint[])`,
+     VALUES ($1, 3, 'WORKER_SPECIALTY', $2, $3, $4, ARRAY[]::bigint[])
+     ON CONFLICT (hierarchy_path) WHERE hierarchy_path IS NOT NULL
+     DO UPDATE SET
+       executive_summary = EXCLUDED.executive_summary,
+       title = EXCLUDED.title,
+       updated_at = NOW()`,
     [hierarchyPath, input.agentId, title, summary],
   );
 }

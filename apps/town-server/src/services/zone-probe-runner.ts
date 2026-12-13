@@ -39,12 +39,24 @@ const READ_ONLY_VERBS = new Set([
   'test',
   'true',
   'false',
-  'python3',
-  'python',
-  'node',
-  'sh',
-  'bash',
 ]);
+
+/**
+ * Interpreters that may run a zone-authored script, under a fixed argv shape.
+ *
+ * A bare `python`/`node`/`sh` in the verb list meant any probe could execute
+ * arbitrary code as the server user (a foundry manifest only had to declare
+ * `{"bin":"python","args":["-c","import os;os.system(...)"]}`). The one shape a
+ * probe legitimately needs is "run this script inside the zone", so the script
+ * path is taken from the probe, validated as zone-relative, and the remaining
+ * arguments may not add a second `-c`/`-e`.
+ */
+const SCRIPT_INTERPRETERS: ReadonlySet<string> = new Set(['python', 'python3', 'node']);
+
+/** True when an interpreter argv would evaluate inline code instead of a script. */
+function runsInlineCode(args: readonly string[]): boolean {
+  return args.some((arg) => arg === '-c' || arg === '-e' || arg === '--eval' || arg === '-p');
+}
 
 /** One probe's result, whether it passed or not. */
 export interface ProbeRunResult {
@@ -121,18 +133,40 @@ function looksLikeEscape(arg: string): boolean {
  */
 function resolveCommand(probe: ZoneProbeDeclaration): { bin: string; args: string[] } | { refused: string } {
   const bin = probe.bin;
-  if (!bin) {
-    return { bin: 'sh', args: ['-c', probe.args?.join(' ') ?? 'true'] };
-  }
-  const base = path.basename(bin).toLowerCase().replace(/\.exe$/, '');
-  if (!READ_ONLY_VERBS.has(base)) {
-    return { refused: `probe binary "${bin}" is not a read-only verb` };
-  }
   const args = probe.args ? [...probe.args] : [];
+
+  // The zone directory is the sandbox; an absolute path or `..` leaves it. This
+  // check runs for EVERY shape, including the no-bin fallback that used to skip it.
   const escape = args.find(looksLikeEscape);
   if (escape !== undefined) {
-    // The zone directory is the sandbox; an absolute path or `..` reads outside it.
     return { refused: `probe argument "${escape}" leaves the zone directory` };
+  }
+
+  if (!bin) {
+    /*
+     * No bin: read state with a plain reader, never a shell.
+     *
+     * The fallback used to return `sh -c <args joined>`, so a declaration could
+     * smuggle a pipeline or `$(...)` into a "read-only" probe. Joining with a shell
+     * is exactly the shape that made it executable.
+     */
+    return { bin: 'cat', args: args.length > 0 ? args : ['.'] };
+  }
+
+  const base = path.basename(bin).toLowerCase().replace(/\.exe$/, '');
+
+  if (SCRIPT_INTERPRETERS.has(base)) {
+    // Script mode only: the first argument must be a zone-relative file and no
+    // inline-code flag may follow.
+    const script = args[0];
+    if (!script || runsInlineCode(args)) {
+      return { refused: `probe interpreter "${bin}" must run a script file, not inline code` };
+    }
+    return { bin, args };
+  }
+
+  if (!READ_ONLY_VERBS.has(base)) {
+    return { refused: `probe binary "${bin}" is not a read-only verb` };
   }
   return { bin, args };
 }

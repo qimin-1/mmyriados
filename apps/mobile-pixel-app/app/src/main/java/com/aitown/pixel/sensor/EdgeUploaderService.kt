@@ -94,6 +94,13 @@ class EdgeUploaderService : Service() {
         ensureForeground()
 
         if (intent?.action == ACTION_DRAIN) {
+            /*
+             * A drain request after process death has no socket, and `drainOnce`
+             * returns immediately in that case — the SMS/notification path starts the
+             * service in DRAIN mode only, so nothing ever connected and the queue
+             * never uploaded until the Activity was opened.
+             */
+            if (socket == null) connect()
             scope.launch { drainOnce() }
             return START_STICKY
         }

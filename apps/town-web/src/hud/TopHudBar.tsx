@@ -219,7 +219,15 @@ export function TopHudBar() {
           {/* 7. 全镇急停 */}
           <button
             type="button"
-            onClick={() => void toggleEmergencyStop()}
+            onClick={() => {
+                      /*
+                       * This halts every agent in the town. A stray click used to do
+                       * it with no prompt at all.
+                       */
+                      if (window.confirm('立即全局停机？所有智能体将停止工作。')) {
+                        void toggleEmergencyStop();
+                      }
+                    }}
             className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
               emergencyStopped
                 ? 'bg-rose-600/80 border-rose-300 text-white animate-pulse'
