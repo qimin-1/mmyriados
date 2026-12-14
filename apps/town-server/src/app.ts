@@ -24,6 +24,8 @@ import { registerHomeAssistantRoutes } from './routes/home-assistant.routes.js';
 import { registerCampaignRoutes } from './routes/campaign.routes.js';
 import { rewriteApiVersionUrl } from './services/api-version-alias.js';
 import { registerIntakeRoutes } from './routes/intake.routes.js';
+import { registerBlackboardRoutes } from './routes/blackboard.routes.js';
+import { registerInspectRoutes } from './routes/inspect.routes.js';
 
 export interface BuildTownAppOptions {
   readonly serveStatic?: boolean;
@@ -176,7 +178,12 @@ export async function buildTownApp(
     await app.register(fastifyStatic, {
       root: townUiDist,
       prefix: '/town/',
-      wildcard: false,
+      /*
+       * wildcard stays on for this bundle: a rebuild writes a new hashed asset name,
+       * and wildcard:false builds the route table at startup — the fresh bundle was
+       * then served by an index.html that referenced a file the route table never had
+       * (measured: new build -> 404 on its own asset until restart).
+       */
       decorateReply: false,
     });
     // `/town` without the slash would otherwise fall through to a 404.
@@ -195,6 +202,8 @@ export async function buildTownApp(
   registerStrategyRoutes(app, ctx);
   registerCampaignRoutes(app, ctx);
   registerIntakeRoutes(app, ctx);
+  registerBlackboardRoutes(app, ctx);
+  registerInspectRoutes(app, ctx);
   registerEdgePairingRoutes(app, ctx);
   registerKnowledgeBackupRoutes(app, ctx);
   registerWorldRoutes(app, ctx);

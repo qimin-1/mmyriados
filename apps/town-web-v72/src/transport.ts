@@ -99,6 +99,7 @@ const old: Row = {
   nexus: 'nexus/graph',
   telemetry: 'telemetry/overview',
   horizons: 'strategy/horizons',
+  replay: 'replay/events',
 }
 const routes: Row = {
   ...old,
@@ -128,6 +129,12 @@ const supported = new Set([
   'skills',
   'concierge',
   'foundry',
+  // Served by this server since 2026-12-15 (campaign chain, intakes, decisions, replay).
+  'campaigns',
+  'intakes',
+  'expected-runs',
+  'decision-items',
+  'replay',
 ])
 export const parents: Row = { blackboard: 'campaigns', releases: 'zones' }
 export const selectedParent: Row = {}
