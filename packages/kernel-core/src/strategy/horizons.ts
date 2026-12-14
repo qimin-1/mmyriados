@@ -161,6 +161,25 @@ export class StrategicHorizonService {
     };
   }
 
+  /**
+   * Every scope's horizon, newest first.
+   *
+   * The console's 三视野 screen spans all scopes at once and has no scope to pick
+   * before it can render, so it reads the whole table. `getHorizons` stays for
+   * callers that already know the scope.
+   */
+  async listHorizons(
+    client: PgQueryable,
+    limit = 200,
+  ): Promise<StrategicHorizonRecord[]> {
+    const capped = Math.max(1, Math.min(1000, Math.trunc(limit)));
+    const res = await client.query<HorizonRow>(
+      `SELECT * FROM strategic_horizons ORDER BY updated_at DESC LIMIT $1`,
+      [capped],
+    );
+    return res.rows.map(mapHorizonRow);
+  }
+
   async getHorizons(
     client: PgQueryable,
     scopeType: HorizonScopeType,

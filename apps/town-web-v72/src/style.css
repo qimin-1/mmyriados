@@ -1,0 +1,90 @@
+* {
+  box-sizing: border-box;
+}
+:root {
+  font-family: Inter, 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
+  color: #152f40;
+  font-size: 14px;
+  --sea: #007f85;
+  --sub: #536f7d;
+  --line: #ccdde094;
+  --shadow: 0 8px 26px #0a3e5030, 0 2px 5px #0e4a5112;
+  --glass: linear-gradient(130deg, #fffffffa, #edf9f9ed);
+  -webkit-font-smoothing: antialiased;
+}
+body {
+  margin: 0;
+  overflow: hidden;
+}
+main {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: #c5e8ee;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition:
+    background 0.18s,
+    color 0.18s,
+    transform 0.18s,
+    box-shadow 0.18s;
+  touch-action: manipulation;
+}
+button:not(:disabled):hover {
+  color: var(--sea);
+  background-color: #dbf7f5;
+}
+button:not(:disabled):active {
+  scale: 0.97;
+}
+button:focus-visible {
+  outline: 3px solid #00bfc7;
+  outline-offset: 2px;
+}
+button:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+button svg {
+  flex: none;
+  stroke-width: 1.9;
+  max-width: 100%;
+}
+b,
+strong {
+  font-weight: 650;
+}
+small {
+  font-size: 12px;
+  color: var(--sub);
+}
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+h2 {
+  font-size: 21px;
+}
+h3 {
+  font-size: 16px;
+}
+p {
+  line-height: 1.75;
+}

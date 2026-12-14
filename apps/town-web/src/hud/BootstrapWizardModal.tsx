@@ -16,6 +16,8 @@ export function BootstrapWizardModal() {
 
   const [dismissed, setDismissed] = useState(false);
   const [step, setStep] = useState<1 | 2 | 3>(1);
+  /* Where the console lives: the 星湾 UI. "/" stays the login and rollback entry. */
+  const TOWN_UI_PATH = '/town/';
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -114,6 +116,8 @@ export function BootstrapWizardModal() {
       setFailedAttempts(0);
       setLockedUntil(null);
       await hydrateInitialState();
+      // The gate is passed; the console itself lives at /town/.
+      location.assign(TOWN_UI_PATH);
     } catch (err) {
       const apiErr = err as { status?: number; retryAfterSec?: number; message?: string };
       setFailedAttempts((count) => count + 1);
@@ -201,6 +205,8 @@ export function BootstrapWizardModal() {
       await hydrateInitialState();
       setDismissed(true);
       addToast({ title: '城镇点火成功', message: `模型 ${selectedModel} 已上线`, level: 'info' });
+      // First run is complete only here: login alone would skip the model step.
+      location.assign(TOWN_UI_PATH);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '挂载模型失败');
     } finally {

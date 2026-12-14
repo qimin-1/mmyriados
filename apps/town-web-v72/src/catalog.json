@@ -1,0 +1,666 @@
+{
+ "auth": {
+  "ops": "",
+  "actions": [
+   "+setup",
+   "+login",
+   "+logout",
+   "+change-password",
+   "+logout-all",
+   "+ws-ticket"
+  ],
+  "description": "认领凭据、名称、登录证明 → 主人摘要与会话 D02～03",
+  "detail": "+setup、+login、+logout、+change-password、+logout-all、+ws-ticket，GET /auth/me、GET /auth/sessions、POST /auth/sessions/{id}/revoke"
+ },
+ "bootstrap": {
+  "ops": "",
+  "actions": [
+   "+save-step",
+   "+install-uv",
+   "+recheck",
+   "+finish"
+  ],
+  "description": "部署模式、时区、目录引用、网络配置 → 步骤进度",
+  "detail": "GET /health、GET /bootstrap/status、GET /bootstrap/host-doctor，+save-step、+install-uv、+recheck、+finish"
+ },
+ "config": {
+  "ops": "",
+  "actions": [
+   "+preview",
+   "+restore"
+  ],
+  "description": "GET 当前有效配置，PATCH 受控差异 D01、36",
+  "detail": "+preview、+restore、GET /config/history、GET /config/effective"
+ },
+ "town": {
+  "ops": "",
+  "actions": [
+   "+emergency-stop",
+   "+resume-preview",
+   "+resume"
+  ],
+  "description": "GET /town/state → D37 和分组统计",
+  "detail": "+emergency-stop、+resume-preview、+resume。GET /town/world、GET /town/capabilities"
+ },
+ "permissions": {
+  "ops": "LG",
+  "actions": [
+   "+request",
+   "revoke",
+   "preview"
+  ],
+  "description": "主体、资源、动作、限制、期限 → D38",
+  "detail": "+request、revoke、preview，GET /permissions/effective"
+ },
+ "vault/secrets": {
+  "ops": "LGCPD",
+  "actions": [
+   "rotate",
+   "impact",
+   "disable",
+   "test"
+  ],
+  "description": "显示名、用途、允许区域、专用表单一次提交值 → D05 安全投影",
+  "detail": "rotate、impact、disable、test。密文和明文均不返回"
+ },
+ "endpoints": {
+  "ops": "LGCPD",
+  "actions": [
+   "fetch-models",
+   "resume-fetch",
+   "import-models",
+   "probe",
+   "clone",
+   "unban",
+   "enable",
+   "disable",
+   "preview-switch"
+  ],
+  "description": "协议、地址、名称、凭据代号、限额、网络 → D06",
+  "detail": "fetch-models、resume-fetch、import-models、probe、clone、unban、enable、disable、preview-switch"
+ },
+ "models": {
+  "ops": "LGCPD",
+  "actions": [
+   "probe",
+   "diagnostic-preview",
+   "test-chat",
+   "clone",
+   "enable",
+   "disable",
+   "+reorder",
+   "+compare",
+   "price"
+  ],
+  "description": "渠道、名称、种类、偏好、标签、优先级 → D07",
+  "detail": "probe、diagnostic-preview、test-chat、clone、enable、disable、+reorder、+compare、price、GET /models/{id}/health"
+ },
+ "quota": {
+  "ops": "",
+  "actions": [
+   "+topup",
+   "+reset",
+   "+reserve-grant",
+   "+import-statement",
+   "+reconcile"
+  ],
+  "description": "账日、范围、说明、增量、货币 → D08、40、41",
+  "detail": "GET /quota/ledgers、GET /quota/requests、GET /quota/forecast，+topup、+reset、+reserve-grant、+import-statement、+reconcile"
+ },
+ "spend-mandates": {
+  "ops": "LGC",
+  "actions": [
+   "+preview",
+   "pause",
+   "resume",
+   "revoke",
+   "revise"
+  ],
+  "description": "channelScope、purposes、currency、perCall、perDay、mode、validTo、approvalId → D89",
+  "detail": "+preview、pause、resume、revoke、revise、GET /spend-mandates/{id}/usage"
+ },
+ "agents": {
+  "ops": "LGCPD",
+  "actions": [
+   "clone",
+   "set-duty",
+   "return-duty",
+   "pause",
+   "resume",
+   "recall",
+   "handover-preview",
+   "handover",
+   "retire",
+   "abort"
+  ],
+  "description": "名称、角色、常驻区、岗位、上级、模型偏好、班次 → D10",
+  "detail": "clone、set-duty、return-duty、pause、resume、recall、handover-preview、handover、retire、abort、GET /agents/{id}/timeline"
+ },
+ "prompts": {
+  "ops": "LGP",
+  "actions": [
+   "preview",
+   "compare",
+   "publish",
+   "rollback",
+   "reset"
+  ],
+  "description": "以模板键定位，正文、样例、作用域 → D31、36",
+  "detail": "preview、compare、publish、rollback、reset、GET /prompts/{id}/versions"
+ },
+ "conversations": {
+  "ops": "LGCPD",
+  "actions": [
+   "invite",
+   "archive",
+   "export"
+  ],
+  "description": "主体、参与人、标题 → D77",
+  "detail": "invite、archive、export、GET /conversations/{id}/messages"
+ },
+ "campaigns": {
+  "ops": "LGCPD",
+  "actions": [
+   "merge-preview",
+   "merge",
+   "cancel-merge",
+   "validate",
+   "publish-plan",
+   "start",
+   "pause",
+   "resume",
+   "run-now",
+   "review",
+   "finish",
+   "cancel"
+  ],
+  "description": "原话、范围、负责人、指标、触发、期限、预算 → D13",
+  "detail": "GET /campaigns/{id}/readiness、merge-preview、merge、cancel-merge、validate、publish-plan、start、pause、resume、run-now、review、finish、cancel、GET /campaigns/{id}/runs"
+ },
+ "blackboard": {
+  "ops": "LGCP",
+  "actions": [],
+  "description": "entryKey、内容、来源、可见范围 → D14",
+  "detail": "history 通过 GET /campaigns/{campaignId}/blackboard/{id}/history"
+ },
+ "horizons": {
+  "ops": "LGP",
+  "actions": [
+   "roll"
+  ],
+  "description": "范围与三视野 D16，议题与参会人 D15",
+  "detail": "前者 roll，后者 contribute、resolve、abort"
+ },
+ "runs": {
+  "ops": "LG",
+  "actions": [
+   "pause",
+   "resume",
+   "cancel"
+  ],
+  "description": "目标、时间窗、触发来源 → D43～44",
+  "detail": "pause、resume、cancel、GET /runs/{id}/nodes、GET /runs/{id}/outcomes"
+ },
+ "intakes": {
+  "ops": "LGC",
+  "actions": [
+   "clarify",
+   "cancel",
+   "recheck"
+  ],
+  "description": "sourceRef、goal、acceptance、capabilityHint?、inputs?、deadline? → D86",
+  "detail": "clarify、cancel、recheck、GET /intakes/{id}/waiters。已绑定则提供原工单或目标入口，不在受理记录上二次派单"
+ },
+ "business-intents": {
+  "ops": "LG",
+  "actions": [
+   "reconcile",
+   "repeat-preview",
+   "repeat"
+  ],
+  "description": "按任务、对象、业务期次和状态读取 D88",
+  "detail": "reconcile、repeat-preview、repeat。只允许显式确认再次办理"
+ },
+ "tasks": {
+  "ops": "LGCP",
+  "actions": [
+   "assign",
+   "reassign",
+   "pause",
+   "resume",
+   "cancel",
+   "retry",
+   "reconcile",
+   "inspect",
+   "review"
+  ],
+  "description": "title、objective、zoneId、能力、验收、优先级、预算 → D17",
+  "detail": "assign、reassign、pause、resume、cancel、retry、reconcile、inspect、review、GET /tasks/{id}/history、GET /tasks/{id}/evidence"
+ },
+ "jobs": {
+  "ops": "LG",
+  "actions": [
+   "cancel",
+   "refresh"
+  ],
+  "description": "区域、任务、状态、时间 → D48 安全投影",
+  "detail": "cancel、refresh、GET /jobs/{id}/progress"
+ },
+ "approvals": {
+  "ops": "LG",
+  "actions": [
+   "decide",
+   "withdraw",
+   "remind-later",
+   "request-info"
+  ],
+  "description": "risk、任务、状态 → D28 授权快照",
+  "detail": "decide、withdraw、remind-later、request-info"
+ },
+ "schedules": {
+  "ops": "LGCPD",
+  "actions": [
+   "+preview",
+   "simulate",
+   "clone",
+   "pause",
+   "resume",
+   "skip-next",
+   "trigger-now"
+  ],
+  "description": "kind、target、zoneId、trigger、预算、漏跑规则 → D29",
+  "detail": "+preview、simulate、clone、pause、resume、skip-next、trigger-now、GET /schedules/{id}/runs"
+ },
+ "zones": {
+  "ops": "LGPD",
+  "actions": [
+   "pause",
+   "drain",
+   "resume",
+   "restart",
+   "quarantine",
+   "test",
+   "move",
+   "upgrade-preview",
+   "upgrade",
+   "rollback",
+   "export",
+   "retire-preview"
+  ],
+  "description": "配置、工位、显示、资源与维护策略 → D09",
+  "detail": "pause、drain、resume、restart、quarantine、test、move、upgrade-preview、upgrade、rollback、export、retire-preview"
+ },
+ "releases": {
+  "ops": "LG",
+  "actions": [
+   "verify",
+   "trial",
+   "request-publish",
+   "activate"
+  ],
+  "description": "版本与兼容过滤 → D53",
+  "detail": "verify、trial、request-publish、activate、GET /zones/{zoneId}/releases/{id}/diff"
+ },
+ "foundry": {
+  "ops": "LG",
+  "actions": [
+   "+wish",
+   "+import-repo",
+   "+import-package",
+   "select",
+   "build",
+   "resume",
+   "cancel",
+   "retry"
+  ],
+  "description": "愿望、能力、验收例、来源 → D54",
+  "detail": "+wish、+import-repo、+import-package、select、build、resume、cancel、retry、GET /foundry/{id}/reports"
+ },
+ "depot": {
+  "ops": "LG",
+  "actions": [
+   "+uploads",
+   "+cleanup-preview",
+   "+cleanup",
+   "pin",
+   "unpin",
+   "rename",
+   "share",
+   "revoke-share"
+  ],
+  "description": "读取使用 linkId，按任务、类型、时间过滤 → D57 与 D27",
+  "detail": "+uploads、+cleanup-preview、+cleanup、pin、unpin、rename、share、revoke-share、GET /depot/{id}/file、GET /depot/{id}/refs"
+ },
+ "library/docs": {
+  "ops": "LGCPD",
+  "actions": [
+   "+upload",
+   "withdraw",
+   "reindex",
+   "replace"
+  ],
+  "description": "标题、材料引用、可见范围、标签 → D60",
+  "detail": "+upload、withdraw、reindex、replace、GET /library/search"
+ },
+ "library/memories": {
+  "ops": "LGPD",
+  "actions": [
+   "resolve-conflict",
+   "impact",
+   "deprecate",
+   "export"
+  ],
+  "description": "空间、内容纠正、适用范围 → D19～21",
+  "detail": "resolve-conflict、impact、deprecate、export、GET /library/memories/{id}/sources"
+ },
+ "library/playbooks": {
+  "ops": "LGCPD",
+  "actions": [
+   "pin",
+   "unpin",
+   "merge",
+   "correct-score",
+   "retest",
+   "review",
+   "rollback"
+  ],
+  "description": "场景、问题、解法、来源、适用条件 → D22、61",
+  "detail": "pin、unpin、merge、correct-score、retest、review、rollback、GET /library/candidates、POST /library/candidates/{id}/decide"
+ },
+ "skills": {
+  "ops": "LGCPD",
+  "actions": [
+   "+hunt",
+   "sync",
+   "ignore-until",
+   "retest",
+   "trial",
+   "publish",
+   "rollback",
+   "disable",
+   "enable"
+  ],
+  "description": "来源、主题、订阅、使用范围 → D33、63",
+  "detail": "+hunt、sync、ignore-until、retest、trial、publish、rollback、disable、enable、GET /skills/{id}/versions"
+ },
+ "archives": {
+  "ops": "",
+  "actions": [
+   "+correction",
+   "+export"
+  ],
+  "description": "按 parentId、taskId、时间与对象查询 → D24、25、64",
+  "detail": "GET /archives/tree、GET /archives/events/{id}、GET /archives/search，+correction、+export"
+ },
+ "nexus": {
+  "ops": "",
+  "actions": [
+   "+preview-blast",
+   "+confirm-relation",
+   "+mark-unrelated",
+   "+diagnose"
+  ],
+  "description": "GET /nexus/graph，节点、方向、层数、at → D34～35",
+  "detail": "+preview-blast、+confirm-relation、+mark-unrelated、+diagnose"
+ },
+ "changes": {
+  "ops": "LGC",
+  "actions": [
+   "preview",
+   "validate",
+   "request-approval",
+   "apply",
+   "verify",
+   "rollback",
+   "cancel"
+  ],
+  "description": "对象、目标差异、范围、理由 → D71～72",
+  "detail": "preview、validate、request-approval、apply、verify、rollback、cancel"
+ },
+ "devices": {
+  "ops": "LGPD",
+  "actions": [
+   "+pair",
+   "+confirm-pair",
+   "+exchange",
+   "refresh",
+   "pause",
+   "resume",
+   "replace",
+   "revoke"
+  ],
+  "description": "名称、组别、授权范围 → D65、23",
+  "detail": "+pair、+confirm-pair、+exchange、refresh、pause、resume、replace、revoke、GET /devices/{id}/events"
+ },
+ "sensor-rules": {
+  "ops": "LGCPD",
+  "actions": [
+   "preview",
+   "enable",
+   "disable",
+   "clone",
+   "rollback"
+  ],
+  "description": "范围、条件、持续、恢复、静默 → D67",
+  "detail": "preview、enable、disable、clone、rollback"
+ },
+ "concierge": {
+  "ops": "LGCPD",
+  "actions": [
+   "merge",
+   "split",
+   "snooze",
+   "done",
+   "restore",
+   "stop-series",
+   "dismiss",
+   "delegate"
+  ],
+  "description": "类别、日期规则、来源、提醒与办理偏好 → D32、68",
+  "detail": "merge、split、snooze、done、restore、stop-series、dismiss、delegate、GET /concierge/{id}/occurrences"
+ },
+ "handoffs": {
+  "ops": "LG",
+  "actions": [
+   "accept",
+   "decline",
+   "reschedule",
+   "change-device",
+   "report-done",
+   "stop",
+   "return",
+   "refresh"
+  ],
+  "description": "设备与任务 → D70",
+  "detail": "accept、decline、reschedule、change-device、report-done、stop、return、refresh。每次动作校验控制权和帧版本"
+ },
+ "channels": {
+  "ops": "LGCPD",
+  "actions": [
+   "bind-owner",
+   "test",
+   "disable",
+   "enable"
+  ],
+  "description": "类型、凭据代号、订阅、优先级、免打扰 → D69",
+  "detail": "bind-owner、test、disable、enable、GET /channels/{id}/deliveries"
+ },
+ "deliveries": {
+  "ops": "LG",
+  "actions": [
+   "reconcile",
+   "retry"
+  ],
+  "description": "按 channelId、intentId 和状态查询 D52",
+  "detail": "GET /deliveries/{id}/proof、reconcile、retry。先核实未知结果，确认未生效才可重新投递"
+ },
+ "incidents": {
+  "ops": "LGP",
+  "actions": [
+   "mute-until",
+   "unmute",
+   "check-source",
+   "claim",
+   "merge",
+   "retest",
+   "heal",
+   "escalate",
+   "resolve",
+   "reopen"
+  ],
+  "description": "级别、责任人、截止、影响 → D73",
+  "detail": "mute-until、unmute、check-source、claim、merge、retest、heal、escalate、resolve、reopen"
+ },
+ "telemetry": {
+  "ops": "",
+  "actions": [
+   "+export"
+  ],
+  "description": "GET /telemetry/overview、activations、costs、resources、outcomes、queue，子路径均在 /telemetry 下",
+  "detail": "+export、GET /telemetry/definitions"
+ },
+ "replay": {
+  "ops": "",
+  "actions": [],
+  "description": "GET /replay/snapshot、GET /replay/events，参数 at、afterSeq、filters",
+  "detail": "返回快照、事件、缺失区间和可用时间范围，只读"
+ },
+ "backups": {
+  "ops": "LGD",
+  "actions": [
+   "+export",
+   "+restore-preview",
+   "+restore",
+   "verify",
+   "drill"
+  ],
+  "description": "范围、目标、保护方式 → D74",
+  "detail": "+export、+restore-preview、+restore、GET /backups/{id}/readiness、verify、drill、GET /backups/{id}/manifest"
+ },
+ "restore-cases": {
+  "ops": "LG",
+  "actions": [
+   "check",
+   "resume-preview",
+   "resume",
+   "cancel"
+  ],
+  "description": "由 /backups/restore 创建，按 restoreId 获取 D91",
+  "detail": "check、resume-preview、resume、cancel、GET /restore-cases/{id}/gaps。演练不能执行正式恢复"
+ },
+ "privacy": {
+  "ops": "LGC",
+  "actions": [
+   "preview",
+   "confirm",
+   "cancel"
+  ],
+  "description": "资料主体、范围、处理类别 → D80",
+  "detail": "preview、confirm、cancel、GET /privacy/{id}/report"
+ },
+ "preferences": {
+  "ops": "LGCPD",
+  "actions": [
+   "+reset"
+  ],
+  "description": "个人、范围、键和值 → D83",
+  "detail": "+reset，按设备区分部分显示偏好"
+ },
+ "decision-items": {
+  "ops": "LG",
+  "actions": [
+   "check-and-open",
+   "snooze",
+   "withdraw"
+  ],
+  "description": "subjectRef、来源、待决定状态、提醒与期限 → D92",
+  "detail": "check-and-open、snooze、withdraw。批准和拒绝走 D28"
+ },
+ "capability-readiness": {
+  "ops": "LG",
+  "actions": [
+   "recheck",
+   "trial"
+  ],
+  "description": "releaseId、capability → D93、岗位和接单条件",
+  "detail": "recheck，仅复查事实。独立试单仍走版本 trial"
+ },
+ "input-snapshots": {
+  "ops": "LG",
+  "actions": [
+   "correction-preview",
+   "correct"
+  ],
+  "description": "runId、nodeKey → D94、来源判定、缺件",
+  "detail": "GET /input-snapshots/{id}/items、correction-preview、correct"
+ },
+ "handover-receipts": {
+  "ops": "LG",
+  "actions": [
+   "recheck",
+   "redeliver"
+  ],
+  "description": "businessKey、consumerId、required → D95",
+  "detail": "recheck、redeliver。只补选定接收者"
+ },
+ "expected-runs": {
+  "ops": "LG",
+  "actions": [
+   "recheck",
+   "recover-preview",
+   "recover"
+  ],
+  "description": "campaignId、streamKey、periodKey → D96、应办与实办",
+  "detail": "recheck、recover-preview、recover。遵守漏跑和去重规则"
+ },
+ "resource-conflicts": {
+  "ops": "LG",
+  "actions": [
+   "preview",
+   "resolve",
+   "recheck"
+  ],
+  "description": "资源、范围、影响对象 → D97",
+  "detail": "preview、resolve、recheck。不能跳过授权"
+ },
+ "waits": {
+  "ops": "LG",
+  "actions": [
+   "recheck"
+  ],
+  "description": "subjectRef、mode、负责人 → D85 与原进度",
+  "detail": "recheck 重新核对全部条件，返回原单或后继引用"
+ },
+ "observation": {
+  "ops": "",
+  "actions": [],
+  "description": "GET /observation/summary → 最小健康摘要与时间戳",
+  "detail": "仅独立观察范围，只读，未启用时不提供远程读取"
+ },
+ "war-rooms": {
+  "ops": "LGC",
+  "actions": [
+   "contribute",
+   "resolve",
+   "abort"
+  ],
+  "description": "议题与参会人",
+  "detail": "圆桌会议"
+ },
+ "candidates": {
+  "ops": "LG",
+  "actions": [
+   "decide"
+  ],
+  "description": "待评估",
+  "detail": "评估候选"
+ },
+ "sessions": {
+  "ops": "LG",
+  "actions": [
+   "revoke"
+  ],
+  "description": "登录会话",
+  "detail": "可单独撤销"
+ }
+}

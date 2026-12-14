@@ -1,0 +1,718 @@
+{
+ "global.owner_timezone": [
+  "Asia/Shanghai",
+  "合法 IANA 名，D。隔离安装可选 FULL_OPEN_SANDBOX，A"
+ ],
+ "global.autonomy_mode": [
+  "BALANCED_GUARDED",
+  "合法 IANA 名，D。隔离安装可选 FULL_OPEN_SANDBOX，A"
+ ],
+ "security.external_delete_always_manual": [
+  "true",
+  "F，不能通过聊天关闭"
+ ],
+ "security.sensitive_handoff": [
+  "OWNER_ONLY",
+  "F，不能通过聊天关闭"
+ ],
+ "auth.ws_ticket_sec": [
+  "60",
+  "可缩短。会话撤销即时生效"
+ ],
+ "auth.pairing_ttl_sec": [
+  "600",
+  "可缩短。会话撤销即时生效"
+ ],
+ "auth.session_hours": [
+  "12",
+  "可缩短。会话撤销即时生效"
+ ],
+ "auth.step_up_min": [
+  "10",
+  "可缩短。会话撤销即时生效"
+ ],
+ "approval.ttl_min": [
+  "30",
+  "新请求 C。临时批准以更早期限为准"
+ ],
+ "approval.remind_before_min": [
+  "5",
+  "新请求 C。临时批准以更早期限为准"
+ ],
+ "approval.high_impact_min": [
+  "10",
+  "新请求 C。临时批准以更早期限为准"
+ ],
+ "staffing.resident_workers": [
+  "2",
+  "初始员工仅首次设置，对比样本阈值 E"
+ ],
+ "staffing.review_sample_floor": [
+  "10",
+  "初始员工仅首次设置，对比样本阈值 E"
+ ],
+ "workforce.max_tidal_clones": [
+  "10",
+  "全镇上限，C，降低只阻止新增"
+ ],
+ "council.war_room_max_rounds": [
+  "3",
+  "C，议事金额走后台池"
+ ],
+ "council.members_min": [
+  "2",
+  "C，议事金额走后台池"
+ ],
+ "council.members_max": [
+  "4",
+  "C，议事金额走后台池"
+ ],
+ "goal.empty_review_limit": [
+  "3",
+  "C、D，主人可指定更短周期"
+ ],
+ "goal.review_interval_days": [
+  "7",
+  "C、D，主人可指定更短周期"
+ ],
+ "goal.daily_token_limit": [
+  "2000000",
+  "C、D，主人可指定更短周期"
+ ],
+ "workflow.max_subflow_depth": [
+  "3",
+  "C，显式长作业可单独延长"
+ ],
+ "workflow.node_timeout_sec": [
+  "900",
+  "C，显式长作业可单独延长"
+ ],
+ "workflow.job_timeout_sec": [
+  "3600",
+  "C，显式长作业可单独延长"
+ ],
+ "task.ordinary_tokens": [
+  "150000",
+  "C，修改预算留调账记录"
+ ],
+ "task.foundry_tokens": [
+  "500000",
+  "C，修改预算留调账记录"
+ ],
+ "task.evidence_ttl_sec": [
+  "900",
+  "C，修改预算留调账记录"
+ ],
+ "gateway.max_inline_tool_bytes": [
+  "262144",
+  "F，实际送模型仍受窗口限制"
+ ],
+ "gateway.preview_side_bytes": [
+  "16384",
+  "F，实际送模型仍受窗口限制"
+ ],
+ "gateway.default_lease_ttl_sec": [
+  "180",
+  "C，租约至少覆盖 3 次心跳"
+ ],
+ "gateway.heartbeat_interval_sec": [
+  "15",
+  "C，租约至少覆盖 3 次心跳"
+ ],
+ "gateway.reservation_sec": [
+  "15",
+  "C，租约至少覆盖 3 次心跳"
+ ],
+ "gateway.action_slots": [
+  "1",
+  "C，区域可覆盖。缩容先排空"
+ ],
+ "gateway.inspection_slots": [
+  "2",
+  "C，区域可覆盖。缩容先排空"
+ ],
+ "gateway.background_slots": [
+  "1",
+  "C，区域可覆盖。缩容先排空"
+ ],
+ "runtime.default_idle_sleep_sec": [
+  "600",
+  "C，重型实例和内置服务分开"
+ ],
+ "runtime.max_concurrent_awake_zones": [
+  "6",
+  "C，重型实例和内置服务分开"
+ ],
+ "runtime.health_failures": [
+  "3",
+  "C，重型实例和内置服务分开"
+ ],
+ "runtime.host_ram_evict_ratio": [
+  "0.85",
+  "A，恢复阈值低于触发阈值，磁盘阈值严格递增"
+ ],
+ "runtime.resume_ratio": [
+  "0.75",
+  "A，恢复阈值低于触发阈值，磁盘阈值严格递增"
+ ],
+ "runtime.disk_warn": [
+  "0.80",
+  "A，恢复阈值低于触发阈值，磁盘阈值严格递增"
+ ],
+ "runtime.disk_pause": [
+  "0.90",
+  "A，恢复阈值低于触发阈值，磁盘阈值严格递增"
+ ],
+ "runtime.disk_critical": [
+  "0.95",
+  "A，恢复阈值低于触发阈值，磁盘阈值严格递增"
+ ],
+ "wakeup.coalesce_window_ms": [
+  "3000",
+  "B，长消费每 15 秒检查续领"
+ ],
+ "wakeup.poll_ms": [
+  "1000",
+  "B，长消费每 15 秒检查续领"
+ ],
+ "wakeup.claim_batch": [
+  "20",
+  "B，长消费每 15 秒检查续领"
+ ],
+ "wakeup.claim_ttl_sec": [
+  "60",
+  "B，长消费每 15 秒检查续领"
+ ],
+ "wakeup.max_hop_depth": [
+  "8",
+  "B，长消费每 15 秒检查续领"
+ ],
+ "wakeup.ordinary_priority": [
+  "50",
+  "B，保留首排时间"
+ ],
+ "wakeup.resume_priority_score": [
+  "100",
+  "B，保留首排时间"
+ ],
+ "wakeup.urgent_priority": [
+  "150",
+  "B，保留首排时间"
+ ],
+ "wakeup.aging_min": [
+  "5",
+  "B，保留首排时间"
+ ],
+ "wakeup.aging_step": [
+  "10",
+  "B，保留首排时间"
+ ],
+ "wakeup.aging_cap": [
+  "120",
+  "B，保留首排时间"
+ ],
+ "wakeup.urgent_streak": [
+  "5",
+  "B，保留首排时间"
+ ],
+ "wakeup.retry_sec": [
+  "[1,5,30,120]",
+  "C，结果不明只核实"
+ ],
+ "wakeup.reconcile_min": [
+  "[1,5,30]",
+  "C，结果不明只核实"
+ ],
+ "pulse.daily_baseline_times": [
+  "[09:00,14:30,21:00]",
+  "D，主人本地时间，抖动正负对称"
+ ],
+ "pulse.jitter_min": [
+  "10",
+  "D，主人本地时间，抖动正负对称"
+ ],
+ "schedule.ai_min_cron_minutes": [
+  "30",
+  "C，单次排班预算约束唤醒和计划判断，派出的独立工单按自身及上级预算核算"
+ ],
+ "schedule.ai_min_delay_minutes": [
+  "5",
+  "C，单次排班预算约束唤醒和计划判断，派出的独立工单按自身及上级预算核算"
+ ],
+ "schedule.max_timers_per_zone": [
+  "10",
+  "C，单次排班预算约束唤醒和计划判断，派出的独立工单按自身及上级预算核算"
+ ],
+ "schedule.per_run_tokens": [
+  "50000",
+  "C，单次排班预算约束唤醒和计划判断，派出的独立工单按自身及上级预算核算"
+ ],
+ "schedule.noop_backoff_streak": [
+  "3",
+  "D，人工与系统安排不计入自建额度"
+ ],
+ "schedule.max_backoff": [
+  "4",
+  "D，人工与系统安排不计入自建额度"
+ ],
+ "schedule.catchup_batch": [
+  "10",
+  "D，人工与系统安排不计入自建额度"
+ ],
+ "router.default_concurrency_per_key": [
+  "5",
+  "B，连接与流式超时分开。新旧配置的单值错峰迁移为等值上下界"
+ ],
+ "router.jitter_min_ms": [
+  "300",
+  "B，连接与流式超时分开。新旧配置的单值错峰迁移为等值上下界"
+ ],
+ "router.jitter_max_ms": [
+  "1500",
+  "B，连接与流式超时分开。新旧配置的单值错峰迁移为等值上下界"
+ ],
+ "router.first_byte_sec": [
+  "45",
+  "B，连接与流式超时分开。新旧配置的单值错峰迁移为等值上下界"
+ ],
+ "router.request_timeout_sec": [
+  "300",
+  "B，连接与流式超时分开。新旧配置的单值错峰迁移为等值上下界"
+ ],
+ "router.safe_retries": [
+  "2",
+  "B，优先上游明确指示，自动重试总计不超过两次。切换渠道最多两次，均受单步总截止"
+ ],
+ "router.parameter_retry": [
+  "1",
+  "B，优先上游明确指示，自动重试总计不超过两次。切换渠道最多两次，均受单步总截止"
+ ],
+ "router.cooldown_sec": [
+  "60",
+  "B，优先上游明确指示，自动重试总计不超过两次。切换渠道最多两次，均受单步总截止"
+ ],
+ "router.profile_ttl_hours": [
+  "24",
+  "B，优先上游明确指示，自动重试总计不超过两次。切换渠道最多两次，均受单步总截止"
+ ],
+ "router.default_thinking": [
+  "auto",
+  "B，标签不等于模型真实能力"
+ ],
+ "router.worker_tag": [
+  "tier:workhorse",
+  "B，标签不等于模型真实能力"
+ ],
+ "router.manager_tag": [
+  "tier:flagship",
+  "B，标签不等于模型真实能力"
+ ],
+ "router.fast_tag": [
+  "tier:fast",
+  "B，标签不等于模型真实能力"
+ ],
+ "router.embedding_tag": [
+  "tier:embedding",
+  "B，标签不等于模型真实能力"
+ ],
+ "context.worker_default_tokens": [
+  "500000",
+  "B，物理能力优先"
+ ],
+ "context.manager_default_tokens": [
+  "1000000",
+  "B，物理能力优先"
+ ],
+ "context.unknown_window_tokens": [
+  "8192",
+  "B，物理能力优先"
+ ],
+ "context.raw_sliding_turns": [
+  "50",
+  "B，先保留完整工具对，超长材料改引用"
+ ],
+ "context.compaction_trigger_ratio": [
+  "0.85",
+  "B，先保留完整工具对，超长材料改引用"
+ ],
+ "context.safety_margin_ratio": [
+  "0.05",
+  "B，先保留完整工具对，超长材料改引用"
+ ],
+ "ambient.world_digest_tokens": [
+  "800",
+  "B，资料范围先由权限裁剪"
+ ],
+ "memory.block_count": [
+  "3",
+  "2～4 核心块。检索 B"
+ ],
+ "memory.block_tokens": [
+  "1500",
+  "2～4 核心块。检索 B"
+ ],
+ "memory.retrieval_candidates": [
+  "50",
+  "2～4 核心块。检索 B"
+ ],
+ "memory.rrf_k": [
+  "60",
+  "2～4 核心块。检索 B"
+ ],
+ "embedding.active_dimension": [
+  "null",
+  "未配时文字降级。模型与代际一起切换"
+ ],
+ "embedding.active_model": [
+  "null",
+  "未配时文字降级。模型与代际一起切换"
+ ],
+ "embedding.min_dim": [
+  "256",
+  "未配时文字降级。模型与代际一起切换"
+ ],
+ "embedding.max_dim": [
+  "4000",
+  "未配时文字降级。模型与代际一起切换"
+ ],
+ "playbook.max_card_tokens": [
+  "180",
+  "新评分 B，旧记录不回算"
+ ],
+ "playbook.pre_task_inject_top_k": [
+  "6",
+  "新评分 B，旧记录不回算"
+ ],
+ "playbook.initial_confidence": [
+  "0.70",
+  "新评分 B，旧记录不回算"
+ ],
+ "playbook.reward": [
+  "0.05",
+  "新评分 B，旧记录不回算"
+ ],
+ "playbook.penalty": [
+  "0.20",
+  "新评分 B，旧记录不回算"
+ ],
+ "playbook.review_below": [
+  "0.45",
+  "新评分 B，旧记录不回算"
+ ],
+ "quota.town_daily_tokens": [
+  "5000000",
+  "D，上级硬限始终生效"
+ ],
+ "quota.endpoint_daily_tokens": [
+  "5000000",
+  "D，上级硬限始终生效"
+ ],
+ "quota.credential_daily_tokens": [
+  "5000000",
+  "D，上级硬限始终生效"
+ ],
+ "quota.zone_daily_tokens": [
+  "null",
+  "D，上级硬限始终生效"
+ ],
+ "quota.mayor_daily_reserve_ratio": [
+  "0.20",
+  "D，不允许普通池为负"
+ ],
+ "quota.system_overhead_daily_tokens": [
+  "1000000",
+  "D，不允许普通池为负"
+ ],
+ "quota.reserve_grants_max": [
+  "2",
+  "D，不允许普通池为负"
+ ],
+ "quota.yellow_warning_ratio": [
+  "0.75",
+  "A，任一硬限独立生效"
+ ],
+ "quota.strong_warning_ratio": [
+  "0.95",
+  "A，任一硬限独立生效"
+ ],
+ "quota.orange_soft_stop_ratio": [
+  "1.00",
+  "A，任一硬限独立生效"
+ ],
+ "quota.burst_5min_limit_tokens": [
+  "1500000",
+  "A，任一硬限独立生效"
+ ],
+ "quota.currency_limits": [
+  "{}",
+  "金额硬限未启用时仍展示未知实价，不能据此保证真实花费"
+ ],
+ "quota.unknown_usage": [
+  "HOLD",
+  "金额硬限未启用时仍展示未知实价，不能据此保证真实花费"
+ ],
+ "foundry.coding_driver": [
+  "pi",
+  "C，超时按单轮计算"
+ ],
+ "foundry.max_smoke_rounds": [
+  "5",
+  "C，超时按单轮计算"
+ ],
+ "foundry.build_timeout_sec": [
+  "300",
+  "C，超时按单轮计算"
+ ],
+ "foundry.candidate_count": [
+  "3",
+  "C，超时按单轮计算"
+ ],
+ "skill_hub.auto_hunt_cron": [
+  "0 */12 * * *",
+  "D，仅发现和受控评估"
+ ],
+ "skill_hub.auto_publish": [
+  "false",
+  "D，仅发现和受控评估"
+ ],
+ "healing.l1_max_retries": [
+  "3",
+  "C，同一根问题累计"
+ ],
+ "healing.max_manager_reworks": [
+  "3",
+  "C，同一根问题累计"
+ ],
+ "audit.daily_cron": [
+  "0 4 * * *",
+  "D，未完成项不清理"
+ ],
+ "audit.completed_retention_days": [
+  "7",
+  "D，未完成项不清理"
+ ],
+ "audit.observed_stale_days": [
+  "30",
+  "D，未完成项不清理"
+ ],
+ "depot.temp_artifact_retention_days": [
+  "7",
+  "C，大文件可另设，不能占尽剩余卷"
+ ],
+ "depot.upload_part_mib": [
+  "4",
+  "C，大文件可另设，不能占尽剩余卷"
+ ],
+ "depot.default_file_limit_mib": [
+  "256",
+  "C，大文件可另设，不能占尽剩余卷"
+ ],
+ "edge.telemetry_sec": [
+  "30",
+  "C，离线不得早于过期"
+ ],
+ "edge.stale_sec": [
+  "90",
+  "C，离线不得早于过期"
+ ],
+ "edge.offline_sec": [
+  "180",
+  "C，离线不得早于过期"
+ ],
+ "edge.max_pending_events": [
+  "10000",
+  "C，离线不得早于过期"
+ ],
+ "handoff.offer_ttl_sec": [
+  "120",
+  "C，主动停止即时生效"
+ ],
+ "handoff.owner_session_sec": [
+  "300",
+  "C，主动停止即时生效"
+ ],
+ "handoff.stale_frame_ms": [
+  "2000",
+  "C，主动停止即时生效"
+ ],
+ "notify.quiet_hours": [
+  "23:30–08:00",
+  "D，首次不外发"
+ ],
+ "notify.morning": [
+  "08:10",
+  "D，首次不外发"
+ ],
+ "notify.evening": [
+  "21:30",
+  "D，首次不外发"
+ ],
+ "notify.external_enabled": [
+  "false",
+  "D，首次不外发"
+ ],
+ "chat.default_latest_limit": [
+  "15",
+  "E，分页 1～100"
+ ],
+ "chat.load_older_batch_size": [
+  "20",
+  "E，分页 1～100"
+ ],
+ "chat.follow_distance_px": [
+  "60",
+  "E，分页 1～100"
+ ],
+ "visual.cyberpulse_tick_ms": [
+  "150",
+  "E，低动态和低带宽可减频"
+ ],
+ "visual.mobile_tick_ms": [
+  "500",
+  "E，低动态和低带宽可减频"
+ ],
+ "visual.pulse_bytes": [
+  "4096",
+  "E，低动态和低带宽可减频"
+ ],
+ "visual.bridge_ms": [
+  "350",
+  "E，低动态和低带宽可减频"
+ ],
+ "visual.sound": [
+  "false",
+  "E，低动态和低带宽可减频"
+ ],
+ "ws.heartbeat_sec": [
+  "20",
+  "B，达到上限后带抖动等待"
+ ],
+ "ws.missed_limit": [
+  "2",
+  "B，达到上限后带抖动等待"
+ ],
+ "ws.reconnect_sec": [
+  "[1,2,4,8,16,30]",
+  "B，达到上限后带抖动等待"
+ ],
+ "replay.snapshot_sec": [
+  "300",
+  "先达阈值先写快照，D"
+ ],
+ "replay.snapshot_events": [
+  "1000",
+  "先达阈值先写快照，D"
+ ],
+ "replay.retention_days": [
+  "30",
+  "先达阈值先写快照，D"
+ ],
+ "privacy.raw_sensor_days": [
+  "7",
+  "专用协议材料完结即清，异常残留最长宽限期。授权更短时从严"
+ ],
+ "privacy.diagnostic_days": [
+  "14",
+  "专用协议材料完结即清，异常残留最长宽限期。授权更短时从严"
+ ],
+ "privacy.chat_days": [
+  "180",
+  "专用协议材料完结即清，异常残留最长宽限期。授权更短时从严"
+ ],
+ "privacy.protocol_grace_hours": [
+  "24",
+  "专用协议材料完结即清，异常残留最长宽限期。授权更短时从严"
+ ],
+ "backup.daily_count": [
+  "7",
+  "D，独立副本未就绪时告警"
+ ],
+ "backup.weekly_count": [
+  "4",
+  "D，独立副本未就绪时告警"
+ ],
+ "backup.monthly_count": [
+  "3",
+  "D，独立副本未就绪时告警"
+ ],
+ "backup.drill_days": [
+  "30",
+  "D，独立副本未就绪时告警"
+ ],
+ "backup.daily_time": [
+  "03:00",
+  "D，独立副本未就绪时告警"
+ ],
+ "network.proxy_url": [
+  "空",
+  "B，凭据用代号，未配置路线不尝试"
+ ],
+ "network.mirrors": [
+  "{}",
+  "B，凭据用代号，未配置路线不尝试"
+ ],
+ "network.route_attempts": [
+  "2",
+  "B，凭据用代号，未配置路线不尝试"
+ ],
+ "network.offline_allowed": [
+  "true",
+  "B，凭据用代号，未配置路线不尝试"
+ ],
+ "spend.automatic_paid_default": [
+  "false",
+  "A，无预先授权不得付费自动运行。未知价格阻断付费自动调用"
+ ],
+ "spend.unknown_price_auto": [
+  "BLOCK",
+  "A，无预先授权不得付费自动运行。未知价格阻断付费自动调用"
+ ],
+ "recovery.independent_store_ref": [
+  "null",
+  "C，未配置时展示单机风险与未约定目标。时长非负，恢复目标必须大于零"
+ ],
+ "recovery.target_data_loss_min": [
+  "null",
+  "C，未配置时展示单机风险与未约定目标。时长非负，恢复目标必须大于零"
+ ],
+ "recovery.target_restore_min": [
+  "null",
+  "C，未配置时展示单机风险与未约定目标。时长非负，恢复目标必须大于零"
+ ],
+ "intake.review_interval_min": [
+  "60",
+  "C，缺能力时的默认复核间隔。仅查状态，不自动重复下载、构建或付费"
+ ],
+ "delivery.default_mode": [
+  "SINGLE",
+  "C，单次交付。各渠道分别交付需主人显式选择"
+ ],
+ "autonomy.wait_scan_sec": [
+  "30",
+  "C，均为正整数。扫描到期记录，不提前触发复核或成本。可调度后才计开始时限"
+ ],
+ "autonomy.resume_start_sec": [
+  "120",
+  "C，均为正整数。扫描到期记录，不提前触发复核或成本。可调度后才计开始时限"
+ ],
+ "autonomy.stall_checks": [
+  "3",
+  "C，均为正整数。扫描到期记录，不提前触发复核或成本。可调度后才计开始时限"
+ ],
+ "workflow.overlap_policy": [
+  "QUEUE",
+  "C，新计划默认值。按产出流计算，超过上限记录异常并保留期次"
+ ],
+ "workflow.max_pending_per_stream": [
+  "10",
+  "C，新计划默认值。按产出流计算，超过上限记录异常并保留期次"
+ ],
+ "observation.enabled": [
+  "false",
+  "A，须本人选择独立路径。未配置时不承诺整机失联提醒"
+ ],
+ "observation.independent_target_ref": [
+  "null",
+  "A，须本人选择独立路径。未配置时不承诺整机失联提醒"
+ ]
+}

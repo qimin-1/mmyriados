@@ -147,6 +147,32 @@ export async function buildTownApp(
     });
   }
 
+  /*
+   * The 星湾 (v7.2) UI, mounted beside the existing bundle.
+   *
+   * The root stays the existing app: it holds the secure login page, and it remains
+   * the rollback entry if the new UI has to be taken out. The new UI is served under
+   * `/town/` — a prefix rather than a second document root, so the two bundles never
+   * fight over `/assets/*`. Its own asset URLs are relative (`base: './'`), which is
+   * what makes one build work under any prefix.
+   *
+   * `decorateReply: false`: the root registration above already provided
+   * `reply.sendFile`, and Fastify refuses to decorate twice.
+   */
+  const townUiDist = path.resolve(
+    process.env['TOWN_WEB_TOWN_DIST'] ?? 'apps/town-web-v72/dist',
+  );
+  if (options.serveStatic !== false && fs.existsSync(townUiDist)) {
+    await app.register(fastifyStatic, {
+      root: townUiDist,
+      prefix: '/town/',
+      wildcard: false,
+      decorateReply: false,
+    });
+    // `/town` without the slash would otherwise fall through to a 404.
+    app.get('/town', async (_request, reply) => reply.redirect('/town/'));
+  }
+
   registerAuthHook(app, ctx);
   registerAuthBootstrapRoutes(app, ctx);
   registerModelsVaultRoutes(app, ctx);

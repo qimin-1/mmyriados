@@ -4,5 +4,6 @@ packages:
   - "packages/*"
   - "!apps/mobile-pixel-app"
   - "!apps/edge-agents"
+  - "!apps/town-web-v72"
 allowBuilds:
   esbuild: true

@@ -72,6 +72,11 @@ export function registerStrategyRoutes(app: FastifyInstance, ctx: TownServerCont
   // ---- three-horizon rolling strategy ------------------------------------
   app.get('/api/strategy/horizons', async (request, reply) => {
     const q = request.query as { scopeType?: string; scopeId?: string };
+    // No scope at all: the 三视野 screen spans every scope, so serve the table.
+    // Half a scope (`?scopeId=` alone) stays a 400 below — that is caller error.
+    if (!q.scopeType && !q.scopeId) {
+      return { horizons: await horizons.listHorizons(ctx.pool) };
+    }
     const parsedType = ScopeTypeSchema.safeParse(q.scopeType);
     if (!parsedType.success || !q.scopeId) {
       return reply.code(400).send({ error: 'INVALID_INPUT' });
