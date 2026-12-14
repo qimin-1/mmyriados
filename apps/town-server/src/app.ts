@@ -21,6 +21,9 @@ import { registerOperationsRoutes } from './routes/operations.routes.js';
 import { registerZonesFoundryRoutes } from './routes/zones-foundry.routes.js';
 import { registerWorldRoutes } from './routes/world.routes.js';
 import { registerHomeAssistantRoutes } from './routes/home-assistant.routes.js';
+import { registerCampaignRoutes } from './routes/campaign.routes.js';
+import { rewriteApiVersionUrl } from './services/api-version-alias.js';
+import { registerIntakeRoutes } from './routes/intake.routes.js';
 
 export interface BuildTownAppOptions {
   readonly serveStatic?: boolean;
@@ -113,6 +116,13 @@ export async function buildTownApp(
     bodyLimit: 32 * 1024 * 1024,
     // See TRUSTED_PROXY_HOPS: only the local reverse proxy may be believed.
     trustProxy: TRUSTED_PROXY_HOPS,
+    /*
+     * V7.2 §16 asks for `/api/v1/**`. The handlers live under `/api/**`; rewriting the
+     * prefix before routing gives the versioned contract one source of truth instead
+     * of a second copy of thirteen route files. The unversioned path stays as the
+     * compatibility period the spec allows.
+     */
+    rewriteUrl: (request) => rewriteApiVersionUrl(request.url ?? '/'),
   });
 
   await app.register(fastifyCookie, {
@@ -183,6 +193,8 @@ export async function buildTownApp(
   registerAgentsChatRoutes(app, ctx);
   registerOperationsRoutes(app, ctx);
   registerStrategyRoutes(app, ctx);
+  registerCampaignRoutes(app, ctx);
+  registerIntakeRoutes(app, ctx);
   registerEdgePairingRoutes(app, ctx);
   registerKnowledgeBackupRoutes(app, ctx);
   registerWorldRoutes(app, ctx);

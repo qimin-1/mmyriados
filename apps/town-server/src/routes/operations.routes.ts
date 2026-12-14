@@ -125,6 +125,8 @@ const CreateTaskSchema = z.object({
   assignedAgentId: z.string().trim().min(1).max(64),
   reviewerAgentId: z.string().trim().min(1).max(64).nullable().optional(),
   priority: z.number().int().min(0).max(100).optional(),
+  /** V7.2 §04: optional owner goal this task serves. */
+  campaignId: z.string().uuid().optional(),
   objectiveSpec: z.record(z.string(), z.unknown()).optional(),
   virtualTokenLimit: z.number().int().positive().optional(),
 });
@@ -173,6 +175,16 @@ export function registerOperationsRoutes(
       return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     }
 
+    if (parsed.data.campaignId) {
+      const campaign = await ctx.pool.query<{ campaign_id: string }>(
+        `SELECT campaign_id FROM campaigns WHERE campaign_id = $1`,
+        [parsed.data.campaignId],
+      );
+      if (campaign.rowCount === 0) {
+        return reply.code(400).send({ error: 'CAMPAIGN_NOT_FOUND' });
+      }
+    }
+
     /*
      * The row and its dispatch event are one unit.
      *
@@ -184,9 +196,9 @@ export function registerOperationsRoutes(
     const taskId = await withTransaction(ctx.pool, async (client) => {
       const created = await client.query<{ task_id: string }>(
         `INSERT INTO tasks
-           (title, target_zone_id, assigned_agent_id, reviewer_agent_id, status,
+           (campaign_id, title, target_zone_id, assigned_agent_id, reviewer_agent_id, status,
             priority, objective_spec, virtual_token_limit)
-         VALUES ($1, $2, $3, $4, 'QUEUED', $5, $6::jsonb, $7)
+         VALUES ($8, $1, $2, $3, $4, 'QUEUED', $5, $6::jsonb, $7)
          RETURNING task_id`,
         [
           parsed.data.title,
@@ -197,6 +209,7 @@ export function registerOperationsRoutes(
           JSON.stringify(parsed.data.objectiveSpec ?? {}),
           // Spec §5.3: a normal task's soft budget is 150,000, matching the schema default.
           parsed.data.virtualTokenLimit ?? 150_000,
+          parsed.data.campaignId ?? null,
         ],
       );
       const id = created.rows[0]!.task_id;

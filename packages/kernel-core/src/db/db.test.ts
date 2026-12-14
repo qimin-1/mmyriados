@@ -92,8 +92,11 @@ describe('kernel-core db layer', () => {
       expect(actualTables.has(tableName)).toBe(true);
     }
 
+    // Migrations after 0001 add their own tables (plans, runs, intakes, decisions…), so
+    // the original 35 is a floor. The per-table assertions above are the real check
+    // that the base schema survived.
     const coreCount = res.rows.filter((r) => r.tablename !== '_schema_migrations').length;
-    expect(coreCount).toBe(35);
+    expect(coreCount).toBeGreaterThanOrEqual(35);
   });
 
   it('enforces append-only immutability on archive_events via trigger', async () => {

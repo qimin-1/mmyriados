@@ -72,6 +72,9 @@ importers:
       '@ai-town/vault-security':
         specifier: workspace:*
         version: link:../../packages/vault-security
+      '@ai-town/workflow':
+        specifier: workspace:*
+        version: link:../../packages/workflow
       '@ai-town/zone-gateway':
         specifier: workspace:*
         version: link:../../packages/zone-gateway
@@ -317,6 +320,8 @@ importers:
       '@types/pg':
         specifier: ^8.11.11
         version: 8.23.1
+
+  packages/workflow: {}
 
   packages/zone-gateway:
     dependencies:

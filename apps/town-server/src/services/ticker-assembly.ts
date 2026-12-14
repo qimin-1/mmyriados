@@ -17,6 +17,9 @@ import { createModelResumeHook } from './model-resume-wiring.js';
 import { sweepSilentRunningTasks } from './running-task-sweep.js';
 import { sweepOrphanedAsyncParents } from './async-parent-wake.js';
 import { redispatchStrandedQueuedTasks } from './queued-redispatch.js';
+import { syncOpenRuns, type DispatchPort } from './workflow-runner.js';
+import { syncExpectedRuns } from './expected-runs.js';
+import { expireDecisionItems } from './decision-service.js';
 import type { ModelParkQueue } from './model-park.js';
 
 export interface TickerAssemblyDeps {
@@ -55,6 +58,8 @@ export interface TickerAssemblyDeps {
    * never touched, whatever the rows say.
    */
   readonly liveAgentIds?: () => ReadonlySet<string>;
+  /** Lets a run-created task dispatch through the same queue as every other task. */
+  readonly workflowDispatch?: DispatchPort;
 }
 
 /** Builds the ticker with every wall-clock duty the spec names. */
@@ -72,6 +77,18 @@ export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTi
     releaseStaleEvents: () => releaseStaleProcessingEvents(deps.pool),
     // A clone idle for fifteen minutes is dissolved; its tasks go back to the parent.
     retireIdleClones: async () => retireIdleClones(deps.pool, new TidalCloneService()),
+    // A run's node status is derived from task facts; nobody has to open the page.
+    syncWorkflowRuns: async () => {
+      if (!deps.workflowDispatch) return 0;
+      return syncOpenRuns({ pool: deps.pool, dispatch: deps.workflowDispatch }, 20);
+    },
+    // §06.4: enumerate expected periods even when no trigger ever fired.
+    syncExpectedRuns: async () => {
+      const result = await syncExpectedRuns(deps.pool, { ownerTimezone: deps.ownerTimezone });
+      return { inserted: result.inserted, missed: result.missed };
+    },
+    // §02.5: an expired item stops being open even if nobody looks at it.
+    expireDecisionItems: () => expireDecisionItems(deps.pool),
     // Spec 6.3 / 11: the 04:00 sweep and the depot prune were both manual-only.
     runAuditSweep: () => deps.selfHealing.auditSweep(),
     pruneDepot: () => deps.depot.pruneTemporaryArtifacts(7),

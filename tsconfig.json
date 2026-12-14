@@ -29,6 +29,9 @@
       "path": "packages/municipal-zones"
     },
     {
+      "path": "packages/workflow"
+    },
+    {
       "path": "apps/town-server"
     },
     {

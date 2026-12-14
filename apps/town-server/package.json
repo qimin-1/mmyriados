@@ -18,6 +18,7 @@
     "@ai-town/nexus-graph": "workspace:*",
     "@ai-town/shared-types": "workspace:*",
     "@ai-town/vault-security": "workspace:*",
+    "@ai-town/workflow": "workspace:*",
     "@ai-town/zone-gateway": "workspace:*",
     "@ai-town/zone-runtime": "workspace:*",
     "@fastify/cookie": "^11.0.2",

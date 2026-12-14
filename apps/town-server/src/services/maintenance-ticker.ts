@@ -130,6 +130,27 @@ export interface MaintenanceTickerDeps {
    * interval with nothing noticing.
    */
   redispatchStrandedQueued?: () => Promise<{ redispatched: number }>;
+  /**
+   * Advances open workflow runs from task facts (§04.3).
+   *
+   * Without a clock-driven caller a run only closes when somebody opens its page, so
+   * a goal could finish its work overnight and still report RUNNING at breakfast.
+   */
+  syncWorkflowRuns?: () => Promise<number>;
+  /**
+   * Enumerates and reconciles the duty list (§06.4, D96).
+   *
+   * Expectations are derived from the campaign, not from the trigger rows that
+   * happened, so a missed period is visible even when no run ever started.
+   */
+  syncExpectedRuns?: () => Promise<{ inserted: number; missed: number }>;
+  /**
+   * Expires decision items whose business deadline passed (§02.5).
+   *
+   * An expired item must stop being executable even if nobody opens it; the approval
+   * guard refuses a past deadline, but the list should also stop calling it open.
+   */
+  expireDecisionItems?: () => Promise<number>;
 }
 
 interface DigestWindow {
@@ -170,6 +191,8 @@ export class MaintenanceTicker {
   private readonly digestsSent = new Set<string>();
   /** The local date of the last daily audit, so a restart does not repeat it. */
   private lastAuditDate: string | null = null;
+  /** The duty list changes slowly; five minutes is plenty and keeps ticks cheap. */
+  private lastExpectedSyncAt = 0;
 
   constructor(private readonly deps: MaintenanceTickerDeps) {}
 
@@ -212,11 +235,14 @@ export class MaintenanceTicker {
       await this.sweepSilentRunning();
       await this.sweepOrphanedAsync();
       await this.redispatchQueued();
+      await this.syncRuns();
       await this.retireClones();
       await this.maybeSendDigest();
       await this.runErrandSweep();
       await this.resumeQuota();
       await this.resumeModelParked();
+      await this.maybeSyncExpected();
+      await this.expireDecisions();
       await this.maybeRunDailyAudit();
     } finally {
       this.ticking = false;
@@ -234,6 +260,60 @@ export class MaintenanceTicker {
     } catch (err) {
       this.deps.wsHub.publishAlert('TOAST_ERROR', {
         reason: err instanceof Error ? err.message : 'clone retirement failed',
+      });
+    }
+  }
+
+  /** Closes workflow runs whose tasks already reached a terminal state. */
+  private async syncRuns(): Promise<void> {
+    if (!this.deps.syncWorkflowRuns) return;
+    try {
+      const synced = await this.deps.syncWorkflowRuns();
+      if (synced > 0) {
+        this.deps.wsHub.publishVisual('WORKFLOW_RUNS_SYNCED', { count: synced });
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error('[workflow-sync]', reason);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: 'workflow run sync failed: ' + reason.slice(0, 200),
+      });
+    }
+  }
+
+  /** Closes decision items whose real deadline has passed. */
+  private async expireDecisions(): Promise<void> {
+    if (!this.deps.expireDecisionItems) return;
+    try {
+      const expired = await this.deps.expireDecisionItems();
+      if (expired > 0) {
+        this.deps.wsHub.publishVisual('DECISION_ITEMS_EXPIRED', { count: expired });
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error('[decision-expiry]', reason);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: 'decision expiry sweep failed: ' + reason.slice(0, 200),
+      });
+    }
+  }
+
+  /** Rebuilds the duty list on a slower cadence than the rest of the tick. */
+  private async maybeSyncExpected(): Promise<void> {
+    if (!this.deps.syncExpectedRuns) return;
+    const now = Date.now();
+    if (now - this.lastExpectedSyncAt < 5 * 60_000) return;
+    this.lastExpectedSyncAt = now;
+    try {
+      const result = await this.deps.syncExpectedRuns();
+      if (result.inserted > 0 || result.missed > 0) {
+        this.deps.wsHub.publishVisual('EXPECTED_RUNS_SYNCED', { ...result });
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error('[expected-runs-sync]', reason);
+      this.deps.wsHub.publishAlert('TOAST_ERROR', {
+        reason: 'expected-run sync failed: ' + reason.slice(0, 200),
       });
     }
   }

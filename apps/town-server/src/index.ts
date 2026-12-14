@@ -43,6 +43,7 @@ import { ScheduleTicker } from './services/schedule-ticker.js';
 import { installPulseSchedules } from './services/pulse-reseed.js';
 import { observeDispatch } from './services/nexus-traffic.js';
 import { createMaintenanceTicker } from './services/ticker-assembly.js';
+import { eventQueueDispatch } from './services/workflow-runner.js';
 import { DepotNotifier } from './services/depot-notifier.js';
 import { ApprovalNotifier } from './services/approval-notifier.js';
 import { contextLimitFor } from './services/task-executor-repo.js';
@@ -490,6 +491,7 @@ async function main(): Promise<void> {
         payload: { taskId, fromLifeErrand: itemId },
       }),
     modelParkQueue: ctx.eventQueue, liveAgentIds: () => new Set(activeAbortControllers.keys()),
+    workflowDispatch: eventQueueDispatch(ctx.eventQueue),
   });
   maintenanceTicker.start();
 

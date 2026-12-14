@@ -1,0 +1,25 @@
+export {
+  COMPARE_OPS,
+  PLAN_MAX_DEPTH,
+  PLAN_MAX_NODES,
+  PLAN_NODE_KINDS,
+  compilePlan,
+  conditionSatisfied,
+  initialNodeStates,
+  isRunFinished,
+  nextReadyNodes,
+  runOutcome,
+} from './plan.js';
+export type {
+  CompareOp,
+  CompiledPlan,
+  NodeStatus,
+  PlanEdge,
+  PlanEdgeInput,
+  PlanExpr,
+  PlanGraph,
+  PlanIssue,
+  PlanNode,
+  PlanNodeKind,
+  PlanValidation,
+} from './plan.js';
