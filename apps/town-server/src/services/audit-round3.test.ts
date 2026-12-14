@@ -13,7 +13,7 @@ import { isAllowedSocketOrigin } from '../ws/socket-origin.js';
 describe('model endpoint URL guard', () => {
   it('accepts loopback and LAN, which self-hosted models use', () => {
     expect(checkModelEndpointUrl('http://127.0.0.1:11434/v1').ok).toBe(true);
-    expect(checkModelEndpointUrl('http://192.168.0.100:8000/v1').ok).toBe(true);
+    expect(checkModelEndpointUrl('http://192.168.0.5:8000/v1').ok).toBe(true);
     expect(checkModelEndpointUrl('https://api.example.com/v1').ok).toBe(true);
   });
 
@@ -30,7 +30,7 @@ describe('model endpoint URL guard', () => {
 describe('websocket origin rule', () => {
   it('allows loopback, LAN and a configured origin', () => {
     expect(isAllowedSocketOrigin('http://localhost:18703')).toBe(true);
-    expect(isAllowedSocketOrigin('http://192.168.0.100:18703')).toBe(true);
+    expect(isAllowedSocketOrigin('http://192.168.0.5:18703')).toBe(true);
     expect(isAllowedSocketOrigin('http://10.1.2.3')).toBe(true);
   });
 
