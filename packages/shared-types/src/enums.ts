@@ -143,5 +143,6 @@ export const CausalDimensionSchema = z.enum([
 ]);
 export type CausalDimension = z.infer<typeof CausalDimensionSchema>;
 
-export const ChatModeSchema = z.enum(['SIDEBAND', 'DIRECTIVE']);
+// D30 chat_mode: SIDEBAND, TASK, GOAL, DIRECTIVE, CONFIG (V7.2 §D30).
+export const ChatModeSchema = z.enum(['SIDEBAND', 'TASK', 'GOAL', 'DIRECTIVE', 'CONFIG']);
 export type ChatMode = z.infer<typeof ChatModeSchema>;

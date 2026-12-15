@@ -26,7 +26,7 @@ export function Chat({ id }: { id: string }) {
     [action, choose] = useState<Row>(),
     [target, forward] = useState('')
   const conversations = (data.conversations || []).filter(
-    (x) => x.agentId === id || x.participants?.includes(id),
+    (x) => x.agentId === id || x.subjectRef === 'agent:' + id || x.participants?.includes(id),
   )
   const thread = conv || conversations[0]?.id || '',
     k = 'chat/' + id + '/' + thread,
@@ -45,14 +45,24 @@ export function Chat({ id }: { id: string }) {
       if (cursor) q.set(legacy ? 'before_seq' : 'beforeSeq', cursor)
       if (thread && !legacy) q.set('conversationId', thread)
       const out = await request(path + '?' + q)
-      const rows: Row[] = safe(out.messages || out.items || out)
-      if (!Array.isArray(rows)) throw Error('消息格式不一致')
+      const raw: Row[] = safe(out.messages || out.items || out)
+      if (!Array.isArray(raw)) throw Error('消息格式不一致')
+      // Server rows are snake_case (message_seq, sender_type, chat_mode...); the
+      // component keys by messageSeq, so normalise once here.
+      const rows: Row[] = raw.map((r) => ({
+        ...r,
+        messageSeq: r.messageSeq ?? r.message_seq ?? r.seq ?? r.id,
+        senderType: r.senderType ?? r.sender_type,
+        chatMode: r.chatMode ?? r.chat_mode,
+        createdAt: r.createdAt ?? r.created_at,
+        replyTo: r.replyTo ?? r.reply_to,
+      }))
       const m = new Map<string, Row>()
       for (const r of [...(town().data[k] || []), ...rows])
         m.set(String(r.messageSeq ?? r.seq ?? r.message_id ?? r.id), r)
       update(
         k,
-        [...m.values()].sort((a, b) => (a.messageSeq ?? a.seq) - (b.messageSeq ?? b.seq)),
+        [...m.values()].sort((a, b) => Number(a.messageSeq ?? a.seq ?? 0) - Number(b.messageSeq ?? b.seq ?? 0)),
       )
       if (!silent)
         before(out.hasMore ? String(out.nextBeforeSeq ?? out.nextCursor ?? rows[0]?.messageSeq ?? '') : '')
@@ -121,12 +131,11 @@ export function Chat({ id }: { id: string }) {
           ])
         }, 700)
       } else {
-        if (!legacy && !thread) throw Error('请先为该镇民新建会话')
         const body = legacy
           ? { content: text, mode, attachments: file ? [file] : [] }
           : {
               clientMsgId: mid,
-              conversationId: thread,
+              ...(thread ? { conversationId: thread } : {}),
               chatMode: mode,
               content: text,
               attachmentIds: file ? [file] : [],
@@ -135,8 +144,15 @@ export function Chat({ id }: { id: string }) {
                 : {}),
             }
         const v = await request(path, 'POST', body, mid)
-        toast(v.queued ? '已排队，等待回复' : '消息已受理')
-        await fetchMessages()
+        toast(v.deduplicated ? '已受理（重复提交已忽略）' : v.queuedDirective || v.mode === 'DIRECTIVE' ? '纠偏已登记' : '消息已受理')
+        if (!thread && v.conversationId) {
+          // First turn bound/created the thread on the server; selecting it makes
+          // the effect below reload the conversation's own page.
+          select(String(v.conversationId))
+          void loadRows('conversations')
+        } else {
+          await fetchMessages()
+        }
       }
       edit('')
       attach('')

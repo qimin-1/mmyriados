@@ -6,6 +6,7 @@ import fastifyStatic from '@fastify/static';
 import fastifyWebsocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerAuthHook } from './auth-hook.js';
+import { registerConsoleBodyAliases } from './services/console-body-alias.js';
 import { REDACT_PATHS, serializeRequest } from './services/log-redaction.js';
 import type { TownServerContext } from './context.js';
 import { registerAgentsChatRoutes } from './routes/agents-chat.routes.js';
@@ -175,6 +176,7 @@ export async function buildTownApp(
     app.get('/town/*', async (_request, reply) => reply.redirect('/'));
   }
 
+  registerConsoleBodyAliases(app);
   registerAuthHook(app, ctx);
   registerAuthBootstrapRoutes(app, ctx);
   registerModelsVaultRoutes(app, ctx);

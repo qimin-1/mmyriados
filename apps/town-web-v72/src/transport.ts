@@ -68,6 +68,9 @@ export async function request(
         [
           m || e.message || json?.message || '响应格式不匹配',
           ...(e.fieldErrors || []).map((x: Row) => x.path + ' ' + x.reason),
+          ...(Array.isArray(json?.issues)
+            ? json.issues.map((x: Row) => `${(x.path || []).join('.')} ${x.message || ''}`.trim())
+            : []),
           json?.requestId,
         ]
           .filter(Boolean)

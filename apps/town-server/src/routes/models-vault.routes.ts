@@ -189,6 +189,13 @@ export function registerModelsVaultRoutes(
           message: `Endpoint ${parsed.data.endpoint_id} already exists`,
         });
       }
+      // A missing vault secret is caller error, not a server fault.
+      if ((err as { code?: string }).code === '23503') {
+        return reply.code(400).send({
+          error: 'SECRET_NOT_FOUND',
+          message: `Store secret ${parsed.data.api_key_vault_ref} first`,
+        });
+      }
       throw err;
     }
   });
