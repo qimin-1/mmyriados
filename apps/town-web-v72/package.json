@@ -8,6 +8,7 @@
     "check": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "pretest": "node tools/standalone.mjs",
     "test": "node --test tools/*.test.mjs"
   },
   "dependencies": {

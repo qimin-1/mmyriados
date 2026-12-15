@@ -96,7 +96,7 @@ describe('red line 3: pi is behind CodingDriverPort, never in business code', ()
 /** Red line 17: one WebGL context in the whole web app. */
 describe('red line 17: a single <Canvas> in the web app', () => {
   it('mounts exactly one react-three-fiber Canvas', () => {
-    const files = walk(path.join(REPO_ROOT, 'apps', 'town-web', 'src'), ['.ts', '.tsx']);
+    const files = walk(path.join(REPO_ROOT, 'apps', 'town-web-v72', 'src'), ['.ts', '.tsx']);
     const mounts = files.filter((file) => /<Canvas[\s>]/.test(fs.readFileSync(file, 'utf8')));
     expect(mounts.map((file) => path.relative(REPO_ROOT, file))).toHaveLength(1);
   });

@@ -64,7 +64,7 @@ pnpm dev:web
 myriados/
 ├── apps/
 │   ├── town-server/         # Fastify 5 主服务装配与分域 REST/WS 路由
-│   ├── town-web/            # 纯 3D 全息游戏控制台（React 19 + R3F 9 + Drei 10 + Tailwind v4）
+│   ├── town-web-v72/        # 星湾 3D 控制台（V7.2，独立 npm 锁，构建产物由根路径托管）
 │   ├── edge-agents/
 │   │   └── node-daemon/     # M6: Linux/Windows 端侧轻量守护节点（待实现）
 │   └── mobile-pixel-app/    # M6: Android Kotlin 2D 像素风城镇伴侣 App（待实现）

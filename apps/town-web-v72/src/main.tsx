@@ -93,6 +93,7 @@ import {
 } from './domain'
 import { Portrait } from './Art'
 import { Panel, Quick, ConfirmStop } from './Panel'
+import { Login } from './Forms'
 import { connect } from './transport'
 import './style.css'
 import './Hud.css'
@@ -332,6 +333,24 @@ function App() {
   useEffect(() => {
     if (destination && preferred !== page) useAtlas.getState().set(page)
   }, [page, selected])
+  // No WebGL canvas before the session question is answered: the gate renders
+  // either an empty shell while boot() runs or the login form it settled on.
+  if (!demo && !health.checked && !health.login) return <main className="loginScreen" />
+  if (health.login)
+    return (
+      <main className="loginScreen">
+        <section className="glass loginCard">
+          <div className="loginBrand">
+            <Brand />
+            <span>
+              {config.townName || '云栖镇'}
+              <small>AI TOWN OS</small>
+            </span>
+          </div>
+          <Login />
+        </section>
+      </main>
+    )
   const jobSource =
     layer === 'needs'
       ? [...(data.approvals || []), ...(data['decision-items'] || [])].filter(pending).map(

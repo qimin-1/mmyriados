@@ -18,7 +18,7 @@ import { describe, expect, it } from 'vitest';
  */
 
 // This file lives in <repo>/tests, so the web sources are one level up.
-const WEB_SRC = path.resolve(__dirname, '../apps/town-web/src');
+const WEB_SRC = path.resolve(__dirname, '../apps/town-web-v72/src');
 
 const HOOK_CALL = /(?:^|[^.\w])(use[A-Z]\w*)\s*\(/;
 

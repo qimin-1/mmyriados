@@ -841,3 +841,33 @@ details {
     max-width: calc(100vw - 76px);
   }
 }
+
+
+/* Login gate shown instead of the scene until a session exists. */
+.loginScreen {
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: linear-gradient(150deg, #d7f1f5, #eef8f8 55%, #cfe8f1);
+}
+.loginCard {
+  width: min(420px, 100%);
+  padding: 28px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.loginBrand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 17px;
+  font-weight: 650;
+  color: #14505c;
+}
+.loginBrand small {
+  display: block;
+  font-size: 11px;
+  letter-spacing: 1px;
+  color: #3c7d86;
+}

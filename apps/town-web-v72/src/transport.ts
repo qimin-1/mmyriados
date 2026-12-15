@@ -38,12 +38,9 @@ export async function request(
   if (!r.ok || !json || json.error) {
     if (r.status === 401) {
       /*
-       * Leave for the deployment's own login page.
-       *
-       * This build has a login form of its own, but the owner keeps the existing
-       * secure login page: rendering a second one here would be a different login
-       * surface. `loginUrl` is deployment config (town-config.js), defaulting to "/".
-       * The redirect is one-shot so a broken page cannot loop on it.
+       * One login surface: this console is the root app now, so a 401 shows its
+       * own login form instead of leaving for another page. The form posts to
+       * `/auth/login` (or `/auth/setup` on a fresh town) and reloads on success.
        */
       town().set({
         connected: false,
@@ -54,12 +51,6 @@ export async function request(
         selected: '',
         screen: [],
       })
-      const key = '__townLoginRedirect'
-      const w = window as unknown as Record<string, unknown>
-      if (!w[key]) {
-        w[key] = true
-        location.replace(config.loginUrl || '/')
-      }
     }
     const e = json?.error || {},
       m = (
@@ -296,7 +287,7 @@ export async function snapshot() {
     if (town().health.login) return
     ingest(v)
     town().set({
-      health: { ...safe(h), contextState: town().health.contextState, login: false },
+      health: { ...safe(h), contextState: town().health.contextState, login: false, checked: true },
       paused: !!(h.emergencyStopped || h.stopState === 'STOPPED'),
     })
   } catch (e: any) {
@@ -460,12 +451,15 @@ export function connect() {
   async function boot() {
     try {
       const b = await request('/bootstrap/status')
-      if (b.hasOwner === false || b.needsSetup) {
-        town().set({ health: { setup: true, login: true } })
+      if (b.hasOwner === false) {
+        town().set({ health: { setup: true, login: true, checked: true } })
         return
       }
     } catch {}
     await snapshot()
+    // Checked even when the snapshot failed: the console shows its login gate or
+    // its "not connected" state instead of holding a blank loading screen.
+    town().set({ health: { ...town().health, checked: true } })
     if (!town().health.login && !stopped) {
       syncAll()
       void start()

@@ -9,13 +9,13 @@
   },
   "scripts": {
     "typecheck": "tsc -b --pretty false",
-    "lint": "eslint --no-error-on-unmatched-pattern packages apps/town-server apps/edge-agents apps/town-web/src tests",
+    "lint": "eslint --no-error-on-unmatched-pattern packages apps/town-server apps/edge-agents tests",
     "test": "vitest run",
     "test:live-llm": "vitest run --config vitest.live.config.ts",
-    "build": "tsc -b && pnpm --filter @ai-town/town-web build",
+    "build": "tsc -b && npm --prefix apps/town-web-v72 run build",
     "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build",
     "dev:server": "tsx apps/town-server/src/index.ts",
-    "dev:web": "pnpm --filter @ai-town/town-web dev"
+    "dev:web": "npm --prefix apps/town-web-v72 run dev"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",

@@ -7,8 +7,6 @@ declare global {
       base?: string
       timezone?: string
       contextBridge?: boolean
-      /** Where a 401 sends the browser (the deployment's own login page). */
-      loginUrl?: string
     }
   }
 }

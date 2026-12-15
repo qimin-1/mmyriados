@@ -11,11 +11,13 @@ export default defineConfig({
     rollupOptions: { output: { inlineDynamicImports: true } },
   },
   server: {
-    proxy: process.env.TOWN_PROXY
-      ? {
-          '/api': { target: process.env.TOWN_PROXY, changeOrigin: true },
-          '/ws': { target: process.env.TOWN_PROXY, ws: true },
-        }
-      : undefined,
+    port: Number(process.env.TOWN_WEB_DEV_PORT ?? 18702),
+    proxy: {
+      '/api': {
+        target: process.env.TOWN_PROXY ?? 'http://127.0.0.1:18700',
+        changeOrigin: true,
+      },
+      '/ws': { target: process.env.TOWN_PROXY ?? 'http://127.0.0.1:18700', ws: true },
+    },
   },
 })

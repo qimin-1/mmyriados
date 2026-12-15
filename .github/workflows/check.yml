@@ -54,6 +54,9 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
+      - name: Install web console
+        run: npm --prefix apps/town-web-v72 ci
+
       - name: Typecheck
         run: pnpm typecheck
 

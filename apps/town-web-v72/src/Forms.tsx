@@ -1,7 +1,7 @@
 import { ExtraFields } from './Workflow'
 import { useState, useEffect, useRef } from 'react'
 import { ArrowRight, Check, X, UploadCloud, ShieldAlert, ChevronLeft } from 'lucide-react'
-import { demo, legacy, pretty, Row, safe, titles, uid } from './domain'
+import { demo, pretty, Row, safe, titles, uid } from './domain'
 import { town, useTown } from './store'
 import {
   schema,
@@ -56,13 +56,6 @@ export function Login() {
       }}
     >
       <h2>{health.setup ? '认领城镇' : '登录城镇'}</h2>
-      <p>使用此服务器的主人账号。登录凭据由服务端管理。</p>
-      {health.setup && !legacy && (
-        <label>
-          认领凭据
-          <input name="claimToken" required type="password" />
-        </label>
-      )}
       <label>
         用户名
         <input required name="username" autoComplete="username" />

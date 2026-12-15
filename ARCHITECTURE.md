@@ -5,7 +5,7 @@
 ```text
 +-------------------------------------------------------------------------+
 | 表现层 (Clients)                                                        |
-|  - apps/town-web: 纯 3D 全息城镇（唯一共享 WebGL 上下文 + 2D 弹窗奇观）    |
+|  - apps/town-web-v72: 星湾 3D 城镇（唯一共享 WebGL 上下文 + DOM 面板）       |
 |  - apps/mobile-pixel-app: Android Kotlin 2D 像素伴侣（M6，独立 Gradle）   |
 |  - apps/edge-agents/node-daemon: 端侧反向加密 WS 守护进程（M6）           |
 +-----------------------------------+-------------------------------------+
@@ -51,7 +51,7 @@ shared-types
   └── municipal-zones     (depends on: shared-types, kernel-core, memory-engine, model-router,
                            nexus-graph, vault-security, zone-gateway, zone-runtime)
         └── apps/town-server (mounts all packages/*)
-        └── apps/town-web    (depends on: shared-types; communicates via /api/* and /ws/town)
+        └── apps/town-web-v72 (V7.2 console at /; talks to /api/v1/** and /ws/town)
 ```
 
 ## 3. 核心架构铁律（由 `tests/architecture-rails.test.ts` 自动化守门）
@@ -69,7 +69,7 @@ shared-types
 
 1. 在 `packages/municipal-zones/src/zones/<zone-name>/index.ts` 新建独立切片，导出满足 `MunicipalZonePlugin` 接口的对象（含 `zoneId`、`displayName`、`gridX`、`gridZ`、`manifest`、`uiSchema`、`tools`）。
 2. 在 `packages/municipal-zones/src/registry.ts` 中注册该插件实例，并通过 `validateZonePackage` 静态校验。
-3. 前端 `apps/town-web` 无需修改核心代码即可由 `<DynamicZoneBridge />` 自动按 `uiSchema` 渲染对应组件。
+3. 前端 `apps/town-web-v72` 按资源族读取新区域投影，无需修改核心代码。
 
 ### 新增 Fastify REST 路由切片
 

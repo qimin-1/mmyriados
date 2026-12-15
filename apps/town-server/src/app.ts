@@ -149,45 +149,22 @@ export async function buildTownApp(
 
   // Resolved from the working directory so a clone anywhere serves its own build;
   // `TOWN_WEB_DIST` covers a deployment that stages the bundle elsewhere.
+  //
+  // One frontend only: the 星湾 V7.2 console is the root app. It was previously
+  // mounted at `/town/` beside the older console; the older console was removed
+  // on 2026-12-15, so `/` serves this bundle and old `/town/*` bookmarks redirect
+  // here. `wildcard` stays on (the default) because a rebuild writes a new hashed
+  // asset name and `wildcard:false` builds the route table at startup — a fresh
+  // bundle was then 404 on its own asset until the process restarted.
   const staticDir = path.resolve(
-    options.staticDistDir ?? process.env['TOWN_WEB_DIST'] ?? 'apps/town-web/dist',
+    options.staticDistDir ?? process.env['TOWN_WEB_DIST'] ?? 'apps/town-web-v72/dist',
   );
   if (options.serveStatic !== false && fs.existsSync(staticDir)) {
     await app.register(fastifyStatic, {
       root: staticDir,
-      wildcard: false,
     });
-  }
-
-  /*
-   * The 星湾 (v7.2) UI, mounted beside the existing bundle.
-   *
-   * The root stays the existing app: it holds the secure login page, and it remains
-   * the rollback entry if the new UI has to be taken out. The new UI is served under
-   * `/town/` — a prefix rather than a second document root, so the two bundles never
-   * fight over `/assets/*`. Its own asset URLs are relative (`base: './'`), which is
-   * what makes one build work under any prefix.
-   *
-   * `decorateReply: false`: the root registration above already provided
-   * `reply.sendFile`, and Fastify refuses to decorate twice.
-   */
-  const townUiDist = path.resolve(
-    process.env['TOWN_WEB_TOWN_DIST'] ?? 'apps/town-web-v72/dist',
-  );
-  if (options.serveStatic !== false && fs.existsSync(townUiDist)) {
-    await app.register(fastifyStatic, {
-      root: townUiDist,
-      prefix: '/town/',
-      /*
-       * wildcard stays on for this bundle: a rebuild writes a new hashed asset name,
-       * and wildcard:false builds the route table at startup — the fresh bundle was
-       * then served by an index.html that referenced a file the route table never had
-       * (measured: new build -> 404 on its own asset until restart).
-       */
-      decorateReply: false,
-    });
-    // `/town` without the slash would otherwise fall through to a 404.
-    app.get('/town', async (_request, reply) => reply.redirect('/town/'));
+    app.get('/town', async (_request, reply) => reply.redirect('/'));
+    app.get('/town/*', async (_request, reply) => reply.redirect('/'));
   }
 
   registerAuthHook(app, ctx);
