@@ -162,6 +162,14 @@ export async function buildTownApp(
   if (options.serveStatic !== false && fs.existsSync(staticDir)) {
     await app.register(fastifyStatic, {
       root: staticDir,
+      // The PWA manifest and service worker must revalidate on every load so a
+      // rebuilt app (new hashed asset names, new SW version) is picked up.
+      setHeaders(res, filePath) {
+        const base = path.basename(filePath);
+        if (base === 'sw.js' || base === 'manifest.webmanifest') {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
     });
     app.get('/town', async (_request, reply) => reply.redirect('/'));
     app.get('/town/*', async (_request, reply) => reply.redirect('/'));

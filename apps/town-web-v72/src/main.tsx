@@ -579,3 +579,12 @@ function App() {
   )
 }
 createRoot(document.getElementById('root')!).render(<App />)
+
+// PWA: the worker is served from /sw.js (scope /) by town-server. Skipped in
+// dev and over file:// (the offline preview), where service workers are either
+// unwanted or unavailable.
+if ('serviceWorker' in navigator && import.meta.env.PROD && location.protocol.startsWith('http')) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => undefined)
+  })
+}
