@@ -11,6 +11,7 @@
  * live after the next restart. That is reported in the response rather than
  * hidden, and the test route says so explicitly when no channel is loaded yet.
  */
+import { Readable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import type { ApprovalCardInput } from '@ai-town/zone-gateway';
 import { z } from 'zod';
@@ -31,6 +32,12 @@ const ChannelEntrySchema = z.object({
   kind: ChannelKindSchema,
   secretAlias: z.string().trim().min(1).max(96),
   options: z.record(z.string()).optional(),
+  // Telegram intake reads these top-level fields; zod used to strip them when the
+  // console saved the channel, so a disabled or webhook-mode bot turned back into
+  // an always-on poller on the next boot.
+  enabled: z.boolean().optional(),
+  callbackUrl: z.string().trim().max(512).optional(),
+  mode: z.enum(['POLLING', 'WEBHOOK']).optional(),
 });
 
 const SaveChannelsSchema = z.object({
@@ -47,12 +54,22 @@ const TestSchema = z.object({
 });
 
 export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): void {
+  /** Exact request bytes for signed callbacks; Fastify's parsed JSON loses spacing. */
+  const rawCallbackBodies = new WeakMap<object, string>();
+
   /** Reads the current channel list without ever returning a secret value. */
   app.get('/api/im/channels', async () => {
     const configured = await ctx.configStore.getValue('im.channels').catch(() => []);
     const channels = Array.isArray(configured)
       ? configured.map((entry) => {
-          const cfg = entry as { kind?: string; secretAlias?: string; options?: Record<string, string> };
+          const cfg = entry as {
+            kind?: string;
+            secretAlias?: string;
+            options?: Record<string, string>;
+            enabled?: boolean;
+            callbackUrl?: string;
+            mode?: string;
+          };
           const alias = String(cfg.secretAlias ?? '');
           return {
             kind: String(cfg.kind ?? ''),
@@ -60,6 +77,9 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
             // Whether the vault can actually resolve this alias right now.
             secretResolved: alias ? ctx.vaultCipher.hasSecret(alias) : false,
             options: cfg.options ?? {},
+            ...(cfg.enabled !== undefined ? { enabled: cfg.enabled } : {}),
+            ...(cfg.callbackUrl !== undefined ? { callbackUrl: cfg.callbackUrl } : {}),
+            ...(cfg.mode !== undefined ? { mode: cfg.mode } : {}),
           };
         })
       : [];
@@ -139,16 +159,41 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
    * trusted if that channel is configured — an unconfigured provider cannot be
    * forged into an approval.
    */
-  app.post('/api/im/callback/:provider', async (request, reply) => {
+  app.post(
+    '/api/im/callback/:provider',
+    {
+      /*
+       * Keep the exact bytes the provider signed.
+       *
+       * Fastify parses the JSON body and the route used to re-serialize it with
+       * JSON.stringify before checking the HMAC. A provider whose body contained
+       * any whitespace or escaping difference therefore failed verification even
+       * though its signature over the raw bytes was correct. Re-streaming the
+       * captured bytes lets the default JSON parser still produce request.body.
+       */
+      preParsing: async (request, _reply, payload) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of payload) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+        }
+        const buffer = Buffer.concat(chunks);
+        rawCallbackBodies.set(request, buffer.toString('utf8'));
+        return Readable.from(buffer);
+      },
+    },
+    async (request, reply) => {
     const { provider } = request.params as { provider: string };
     const known = ['FEISHU', 'WECOM', 'DINGTALK', 'TELEGRAM'] as const;
     const typed = known.find((row) => row === provider.toUpperCase());
     if (!typed) {
+      rawCallbackBodies.delete(request);
       return reply.code(404).send({ error: 'UNKNOWN_PROVIDER', provider });
     }
 
     const rawBody =
-      typeof request.body === 'string' ? request.body : JSON.stringify(request.body ?? {});
+      rawCallbackBodies.get(request) ??
+      (typeof request.body === 'string' ? request.body : JSON.stringify(request.body ?? {}));
+    rawCallbackBodies.delete(request);
     const channels = await ctx.configStore
       .getValue('im.channels')
       .then((value) => (Array.isArray(value) ? value : []))
@@ -236,7 +281,8 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
     return result.ok
       ? { ok: true, handled: intent.kind, effects: result.effects }
       : { ok: false, handled: intent.kind, reason: result.reason };
-  });
+    },
+  );
 
   app.post('/api/im/test', async (request, reply) => {
     const parsed = TestSchema.safeParse(request.body ?? {});
@@ -264,14 +310,27 @@ export function registerImRoutes(app: FastifyInstance, ctx: TownServerContext): 
       });
     }
 
-    const result = await ctx.imNotifier.sendApprovalCard({
+    const card = {
       approvalId: '00000000-0000-4000-8000-000000000000',
       riskCategory: 'PROD_CONFIG',
       actionSummary: 'IM 渠道连通性自检',
       taskId: null,
       zoneId: 'zone.citadel',
       createdAt: new Date().toISOString(),
-    } satisfies ApprovalCardInput);
+    } satisfies ApprovalCardInput;
+    let result;
+    if (wanted) {
+      // Scope the fan-out to the requested kind, then restore the live channel set.
+      const liveChannels = await ctx.buildImChannels().catch(() => []);
+      ctx.imNotifier.reload({ channels: liveChannels.filter((c) => c.kind === wanted) });
+      try {
+        result = await ctx.imNotifier.sendApprovalCard(card);
+      } finally {
+        ctx.imNotifier.reload({ channels: liveChannels });
+      }
+    } else {
+      result = await ctx.imNotifier.sendApprovalCard(card);
+    }
 
     // A send that reaches no channel means the notifier was built before the
     // config was saved; that is the most common real cause, so name it.

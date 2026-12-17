@@ -26,6 +26,7 @@ function fakePool(approval: Record<string, unknown>, recorded: Recorded[]) {
       if (sql.includes('UPDATE approval_requests')) {
         return { rows: approval['status'] === 'PENDING' || approval['status'] === undefined ? [approval] : [] };
       }
+      if (sql.includes('UPDATE decision_items')) return { rows: [{ decision_id: 'decision-1' }] };
       return { rows: [] };
     }),
   } as never;
@@ -158,5 +159,25 @@ describe('P0-3 approving a parked zone build', () => {
     expect(result.ok).toBe(false);
     expect(result.reason).toContain('already decided');
     expect(publishStagedZone).not.toHaveBeenCalled();
+  });
+
+  it('closes the linked decision item once the approval is decided', async () => {
+    const recorded: Recorded[] = [];
+    const result = await decideApprovalTx({
+      pool: fakePool(
+        { approval_id: 'a-dec', task_id: null, status: 'PENDING', frozen_call_args: {} },
+        recorded,
+      ),
+      approvalId: 'a-dec',
+      decision: 'REJECTED',
+      decidedBy: 'OWNER',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.effects.decisionClosed).toBe('decision-1');
+    const closed = recorded.find((r) => r.sql.includes('UPDATE decision_items'));
+    expect(closed).toBeDefined();
+    expect(closed!.sql).toContain("status = 'CLOSED'");
+    expect(closed!.sql).toContain("status = 'APPROVAL_PENDING'");
   });
 });

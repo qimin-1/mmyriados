@@ -1,0 +1,41 @@
+{
+  "schema": "1.0",
+  "zoneId": "ext.line-count",
+  "building": {
+    "kit": "workshop",
+    "palette": "jade",
+    "footprint": [
+      1,
+      1
+    ],
+    "icon": "document"
+  },
+  "widgets": [
+    {
+      "id": "slots",
+      "type": "slot_and_timer_bar",
+      "bind": "runtime.slots"
+    },
+    {
+      "id": "amount",
+      "type": "kpi_stat_cards",
+      "bind": "lastVerified.lines",
+      "label": "已核实行数",
+      "empty": "尚无已验收结果"
+    },
+    {
+      "id": "run",
+      "type": "quick_action_buttons",
+      "action": "request_task",
+      "toolRef": "count_lines",
+      "label": "选择文本并新建工单"
+    }
+  ],
+  "mobile": {
+    "order": [
+      "slots",
+      "run",
+      "amount"
+    ]
+  }
+}

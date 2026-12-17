@@ -557,18 +557,23 @@ header button:hover:not(:disabled) {
 .still * {
   animation: none !important;
 }
-.primary {
+button.primary,
+.panel button.primary,
+form button.primary {
   border-radius: 12px;
   padding: 0 15px;
   height: 42px;
-  color: white;
+  color: #ffffff !important;
   font-weight: 600;
   white-space: nowrap;
-  background: linear-gradient(120deg, #038887, #007284);
+  background: #038887 !important;
 }
-.primary:hover:not(:disabled) {
-  background: #00656c;
-  color: white;
+button.primary:hover:not(:disabled),
+.panel button.primary:hover:not(:disabled),
+form button.primary:hover:not(:disabled) {
+  background-color: #00656c !important;
+  background: #00656c !important;
+  color: #ffffff !important;
 }
 .toast {
   position: absolute;
@@ -877,9 +882,11 @@ header button:hover:not(:disabled) {
   .panel.glass {
     top: auto;
     bottom: 8px;
-    max-height: calc(100dvh - 124px);
-    width: calc(100vw - 16px);
+    left: 8px;
     right: 8px;
+    width: auto;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 124px);
   }
   .panel.glass:before {
     content: '';

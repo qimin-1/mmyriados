@@ -22,6 +22,7 @@ import { prepareDepotMountPoint } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
 
 import { readTownContext } from './tool-repo-context.js';
+import { executeV72KernelTool, isV72KernelTool } from './dispatcher-v72-tools.js';
 import { isMunicipalTool, executeMunicipalTool } from './municipal-tool-executor.js';
 import type { MunicipalDeps } from './municipal-tool-types.js';
 import { requireLiveAssignee } from './assignee-guard.js';
@@ -36,7 +37,6 @@ import {
 import {
   findSkill,
   insertAgentMessage,
-  stageCoreMemoryOp,
   touchSkillBorrow,
   recordBorrowedSkill,
 } from './tool-repo-memory.js';
@@ -46,6 +46,11 @@ import {
 } from './tool-repo-tasks.js';
 import { suspendTaskForHuman } from './tool-repo-quota.js';
 import { inspectProbeTool } from './dispatcher-inspect-tools.js';
+import {
+  coreMemoryAppendTool,
+  coreMemoryReplaceTool,
+  inspectDepotArtifactTool,
+} from './dispatcher-agent-tools.js';
 import { runZoneHttpTool } from './dispatcher-zone-http.js';
 import { grantReserveQuotaTool, registerAsyncJobTool } from './dispatcher-quota-tools.js';
 import { connectZoneTool, disconnectZoneTool, readLogSliceTool } from './zone-hop-tools.js';
@@ -343,10 +348,25 @@ export class AgentToolDispatcher {
     switch (toolName) {
       case 'peek_town_context':
         return this.peekTownContext();
-      case 'read_log_slice':
+      case 'read_log_slice': {
+        // The same universal tool also answers Depot artifact questions: it is the
+        // read-only surface every role already has, so agents do not need a new RBAC
+        // grant just to check a file's hash and dimensions.
+        const artifactRef = String(
+          args['artifactUri'] ??
+            args['depotUri'] ??
+            args['sha256'] ??
+            args['linkId'] ??
+            args['uri'] ??
+            '',
+        ).trim();
+        if (artifactRef.length > 0 && args['callId'] === undefined) {
+          return inspectDepotArtifactTool(this.deps, artifactRef);
+        }
         // Paging over an overflowed output was declared universal but never routed:
         // every "read more" answered "unknown tool".
         return readLogSliceTool({ pool: this.deps.pool, gateway: this.deps.gateway, scrubber: this.deps.scrubber }, args);
+      }
       case 'connect_zone':
         return connectZoneTool({ pool: this.deps.pool, gateway: this.deps.gateway, scrubber: this.deps.scrubber }, args, agent);
       case 'disconnect_zone':
@@ -354,9 +374,9 @@ export class AgentToolDispatcher {
       case 'send_agent_message':
         return this.sendAgentMessage(args, agent);
       case 'core_memory_append':
-        return this.coreMemoryAppend(args, agent);
+        return coreMemoryAppendTool(this.deps, args, agent);
       case 'core_memory_replace':
-        return this.coreMemoryReplace(args, agent);
+        return coreMemoryReplaceTool(this.deps, args, agent);
       case 'borrow_skill':
         return this.borrowSkill(args, agent);
       case 'save_depot_artifact':
@@ -364,24 +384,27 @@ export class AgentToolDispatcher {
       case 'dispatch_task':
         return this.dispatchTask(args, agent);
       case 'create_agent_schedule':
-        return this.createSchedule(args, agent);
+        return createAgentSchedule(this.selfServiceDeps(), args, agent);
       case 'cancel_agent_schedule':
-        return this.cancelSchedule(args);
+        return cancelAgentSchedule(this.selfServiceDeps(), args);
       case 'list_my_schedules':
-        return this.listSchedules(agent);
+        return listAgentSchedules(this.selfServiceDeps(), agent);
       case 'browse_archive_tree':
-        return this.browseArchive(args);
+        return browseArchiveTree(this.selfServiceDeps(), args);
       case 'grant_reserve_quota':
-        return this.grantReserveQuota(args, agent);
+        return grantReserveQuotaTool(this.deps, args, agent);
       case 'request_human_screen_assist':
         return this.requestHumanAssist(args, agent);
       case 'register_async_job':
-        return this.registerAsyncJob(args, agent);
+        return registerAsyncJobTool(this.deps, args, agent);
       case 'inspect_state_probe':
       case 'inspect_terminal_tail':
       case 'inspect_workspace_diff':
         return this.inspectProbe(toolName, args, agent);
       default:
+        if (isV72KernelTool(toolName)) {
+          return executeV72KernelTool(this.deps.pool, this.deps.scrubber, toolName, args, agent);
+        }
         // Municipal zone tools are internal adapters: they have no CLI to spawn,
         // so they must be answered here rather than by the manifest fallback.
         if (isMunicipalTool(toolName) && this.deps.municipal) {
@@ -417,55 +440,6 @@ export class AgentToolDispatcher {
       isUrgent: args['urgent'] === true,
     });
     return { content: `message delivered to ${targetAgentId}`, orbType: 'TOOL_CALL', productive: true };
-  }
-
-  private async coreMemoryAppend(
-    args: Record<string, unknown>,
-    agent: { agentId: string; taskId: string },
-  ): Promise<ToolExecutionResult> {
-    const blockLabel = String(args['blockLabel'] ?? '');
-    const text = String(args['text'] ?? '');
-    if (!blockLabel || !text) {
-      return { content: 'ERROR: blockLabel and text are required', productive: false };
-    }
-
-    // Staged, not written: applying it here would rewrite slot 1 mid-step and
-    // discard the prefix cache for the rest of the task (spec §3.3 rule 2).
-    await stageCoreMemoryOp(this.deps.pool, agent.taskId, agent.taskId, {
-      op: 'APPEND',
-      blockLabel,
-      textToAppend: this.deps.scrubber.scrub(text),
-      stagedAt: new Date().toISOString(),
-    });
-    return {
-      content: `queued an append to core memory block "${blockLabel}"; it lands when this task settles`,
-      orbType: 'TOOL_CALL',
-      productive: true,
-    };
-  }
-
-  private async coreMemoryReplace(
-    args: Record<string, unknown>,
-    agent: { agentId: string; taskId: string },
-  ): Promise<ToolExecutionResult> {
-    const blockLabel = String(args['blockLabel'] ?? '');
-    const content = String(args['content'] ?? '');
-    if (!blockLabel || content === '') {
-      return { content: 'ERROR: blockLabel and content are required', productive: false };
-    }
-
-    // Same reason as the append above: deferred to the step-end flush.
-    await stageCoreMemoryOp(this.deps.pool, agent.taskId, agent.taskId, {
-      op: 'REPLACE',
-      blockLabel,
-      newText: this.deps.scrubber.scrub(content),
-      stagedAt: new Date().toISOString(),
-    });
-    return {
-      content: `queued a replace of core memory block "${blockLabel}"; it lands when this task settles`,
-      orbType: 'TOOL_CALL',
-      productive: true,
-    };
   }
 
   private async borrowSkill(
@@ -566,25 +540,6 @@ export class AgentToolDispatcher {
     return { content: `task created: ${taskId}`, orbType: 'TOOL_CALL', productive: true };
   }
 
-  private async createSchedule(
-    args: Record<string, unknown>,
-    agent: { agentId: string },
-  ): Promise<ToolExecutionResult> {
-    return createAgentSchedule(this.selfServiceDeps(), args, agent);
-  }
-
-  private async cancelSchedule(args: Record<string, unknown>): Promise<ToolExecutionResult> {
-    return cancelAgentSchedule(this.selfServiceDeps(), args);
-  }
-
-  private async listSchedules(agent: { agentId: string }): Promise<ToolExecutionResult> {
-    return listAgentSchedules(this.selfServiceDeps(), agent);
-  }
-
-  private async browseArchive(args: Record<string, unknown>): Promise<ToolExecutionResult> {
-    return browseArchiveTree(this.selfServiceDeps(), args);
-  }
-
   /** Shared deps for the self-service tools, read once per call. */
   private selfServiceDeps(): SelfServiceDeps {
     return {
@@ -594,19 +549,6 @@ export class AgentToolDispatcher {
     };
   }
 
-  private async grantReserveQuota(
-    args: Record<string, unknown>,
-    agent: { taskId: string },
-  ): Promise<ToolExecutionResult> {
-    return grantReserveQuotaTool(this.deps, args, agent);
-  }
-
-  private async registerAsyncJob(
-    args: Record<string, unknown>,
-    agent: { agentId: string; taskId: string },
-  ): Promise<ToolExecutionResult> {
-    return registerAsyncJobTool(this.deps, args, agent);
-  }
   private async requestHumanAssist(
     args: Record<string, unknown>,
     agent: { agentId: string; zoneId: string; taskId: string },

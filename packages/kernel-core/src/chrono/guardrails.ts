@@ -45,6 +45,7 @@ export interface CreateScheduleInput {
   readonly wakeReason: string;
   readonly maxRuns?: number | null;
   readonly perRunTokenBudget?: number;
+  readonly misfire?: string;
   readonly timeZone?: string;
   readonly now?: Date;
 }
@@ -64,11 +65,13 @@ export interface AgentScheduleRecord {
   readonly maxRuns: number | null;
   readonly runsCompleted: number;
   readonly perRunTokenBudget: number;
+  readonly misfire?: string;
   readonly pausedByZone: boolean;
   readonly enabled: boolean;
   readonly nextRunAt: Date;
   readonly lastRunAt: Date | null;
   readonly createdAt: Date;
+  readonly version?: number;
 }
 
 export interface BackoffState {

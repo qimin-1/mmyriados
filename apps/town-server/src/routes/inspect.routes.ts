@@ -95,11 +95,21 @@ export function registerInspectRoutes(app: FastifyInstance, ctx: TownServerConte
         ORDER BY occurred_at ASC LIMIT $${values.length}`,
       values,
     );
+    const worldReg = await ctx.pool.query<{ reg: string | null }>(`SELECT to_regclass('world_events')::text AS reg`);
+    let worldEvents: unknown[] = [];
+    if (worldReg.rows[0]?.reg) {
+      const we = await ctx.pool.query<Record<string, unknown>>(
+        `SELECT world_seq, stream_epoch, source_key, type, entity_ref, entity_rev, payload, occurred_at
+           FROM world_events ORDER BY world_seq ASC LIMIT 200`,
+      );
+      worldEvents = we.rows;
+    }
     return {
       events: res.rows,
+      worldEvents,
+      readOnly: true,
       capability: {
-        snapshots: false,
-        note: 'world snapshots (D75/D76) are not stored; this replay returns archive events only',
+        snapshots: Boolean(worldReg.rows[0]?.reg),
       },
     };
   });

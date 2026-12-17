@@ -16,6 +16,7 @@
 import { withTransaction } from '@ai-town/kernel-core';
 import {
   compilePlan,
+  conditionSatisfied,
   initialNodeStates,
   isRunFinished,
   nextReadyNodes,
@@ -27,6 +28,8 @@ import {
 } from '@ai-town/workflow';
 import type { Pool, PoolClient } from 'pg';
 import { CampaignError } from './campaign-service.js';
+import { evaluateDecision } from './workflow-decision-eval.js';
+import { executeSpecialWorkflowNode } from './workflow-node-executors.js';
 
 /** The one thing the runner needs from the event queue. */
 export interface DispatchPort {
@@ -83,7 +86,15 @@ export const EXECUTABLE_KINDS: ReadonlySet<string> = new Set([
   'FORK',
   'JOIN',
   'END',
+  'WAIT',
+  'APPROVAL',
+  'VERIFY',
+  'NOTIFY',
+  'COMPENSATE',
+  'SUBFLOW',
 ]);
+
+const CONTINUABLE_SPECIAL_KINDS: ReadonlySet<string> = new Set(['WAIT', 'APPROVAL', 'SUBFLOW']);
 
 export async function startRun(
   deps: { pool: Pool; dispatch: DispatchPort; publishVisual?: (type: string, payload: Record<string, unknown>) => void },
@@ -311,26 +322,52 @@ async function advanceRun(
      * A TASK node's real status lives on its task row. When the task finished, the
      * node row must say so too — deriving the state in memory only made the run report
      * SUCCEEDED while the node detail still read RUNNING.
+     *
+     * The task's checkpoint summary is its deliverable; without copying it onto the
+     * node, a run's outcomes list was just statuses and the owner had to dig through
+     * activation logs to find what the work actually produced.
      */
-    if (row.taskStatus && derived !== row.status) {
-      await setNodeState(client, input.runId, nodeId, derived, { endedAt: input.now });
+    if (row.taskStatus) {
+      const terminal = derived === 'SUCCEEDED' || derived === 'FAILED' || derived === 'SKIPPED';
+      const summary = (row.taskSummary ?? '').trim();
+      const hasResult = typeof row.outputRef?.['summary'] === 'string';
+      const artifacts = Array.isArray(row.taskArtifacts) ? row.taskArtifacts : [];
+      const evidence = Array.isArray(row.taskEvidence) ? row.taskEvidence : [];
+      if (
+        derived !== row.status ||
+        (terminal && !hasResult && (summary.length > 0 || artifacts.length > 0 || evidence.length > 0))
+      ) {
+        const resultRef = terminal
+          ? {
+              ...(row.outputRef ?? {}),
+              ...(summary.length > 0 ? { summary: summary.slice(0, 2000) } : {}),
+              ...(artifacts.length > 0 ? { artifacts } : {}),
+              ...(evidence.length > 0 ? { evidence } : {}),
+            }
+          : null;
+        await setNodeState(client, input.runId, nodeId, derived, {
+          ...(resultRef ? { outputRef: resultRef } : {}),
+          endedAt: input.now,
+        });
+      }
     }
   }
   let createdTasks = 0;
   const stalled: string[] = [];
   const chosenByNode = new Map<string, string[]>();
+  for (const [nid, row] of nodes) {
+    const ch = row.outputRef?.['chosen'];
+    if (typeof ch === 'string' && ch.length > 0) chosenByNode.set(nid, [ch]);
+  }
 
   for (let guard = 0; guard <= input.plan.nodes.size + 1; guard += 1) {
     let changed = false;
-    /*
-     * READY nodes are candidates too, not just PENDING ones with a satisfied edge.
-     *
-     * The entry node has no incoming edge by definition, so `nextReadyNodes` never
-     * returns it — it starts life READY. Selecting only from `nextReadyNodes` left the
-     * entry unexecuted and every run stuck at its first node.
-     */
     const candidates = new Set<string>(nextReadyNodes(input.plan, states, chosenByNode));
-    for (const [id, status] of states) if (status === 'READY') candidates.add(id);
+    for (const [id, status] of states) {
+      if (status === 'READY') candidates.add(id);
+      const kind = input.plan.nodes.get(id)?.kind ?? '';
+      if (status === 'RUNNING' && CONTINUABLE_SPECIAL_KINDS.has(kind)) candidates.add(id);
+    }
     const ready = [...candidates].sort((a, b) => a.localeCompare(b));
     for (const nodeId of ready) {
       const node = input.plan.nodes.get(nodeId)!;
@@ -380,16 +417,34 @@ async function advanceRun(
         changed = true;
         continue;
       }
-      // WAIT / APPROVAL / VERIFY / NOTIFY / COMPENSATE / SUBFLOW: stop here, honestly.
       if (EXECUTABLE_KINDS.has(node.kind)) {
-        // Unreachable by construction; if a new kind is added to the set without a
-        // branch above, fail the node loudly instead of leaving it READY forever.
-        states.set(nodeId, 'FAILED');
-        await setNodeState(client, input.runId, nodeId, 'FAILED', {
-          outputRef: { error: 'NODE_KIND_NOT_IMPLEMENTED', kind: node.kind },
-          endedAt: input.now,
+        const res = await executeSpecialWorkflowNode(client, node, {
+          runId: input.runId,
+          campaignId: input.campaignId,
+          campaignTitle: input.campaignTitle,
+          ownerAgentId: input.ownerAgentId,
+          periodKey: input.periodKey,
+          plan: input.plan,
+          states,
+          now: input.now,
+          existingOutput: nodes.get(nodeId)?.outputRef ?? null,
+          createSubflowTask: async (c, childNode, scopedId) => {
+            const tid = await createNodeTask(c, deps, input, childNode, null);
+            return tid ?? scopedId;
+          },
         });
-        changed = true;
+        const prevStatus = states.get(nodeId);
+        states.set(nodeId, res.status);
+        const outPayload = res.chosenCondition
+          ? { ...res.outputRef, chosen: res.chosenCondition }
+          : res.outputRef;
+        if (res.chosenCondition) chosenByNode.set(nodeId, [res.chosenCondition]);
+        await setNodeState(client, input.runId, nodeId, res.status, {
+          outputRef: outPayload,
+          ...(prevStatus !== 'RUNNING' && res.status === 'RUNNING' ? { startedAt: input.now } : {}),
+          ...(res.status !== 'RUNNING' ? { endedAt: input.now } : {}),
+        });
+        if (res.status !== 'RUNNING') changed = true;
         continue;
       }
       if (!stalled.includes(nodeId)) stalled.push(nodeId);
@@ -413,7 +468,7 @@ async function advanceRun(
           return sourceStatus === 'SUCCEEDED' || sourceStatus === 'FAILED' || sourceStatus === 'SKIPPED';
         });
         const anySatisfied = incoming.some((edge) =>
-          conditionSatisfiedSafe(edge.condition, states.get(edge.from)),
+          conditionSatisfied(edge.condition, states.get(edge.from) ?? 'PENDING', chosenByNode.get(edge.from)),
         );
         if (sourcesTerminal && !anySatisfied) {
           states.set(nodeId, 'SKIPPED');
@@ -431,22 +486,61 @@ async function advanceRun(
 async function loadNodeRows(
   client: PoolClient,
   runId: string,
-): Promise<Map<string, { status: string; taskId: string | null; taskStatus: string | null }>> {
+): Promise<
+  Map<
+    string,
+    {
+      status: string;
+      taskId: string | null;
+      taskStatus: string | null;
+      outputRef: Record<string, unknown> | null;
+      taskSummary: string | null;
+      taskArtifacts: unknown[] | null;
+      taskEvidence: unknown[] | null;
+    }
+  >
+> {
   const res = await client.query<{
     node_id: string;
     status: string;
     task_id: string | null;
     task_status: string | null;
+    output_ref: Record<string, unknown> | null;
+    task_summary: string | null;
+    task_artifacts: unknown[] | null;
+    task_evidence: unknown[] | null;
   }>(
-    `SELECT n.node_id, n.status, n.task_id, t.status AS task_status
+    `SELECT n.node_id, n.status, n.task_id, t.status AS task_status, n.output_ref,
+            cp.compacted_summary AS task_summary, t.output_artifacts AS task_artifacts,
+            t.inspection_evidence AS task_evidence
        FROM workflow_nodes n
        LEFT JOIN tasks t ON t.task_id = n.task_id
+       LEFT JOIN task_checkpoints cp ON cp.task_id = n.task_id
       WHERE n.run_id = $1`,
     [runId],
   );
-  const map = new Map<string, { status: string; taskId: string | null; taskStatus: string | null }>();
+  const map = new Map<
+    string,
+    {
+      status: string;
+      taskId: string | null;
+      taskStatus: string | null;
+      outputRef: Record<string, unknown> | null;
+      taskSummary: string | null;
+      taskArtifacts: unknown[] | null;
+      taskEvidence: unknown[] | null;
+    }
+  >();
   for (const row of res.rows) {
-    map.set(row.node_id, { status: row.status, taskId: row.task_id, taskStatus: row.task_status });
+    map.set(row.node_id, {
+      status: row.status,
+      taskId: row.task_id,
+      taskStatus: row.task_status,
+      outputRef: row.output_ref,
+      taskSummary: row.task_summary,
+      taskArtifacts: row.task_artifacts,
+      taskEvidence: row.task_evidence,
+    });
   }
   return map;
 }
@@ -547,70 +641,7 @@ async function setNodeState(
   );
 }
 
-interface DecisionContext {
-  readonly nodes: ReadonlyMap<string, NodeStatus>;
-  readonly campaign: { dailyTokenBudget: number | null };
-  readonly run: { periodKey: string | null };
-}
-
-/** Typed comparison only (§04.3). An unresolvable value takes the default exit, with a reason. */
-export function evaluateDecision(
-  node: PlanNode,
-  context: DecisionContext,
-  plan: CompiledPlan,
-): { condition: string; value: unknown; reason?: string } {
-  const outgoing = plan.outgoing.get(node.id) ?? [];
-  if (!node.expr) return { condition: defaultCondition(outgoing), value: null, reason: 'no expression' };
-  const resolved = resolvePath(node.expr.left, context);
-  if (!resolved.found) {
-    return { condition: defaultCondition(outgoing), value: null, reason: `unresolved ${node.expr.left}` };
-  }
-  const passed = compare(node.expr.op, resolved.value, node.expr.right);
-  const wanted = passed ? 'true' : 'false';
-  const condition = outgoing.some((edge) => edge.condition === wanted)
-    ? wanted
-    : defaultCondition(outgoing);
-  return { condition, value: passed };
-}
-
-function defaultCondition(outgoing: readonly { condition: string }[]): string {
-  if (outgoing.some((edge) => edge.condition === 'default')) return 'default';
-  if (outgoing.some((edge) => edge.condition === 'else')) return 'else';
-  return outgoing[0]?.condition ?? 'default';
-}
-
-function resolvePath(path: string, context: DecisionContext): { found: boolean; value: unknown } {
-  const segments = path.split('.');
-  let current: unknown = context;
-  for (const segment of segments) {
-    if (typeof current !== 'object' || current === null) return { found: false, value: undefined };
-    const record = current as Record<string, unknown>;
-    if (!(segment in record)) return { found: false, value: undefined };
-    current = record[segment];
-  }
-  return { found: true, value: current };
-}
-
-function compare(op: string, left: unknown, right: unknown): boolean {
-  switch (op) {
-    case 'eq':
-      return left === right;
-    case 'neq':
-      return left !== right;
-    case 'gt':
-      return typeof left === 'number' && typeof right === 'number' && left > right;
-    case 'gte':
-      return typeof left === 'number' && typeof right === 'number' && left >= right;
-    case 'lt':
-      return typeof left === 'number' && typeof right === 'number' && left < right;
-    case 'lte':
-      return typeof left === 'number' && typeof right === 'number' && left <= right;
-    case 'in':
-      return Array.isArray(right) && right.includes(left);
-    default:
-      return false;
-  }
-}
+export { evaluateDecision } from './workflow-decision-eval.js';
 
 function joinReady(node: PlanNode, plan: CompiledPlan, states: ReadonlyMap<string, NodeStatus>): boolean {
   const incoming = plan.incoming.get(node.id) ?? [];
@@ -626,7 +657,7 @@ function joinOutcome(
   states: ReadonlyMap<string, NodeStatus>,
 ): NodeStatus {
   const incoming = plan.incoming.get(node.id) ?? [];
-  const satisfied = incoming.filter((edge) => conditionSatisfiedSafe(edge.condition, states.get(edge.from)));
+  const satisfied = incoming.filter((edge) => conditionSatisfied(edge.condition, states.get(edge.from) ?? 'PENDING'));
   switch (node.mode) {
     case 'ANY':
       return satisfied.length > 0 ? 'SUCCEEDED' : 'FAILED';
@@ -636,13 +667,6 @@ function joinOutcome(
     default:
       return satisfied.length === incoming.length ? 'SUCCEEDED' : 'FAILED';
   }
-}
-
-function conditionSatisfiedSafe(condition: string, status: NodeStatus | undefined): boolean {
-  if (status === 'SUCCEEDED') {
-    return condition === 'ok' || condition === 'ready' || condition === 'success' || condition === 'default' || condition === 'else';
-  }
-  return false;
 }
 
 export function parseDurationMs(value: string): number {

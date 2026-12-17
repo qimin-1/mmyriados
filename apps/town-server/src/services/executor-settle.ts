@@ -1,3 +1,4 @@
+import { recordTaskSettlementV72 } from './v72-engine-hooks.js';
 /**
  * Settlement for one task: checkpoint, activation log, memory extraction,
  * and routing to a reviewer.
@@ -330,5 +331,21 @@ export async function settleTaskStep(input: SettleInput): Promise<void> {
   }
 
   await completeTask(input.pool, input.taskId);
+  await recordTaskSettlementV72(input.pool, { taskId: input.taskId, verdict: 'PASS', reviewerId: input.agentId, summary: 'self-closed task' });
+  /*
+   * A concierge errand delegated to an agent closes when that task completes.
+   * Without this sync the item stayed DELEGATED with a finished linked task,
+   * and the owner's list never learned the errand was done.
+   */
+  await input.pool
+    .query(
+      `UPDATE life_concierge_items
+          SET status = 'DONE',
+              version = COALESCE(version, 1) + 1,
+              updated_at = NOW()
+        WHERE linked_task_id = $1 AND status = 'DELEGATED'`,
+      [input.taskId],
+    )
+    .catch(() => undefined);
   await releaseAgent(input.pool, input.agentId);
 }

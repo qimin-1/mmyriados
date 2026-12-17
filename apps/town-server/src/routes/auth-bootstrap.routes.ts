@@ -4,11 +4,13 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { createSessionToken, hashPassword, hashToken, verifyPassword } from '@ai-town/vault-security';
 import type { FastifyInstance } from 'fastify';
+import { validateConfigPatch } from '@ai-town/shared-types';
 import { z } from 'zod';
 import { withTransaction } from '@ai-town/kernel-core';
 import { SESSION_COOKIE_NAME, WS_TICKET_PREFIX } from '../auth-hook.js';
 import type { TownServerContext } from '../context.js';
 import { readEmergencyStop, writeEmergencyStop } from '../services/emergency-stop.js';
+import { recordRevisionHistory } from '../services/governance-service.js';
 import { SESSION_TTL_DAYS, sessionCookieSecure } from '../services/cookie-policy.js';
 import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
 
@@ -41,9 +43,13 @@ const PatchConfigBodySchema = z.union([
   z.object({
     key: z.string().min(1),
     value: z.unknown(),
+    expectedVersion: z.number().int().positive().optional(),
+    reason: z.string().max(512).optional(),
   }),
   z.object({
     updates: z.record(z.string(), z.unknown()),
+    expectedVersion: z.number().int().positive().optional(),
+    reason: z.string().max(512).optional(),
   }),
 ]);
 
@@ -399,21 +405,39 @@ export function registerAuthBootstrapRoutes(
     }
 
     const updatedBy = request.townUser?.username ?? 'OWNER';
+    const ifMatchRaw = request.headers['if-match'];
+    const ifMatchVer =
+      typeof ifMatchRaw === 'string' ? Number(ifMatchRaw.replace(/"/g, '').trim()) : undefined;
+    const expectedVersion = parsed.data.expectedVersion ?? (Number.isInteger(ifMatchVer) ? ifMatchVer : undefined);
+
     let snapshot = await ctx.configStore.getSnapshot();
+    if (expectedVersion !== undefined && expectedVersion !== snapshot.version) {
+      return reply.code(409).send({
+        error: 'VERSION_CONFLICT',
+        message: 'config version changed; refresh and retry',
+        currentVersion: snapshot.version,
+      });
+    }
+    const diff = 'key' in parsed.data ? { [parsed.data.key]: parsed.data.value } : parsed.data.updates;
+    const validation = validateConfigPatch(snapshot.values, diff, 'OWNER_LOCAL');
+    if (!validation.valid) {
+      return reply.code(400).send({ error: 'INVALID_CONFIG', message: 'config invariant violation', fieldErrors: validation.fieldErrors });
+    }
     if ('key' in parsed.data) {
       snapshot = await ctx.configStore.patchConfig(parsed.data.key, parsed.data.value, updatedBy);
     } else {
-      /*
-       * The whole batch commits or none of it does.
-       *
-       * Each `patchConfig` is its own transaction, so a two-key batch could apply the
-       * first and fail on the second — a half-state that no `config_version` describes
-       * and no reader can detect. `patchConfigBatch` writes every key in one
-       * transaction and bumps the version once.
-       */
       snapshot = await ctx.configStore.patchConfigBatch(parsed.data.updates, updatedBy);
     }
+    await recordRevisionHistory(ctx.pool, {
+      objectRef: 'system.config',
+      rev: snapshot.version,
+      diff,
+      snapshot: snapshot.values,
+      actorRef: updatedBy,
+      reason: parsed.data.reason ?? 'config_patch',
+    }).catch(() => undefined);
 
+    ctx.runtimeConfig?.invalidate();
     ctx.wsHub.publishVisual('CONFIG_UPDATED', { version: snapshot.version });
     return snapshot;
   });
@@ -430,12 +454,9 @@ export function registerAuthBootstrapRoutes(
     const state = await writeEmergencyStop(ctx.pool, true, by);
     ctx.emergencyStopped = true;
     await ctx.supervisor.shutdownAll();
-    ctx.wsHub.publishAlert('EMERGENCY_STOP', {
-      emergencyStopped: true,
-      epoch: state.epoch,
-      by: state.by,
-      ts: state.at,
-    });
+    const stopPayload = { emergencyStopped: true, epoch: state.epoch, by: state.by, ts: state.at };
+    ctx.wsHub.publishAlert('EMERGENCY_STOP', stopPayload);
+    ctx.wsHub.publishAlert('TOWN_STOPPED', stopPayload);
     return { ok: true, emergencyStopped: true, epoch: state.epoch };
   });
 

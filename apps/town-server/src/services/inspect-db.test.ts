@@ -125,16 +125,19 @@ describe.runIf(Boolean(url))('task inspection and replay on a real database', ()
     expect(res.statusCode).toBe(404);
   });
 
-  it('replays archive events and says snapshots are not available', async () => {
+  it('replays archive events and exposes world_events/snapshots capability (D75/D76)', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/replay/events?category=P4_TEST' });
     expect(res.statusCode).toBe(200);
     const body = res.json() as {
       events: Array<{ event_category: string }>;
-      capability: { snapshots: boolean; note: string };
+      worldEvents: unknown[];
+      readOnly: boolean;
+      capability: { snapshots: boolean };
     };
     expect(body.events).toHaveLength(2);
     expect(body.events.every((event) => event.event_category === 'P4_TEST')).toBe(true);
-    expect(body.capability.snapshots).toBe(false);
-    expect(body.capability.note).toContain('not stored');
+    expect(body.readOnly).toBe(true);
+    expect(Array.isArray(body.worldEvents)).toBe(true);
+    expect(body.capability.snapshots).toBe(true);
   });
 });

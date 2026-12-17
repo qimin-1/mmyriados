@@ -7,6 +7,7 @@ import {
   type ZoneManifest,
   type ZoneUiSpec,
 } from '@ai-town/shared-types';
+import { validateV72UniversalZonePackage } from './zone-v72-schema.js';
 
 const SHELL_INJECTION_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: 'command separator (;)', regex: /;/ },
@@ -157,6 +158,18 @@ export async function validateZonePackage(
 
   // 1. zone.manifest.json
   const manifestRes = await readJsonFile(path.join(resolvedZoneDir, 'zone.manifest.json'));
+  if (
+    manifestRes.exists &&
+    !manifestRes.parseError &&
+    manifestRes.data &&
+    typeof manifestRes.data === 'object' &&
+    'schema' in manifestRes.data &&
+    'id' in manifestRes.data &&
+    !('zone_id' in manifestRes.data)
+  ) {
+    const v72Res = await validateV72UniversalZonePackage(resolvedZoneDir, manifestRes.data as Record<string, unknown>);
+    return { ok: v72Res.ok, errors: v72Res.errors, warnings: v72Res.warnings };
+  }
   let manifest: ZoneManifest | undefined;
   if (!manifestRes.exists) {
     errors.push('Missing required file: zone.manifest.json');

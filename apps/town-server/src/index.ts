@@ -604,6 +604,10 @@ async function main(): Promise<void> {
           .catch(() => 'Asia/Shanghai'),
       );
       await ctx.chrono.recordRunOutcome(pool, scheduleId, productive, tz);
+      await pool.query(
+        `UPDATE schedule_runs SET status = 'COMPLETED' WHERE schedule_run_id = (SELECT schedule_run_id FROM schedule_runs WHERE schedule_id = $1::uuid AND status IN ('PLANNED','STARTED') ORDER BY planned_at DESC LIMIT 1)`,
+        [scheduleId],
+      ).catch(() => undefined);
     },
     runScheduledWake: async (input) =>
       runScheduledWake(
@@ -688,7 +692,13 @@ async function main(): Promise<void> {
       (
         await decideApprovalTx({
           ...approvalDeps(
-            { pool, supervisor: ctx.supervisor, eventQueue: ctx.eventQueue, foundryOrchestrator },
+            {
+              pool,
+              supervisor: ctx.supervisor,
+              eventQueue: ctx.eventQueue,
+              foundryOrchestrator,
+              homeAssistant: ctx.homeAssistant,
+            },
             'TELEGRAM',
           ),
           approvalId,

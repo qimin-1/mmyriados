@@ -12,6 +12,7 @@ import type { TownServerContext } from '../context.js';
 import { clearModelBindings } from '../services/model-fallback.js';
 import { registerModelNode, trySyncEndpointCascade } from '../services/vault-nexus-cascade.js';
 import { reindexEmbeddingsAfterModelChange } from '../services/embedding-reindex.js';
+import { releaseStaleQuotaSuspendedAgents } from '../services/quota-lifecycle.js';
 
 /**
  * Re-indexes embeddings after a model write, without failing the request.
@@ -533,13 +534,20 @@ export function registerModelsVaultRoutes(
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as {
       prompt?: string;
+      content?: string;
+      message?: string;
       thinkingGear?: 'off' | 'low' | 'medium' | 'high' | 'max';
       maxTokens?: number;
     };
     try {
+      const prompt =
+        (typeof body.prompt === 'string' && body.prompt.trim()) ||
+        (typeof body.content === 'string' && body.content.trim()) ||
+        (typeof body.message === 'string' && body.message.trim()) ||
+        'Ping. Reply briefly.';
       const res = await ctx.modelRouter.chatCompletion({
         modelId: id,
-        messages: [{ role: 'user', content: body.prompt ?? 'Ping. Reply briefly.' }],
+        messages: [{ role: 'user', content: prompt }],
         thinkingGear: body.thinkingGear,
         maxTokens: body.maxTokens ?? 128,
         quotaContext: { isSystemOverhead: true, zoneId: 'zone.vault' },
@@ -611,6 +619,10 @@ export function registerModelsVaultRoutes(
         });
       }
     }
+    // A manual topup/reset is the other moment an agent parked on a task that no
+    // longer exists should become usable again; otherwise it stays stuck until
+    // the next day boundary.
+    await releaseStaleQuotaSuspendedAgents(ctx.pool).catch(() => 0);
     return tasksRes.rowCount ?? 0;
   };
 

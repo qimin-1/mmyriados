@@ -93,6 +93,12 @@ class TownClient(
 
         /** One line of the town's own telemetry, for the matrix drawer. */
         data class CyberPulse(val kind: String, val text: String) : State
+
+        /** V7.2 town.work.stream event projection. */
+        data class WorkEvent(val type: String, val resourceRef: String, val state: String, val reason: String?) : State
+
+        /** V7.2 town.alert.stream lifecycle notification. */
+        data class AlertEvent(val type: String, val reason: String) : State
     }
 
     /**

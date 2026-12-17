@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { withTransaction } from '@ai-town/kernel-core';
+import { nextCronRunAfter, withTransaction } from '@ai-town/kernel-core';
+import { previewScheduleSpec } from '../services/v72-work-actions-service.js';
 import { recordPlaybookOutcome } from '@ai-town/municipal-zones';
 import { approveOrRejectTaskTx, recordInspectionProbeTx } from '@ai-town/zone-gateway';
 import { approvalExpiresAt } from '../services/approval-ttl.js';
@@ -35,6 +36,7 @@ import { decideApprovalTx } from '../services/approval-decision.js';
 import { registerScreenTap } from '../services/screen-tap.js';
 import { approvalDeps } from '../services/approval-deps.js';
 import { readInjectedPlaybooks } from '../services/tool-repo-memory.js';
+import { validateReviewerZoneAccess } from '../services/reviewer-zone-access.js';
 
 const DecideApprovalSchema = z.object({
   decision: z.enum(['APPROVED', 'REJECTED']),
@@ -52,6 +54,7 @@ const CreateScheduleSchema = z.object({
   wakeReason: z.string().min(1),
   maxRuns: z.number().int().positive().nullable().optional(),
   perRunTokenBudget: z.number().int().positive().optional(),
+  misfire: z.string().trim().min(1).max(24).optional(),
 });
 
 /** Shared approve/reject handler: both require a verified evidenceRef. */
@@ -137,7 +140,14 @@ export function registerOperationsRoutes(
 ): void {
   // Tasks & Approvals
   app.get('/api/tasks', async (request) => {
-    const q = request.query as { status?: string; zoneId?: string; agentId?: string; limit?: string };
+    const q = request.query as {
+      status?: string;
+      zoneId?: string;
+      agentId?: string;
+      q?: string;
+      limit?: string;
+      cursor?: string;
+    };
     const clauses: string[] = [];
     const values: unknown[] = [];
     if (q.status) {
@@ -152,14 +162,25 @@ export function registerOperationsRoutes(
       values.push(q.agentId);
       clauses.push(`assigned_agent_id = $${values.length}`);
     }
+    const term = typeof q.q === 'string' ? q.q.trim() : '';
+    if (term) {
+      // The console sends ?q= from its 查找 box; match title, objective, or id.
+      values.push(`%${term.replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
+      clauses.push(
+        `(title ILIKE $${values.length} ESCAPE '\\' OR COALESCE(objective_spec::text, '') ILIKE $${values.length} ESCAPE '\\' OR task_id::text ILIKE $${values.length} ESCAPE '\\')`,
+      );
+    }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(200, Number(q.limit ?? 50) || 50));
-    values.push(limit);
+    const offset = Math.max(0, Math.trunc(Number(q.cursor ?? 0)) || 0);
+    values.push(limit + 1, offset);
     const res = await ctx.pool.query(
-      `SELECT * FROM tasks ${whereSql} ORDER BY priority DESC, created_at DESC LIMIT $${values.length}`,
+      `SELECT * FROM tasks ${whereSql} ORDER BY priority DESC, created_at DESC, task_id DESC LIMIT $${values.length - 1} OFFSET $${values.length}`,
       values,
     );
-    return { tasks: res.rows };
+    const tasks = res.rows.slice(0, limit);
+    const hasMore = res.rows.length > limit;
+    return { tasks, ...(hasMore ? { nextCursor: String(offset + limit) } : {}) };
   });
 
   // ---- self-healing (spec 7.1) ------------------------------------------
@@ -183,6 +204,20 @@ export function registerOperationsRoutes(
       if (campaign.rowCount === 0) {
         return reply.code(400).send({ error: 'CAMPAIGN_NOT_FOUND' });
       }
+    }
+
+    // A reviewer the gateway will refuse to let probe the target zone would park
+    // the task in VERIFY_PENDING forever; refuse the assignment up front.
+    const reviewerCheck = await validateReviewerZoneAccess(
+      ctx.pool,
+      parsed.data.targetZoneId,
+      parsed.data.reviewerAgentId,
+    );
+    if (!reviewerCheck.ok) {
+      return reply.code(reviewerCheck.status).send({
+        error: reviewerCheck.error,
+        message: reviewerCheck.message,
+      });
     }
 
     /*
@@ -231,7 +266,8 @@ export function registerOperationsRoutes(
     const { id } = request.params as { id: string };
     const res = await ctx.pool.query(
       `SELECT task_id, title, status, target_zone_id, assigned_agent_id,
-              reviewer_agent_id, rework_count, tokens_consumed, created_at, completed_at
+              reviewer_agent_id, rework_count, tokens_consumed, attempt, version,
+              block_reason, output_artifacts, inspection_evidence, created_at, completed_at
          FROM tasks WHERE task_id = $1`,
       [id],
     );
@@ -292,6 +328,7 @@ export function registerOperationsRoutes(
     if (!result.ok) {
       return reply.code(404).send({ error: 'NOT_FOUND', message: result.reason });
     }
+    ctx.wsHub.publishAlert('APPROVAL_DECIDED', { approvalId: id, decision: parsed.data.decision });
     return { ok: true, approval: result.approval, effects: result.effects };
   });
 
@@ -621,14 +658,58 @@ export function registerOperationsRoutes(
 
   app.patch('/api/schedules/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const body = (request.body ?? {}) as { enabled?: boolean; wakeReason?: string };
+    const body = (request.body ?? {}) as {
+      enabled?: boolean;
+      wakeReason?: string;
+      title?: string;
+      cronExpr?: string;
+      expression?: string;
+      timezone?: string;
+      targetAgentId?: string;
+      targetRef?: string;
+      zoneId?: string;
+      tokenLimit?: number;
+      perRunTokenBudget?: number;
+      misfire?: string;
+      runAt?: string;
+    };
+    const nextCron = body.cronExpr ?? body.expression ?? null;
+    let nextRunAt: Date | null = null;
+    if (nextCron !== null) {
+      const tz = body.timezone ?? (await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai')) ?? 'Asia/Shanghai';
+      const check = previewScheduleSpec(nextCron, tz, 'CRON');
+      if (!check.ok) return reply.code(check.statusCode).send({ error: check.error, message: check.message });
+      nextRunAt = nextCronRunAfter(nextCron, tz, new Date());
+    } else if (body.runAt && Number.isFinite(new Date(body.runAt).getTime())) {
+      nextRunAt = new Date(body.runAt);
+    }
+    const reason = body.wakeReason ?? body.title ?? null;
+    const target = body.targetAgentId ?? (body.targetRef ? body.targetRef.replace(/^agent:/, '') : null);
+    const budget = body.perRunTokenBudget ?? body.tokenLimit ?? null;
     const res = await ctx.pool.query(
       `UPDATE agent_schedules
        SET enabled = COALESCE($2, enabled),
-           wake_reason = COALESCE($3, wake_reason)
+           wake_reason = COALESCE($3, wake_reason),
+           cron_expr = COALESCE($4, cron_expr),
+           target_agent_id = COALESCE($5, target_agent_id),
+           zone_id = COALESCE($6, zone_id),
+           per_run_token_budget = COALESCE($7, per_run_token_budget),
+           misfire = COALESCE($8, misfire),
+           next_run_at = COALESCE($9, next_run_at),
+           version = version + 1
        WHERE schedule_id = $1
        RETURNING *`,
-      [id, body.enabled ?? null, body.wakeReason ?? null],
+      [
+        id,
+        body.enabled ?? null,
+        reason,
+        nextCron,
+        target,
+        body.zoneId ?? null,
+        budget != null && Number.isFinite(Number(budget)) ? Math.max(1, Math.trunc(Number(budget))) : null,
+        body.misfire ?? null,
+        nextRunAt,
+      ],
     );
     if (res.rowCount === 0) return reply.code(404).send({ error: 'NOT_FOUND' });
     return { schedule: res.rows[0] };

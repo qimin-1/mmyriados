@@ -1,0 +1,86 @@
+{
+  "schema": "1.0",
+  "id": "ext.line-count",
+  "version": "1.0.0",
+  "name": "文本计数室",
+  "source": {
+    "kind": "FIXTURE",
+    "revision": "fixture-v1",
+    "licenseRef": "LICENSES/fixture.txt"
+  },
+  "adapter": "LOCAL_CLI_PTY",
+  "lifecycle": "EPHEMERAL_JOB",
+  "entry": "src/counter",
+  "compat": {
+    "kernelMajor": 1,
+    "os": [
+      "linux"
+    ],
+    "arch": [
+      "x64"
+    ]
+  },
+  "capabilities": [
+    "text.count"
+  ],
+  "requiredZones": [
+    "zone.depot"
+  ],
+  "optionalZones": [],
+  "permissions": {
+    "read": [
+      "depot.assigned"
+    ],
+    "write": [
+      "workspace.own"
+    ],
+    "network": [],
+    "secrets": []
+  },
+  "resources": {
+    "cpuMillis": 500,
+    "memoryMiB": 128,
+    "diskMiB": 64,
+    "gpu": 0,
+    "actionSlots": 1,
+    "inspectionSlots": 2,
+    "backgroundSlots": 1,
+    "exclusive": false
+  },
+  "timeouts": {
+    "startSec": 20,
+    "operationSec": 30,
+    "idleSec": 600,
+    "shutdownSec": 10
+  },
+  "data": {
+    "version": 1,
+    "persistent": [],
+    "checkpoint": [
+      "result.json"
+    ],
+    "cache": [],
+    "migration": "NONE"
+  },
+  "health": {
+    "probe": "ready",
+    "intervalSec": 30,
+    "failures": 3
+  },
+  "events": {
+    "publish": [
+      "COUNT_READY"
+    ],
+    "subscribe": []
+  },
+  "bindings": {
+    "tools": "adapters/tools.map.json",
+    "probes": "adapters/inspect.probes.json",
+    "ui": "zone.ui.schema.json"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

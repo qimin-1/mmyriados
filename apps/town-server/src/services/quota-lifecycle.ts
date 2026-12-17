@@ -36,6 +36,39 @@ export interface QuotaLifecycleResult {
 }
 
 /**
+ * Frees agents left in `SUSPENDED_QUOTA` without a suspended task behind them.
+ *
+ * The resume path used to walk only `tasks WHERE status = 'SUSPENDED_QUOTA'`, so an
+ * agent whose parked task had been deleted, cancelled or otherwise gone stayed
+ * parked forever — measured live: `mayor` was still `SUSPENDED_QUOTA` with a fresh
+ * daily reserve pool and an `active_task_id` naming a row that no longer existed,
+ * while the day marker had already advanced. The agent is the thing that blocks
+ * dispatch; the task is only what put it there.
+ *
+ * Only agents with no suspended task of their own (by assignment or by active id)
+ * are released, so a legitimate park is never undone. Takes no day marker so it can
+ * run on every tick, including after a manual quota reset.
+ */
+export async function releaseStaleQuotaSuspendedAgents(pool: Pool): Promise<number> {
+  const released = await pool.query<{ agent_id: string }>(
+    `UPDATE agents a
+        SET lifecycle_state = 'IDLE',
+            active_task_id = NULL,
+            waiting_for_zone_id = NULL,
+            queued_since = NULL,
+            current_zone_id = COALESCE(a.home_zone_id, a.current_zone_id)
+      WHERE a.lifecycle_state = 'SUSPENDED_QUOTA'
+        AND NOT EXISTS (
+          SELECT 1 FROM tasks t
+           WHERE t.status = 'SUSPENDED_QUOTA'
+             AND (t.assigned_agent_id = a.agent_id OR t.task_id = a.active_task_id)
+        )
+      RETURNING a.agent_id`,
+  );
+  return released.rowCount ?? 0;
+}
+
+/**
  * Resumes every quota-suspended task when the owner-local day changes.
  *
  * The day boundary is computed from the owner timezone rather than UTC: the allowance
@@ -53,6 +86,10 @@ export async function resumeQuotaOnDayRoll(
 ): Promise<number> {
   const parts = getZonedDateParts(now, ownerTimezone);
   const today = `${String(parts.year)}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+
+  // Heal orphaned agent parks before the day marker check: being stuck must not wait
+  // for tomorrow just because the marker for today was already written.
+  await releaseStaleQuotaSuspendedAgents(pool);
 
   /*
    * The marker is a config row rather than an in-memory field so a restart does not

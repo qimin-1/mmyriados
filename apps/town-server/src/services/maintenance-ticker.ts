@@ -151,6 +151,8 @@ export interface MaintenanceTickerDeps {
    * guard refuses a past deadline, but the list should also stop calling it open.
    */
   expireDecisionItems?: () => Promise<number>;
+  scanDueWaits?: () => Promise<number>;
+  scanUnreconciledDeliveries?: () => Promise<number>;
 }
 
 interface DigestWindow {
@@ -243,6 +245,8 @@ export class MaintenanceTicker {
       await this.resumeModelParked();
       await this.maybeSyncExpected();
       await this.expireDecisions();
+      await this.scanWaits();
+      await this.scanDeliveries();
       await this.maybeRunDailyAudit();
     } finally {
       this.ticking = false;
@@ -484,6 +488,16 @@ export class MaintenanceTicker {
    * is separately switchable; a failure in either is reported, never thrown, because
    * housekeeping must not take the ticker down.
    */
+  private async scanWaits(): Promise<void> {
+    if (!this.deps.scanDueWaits) return;
+    try { await this.deps.scanDueWaits(); } catch { /* retry next tick */ }
+  }
+
+  private async scanDeliveries(): Promise<void> {
+    if (!this.deps.scanUnreconciledDeliveries) return;
+    try { await this.deps.scanUnreconciledDeliveries(); } catch { /* retry next tick */ }
+  }
+
   private async maybeRunDailyAudit(): Promise<void> {
     if (!this.deps.runAuditSweep && !this.deps.pruneDepot) return;
 

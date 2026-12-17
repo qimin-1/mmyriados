@@ -181,11 +181,29 @@ export function Settings() {
           <button className="action" onClick={syncAll}>
             重新同步
           </button>
-          {['logout', ...(!legacy ? ['change-password', 'logout-all'] : [])].map((x, i) => (
-            <button key={x} className="action" onClick={() => newOrder('auth', '+' + x)}>
-              {['退出', '修改密码', '全部退出'][i]}
-            </button>
-          ))}
+          <button
+            className="action"
+            onClick={async () => {
+              await request('/auth/logout', 'POST', {}).catch(() => undefined)
+              town().set({
+                connected: false,
+                health: { setup: false, login: true, checked: true },
+                data: {},
+                weather: {},
+                logs: [],
+                selected: '',
+                screen: [],
+              })
+            }}
+          >
+            退出登录
+          </button>
+          {!legacy &&
+            ['change-password', 'logout-all'].map((x, i) => (
+              <button key={x} className="action" onClick={() => newOrder('auth', '+' + x)}>
+                {['修改密码', '全部退出'][i]}
+              </button>
+            ))}
         </div>
       )}
       <small>云栖镇 · AI Town OS Web 7.2</small>
@@ -316,12 +334,28 @@ export function MiniMap() {
       />
       <div className="radar">
         {atlas.core.map((z, i) => {
+          const radarCoords: Record<string, [number, number]> = {
+            vault: [31, 15],
+            archives: [69, 15],
+            audit_ops: [20, 35],
+            citadel: [50, 40],
+            foundry: [80, 35],
+            library: [22, 58],
+            perception: [78, 58],
+            depot: [25, 78],
+            skill_hub: [75, 78],
+            nexus: [50, 88],
+          }
           const [x, p] = plot(z, i - 10)
+          const [left, top] = radarCoords[z.key] ?? [
+            Math.max(19, Math.min(81, 50 + x * 0.54)),
+            Math.max(14, Math.min(86, 46 + p * 0.56)),
+          ]
           return (
             <button
               key={z.id}
               disabled={!matches.includes(z)}
-              style={{ left: 50 + x * 0.74 + '%', top: 40 + p * 0.67 + '%', borderColor: z.color }}
+              style={{ left: left + '%', top: top + '%', borderColor: z.color }}
               onClick={() => locate(z)}
             >
               {z.title}

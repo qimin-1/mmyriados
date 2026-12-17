@@ -144,20 +144,66 @@ async function runTool(
         queryText,
         Number.isFinite(requested) ? requested : undefined,
       );
+      if (cards.length === 0) {
+        /*
+         * "No match" had no explanation: the curator could not tell an empty
+         * shelf from cards parked in DRAFT/PENDING, so it re-ran the same query
+         * five times. Say why, with counts and a few inactive samples.
+         */
+        const statusCounts: Record<string, number> = {};
+        let reason = 'NO_CARD';
+        let inactiveSamples: Array<Record<string, unknown>> = [];
+        try {
+          const diag = await deps.pool.query<{ status: string; n: number }>(
+            `SELECT status, COUNT(*)::int AS n
+               FROM experience_playbooks
+              WHERE scope_zone_id = $1 OR scope_zone_id = 'global' OR scope_zone_id LIKE 'adapter:%'
+              GROUP BY status ORDER BY status`,
+            [scopeZoneId],
+          );
+          for (const row of diag.rows ?? []) {
+            statusCounts[String(row.status)] = Number(row.n ?? 0);
+          }
+          const total = Object.values(statusCounts).reduce((sum, n) => sum + n, 0);
+          if (total === 0) reason = 'NO_CARD';
+          else if ((statusCounts['ACTIVE'] ?? 0) === 0) reason = 'STATUS_FILTERED';
+          else reason = 'QUERY_RETURNED_EMPTY';
+          if (reason === 'STATUS_FILTERED') {
+            const sample = await deps.pool.query<Record<string, unknown>>(
+              `SELECT playbook_id, status, scope_zone_id, when_scenario
+                 FROM experience_playbooks
+                WHERE (scope_zone_id = $1 OR scope_zone_id = 'global' OR scope_zone_id LIKE 'adapter:%')
+                  AND status <> 'ACTIVE'
+                ORDER BY updated_at DESC LIMIT 5`,
+              [scopeZoneId],
+            );
+            inactiveSamples = sample.rows ?? [];
+          }
+        } catch {
+          // Diagnostics are optional; an empty match is still a valid answer.
+        }
+        return {
+          content: JSON.stringify({
+            matches: [],
+            reason,
+            statusCounts,
+            inactiveSamples,
+          }),
+          orbType: 'PLAYBOOK',
+          productive: false,
+        };
+      }
       return {
-        content:
-          cards.length === 0
-            ? 'no ACTIVE playbook matches this zone and query'
-            : JSON.stringify(
-                cards.map((card) => ({
-                  playbookId: card.playbookId,
-                  when: card.whenScenario,
-                  pitfall: card.pitfallWarning,
-                  solution: card.provenSolution,
-                  confidence: card.confidenceScore,
-                  pinned: card.isPinnedIronLaw,
-                })),
-              ),
+        content: JSON.stringify(
+          cards.map((card) => ({
+            playbookId: card.playbookId,
+            when: card.whenScenario,
+            pitfall: card.pitfallWarning,
+            solution: card.provenSolution,
+            confidence: card.confidenceScore,
+            pinned: card.isPinnedIronLaw,
+          })),
+        ),
         orbType: 'PLAYBOOK',
         productive: false,
       };

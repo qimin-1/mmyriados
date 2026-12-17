@@ -28,10 +28,13 @@ import { DepotService, ZoneGatewayService } from '@ai-town/zone-gateway';
 import { ProcessSupervisor } from '@ai-town/zone-runtime';
 import type { Pool } from 'pg';
 import { buildChannel, ImNotifier, type ImChannelConfig } from '@ai-town/zone-gateway';
+import { reserveModelRequest, settleModelRequest } from './services/finance-service.js';
 import { HomeAssistantService } from './services/home-assistant-service.js';
+import { withResolvedImSecret } from './services/im-channel-secret.js';
 import { SelfHealingService } from './services/self-healing.js';
 import { requestSoftStopInspection } from './services/quota-lifecycle.js';
 import { TownWebSocketHub } from './ws/town-hub.js';
+import { RuntimeConfigReader } from './services/v72-runtime-config.js';
 
 export interface InternalProxyHandle {
   readonly server: http.Server;
@@ -44,6 +47,7 @@ export interface InternalProxyHandle {
 export interface TownServerContext {
   readonly pool: Pool;
   readonly configStore: SystemConfigStore;
+  readonly runtimeConfig?: RuntimeConfigReader;
   readonly vaultCipher: VaultCipher;
   readonly vaultSecrets: VaultSecretService;
   readonly scrubber: SecretScrubber;
@@ -303,6 +307,17 @@ export async function createTownServerContext(
     quotaLedger,
     ownerTimezone,
     sleepFn: options.sleepFn,
+    accounting: {
+      async reserve(input) {
+        const reg = await pool.query<{ reg: string | null }>(`SELECT to_regclass('model_requests')::text AS reg`);
+        if (!reg.rows[0]?.reg) return null;
+        const row = await reserveModelRequest(pool, input);
+        return row.request_id;
+      },
+      async settle(requestId, input) {
+        await settleModelRequest(pool, requestId, input);
+      },
+    },
   });
 
   // IM channels (spec 8.2). Each entry names a vault alias; the plaintext
@@ -322,7 +337,12 @@ export async function createTownServerContext(
       const cfg = entry as ImChannelConfig;
       const resolved = vaultCipher.readAll()[cfg.secretAlias];
       if (!resolved) return [];
-      return [buildChannel({ ...cfg, options: { ...cfg.options, webhookUrl: resolved } }, fetch)];
+      return [
+        buildChannel(
+          { ...cfg, options: withResolvedImSecret(cfg.kind, resolved, cfg.options) },
+          fetch,
+        ),
+      ];
     });
   };
 
@@ -480,6 +500,7 @@ export async function createTownServerContext(
   const ctx: TownServerContext = {
     pool,
     configStore,
+    runtimeConfig: new RuntimeConfigReader(configStore),
     vaultCipher,
     vaultSecrets,
     scrubber,

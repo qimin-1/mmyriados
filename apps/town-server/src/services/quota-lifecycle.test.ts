@@ -8,7 +8,11 @@
  * was never put to anyone who could make it.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { requestSoftStopInspection, resumeQuotaOnDayRoll } from './quota-lifecycle.js';
+import {
+  releaseStaleQuotaSuspendedAgents,
+  requestSoftStopInspection,
+  resumeQuotaOnDayRoll,
+} from './quota-lifecycle.js';
 
 interface Call {
   readonly sql: string;
@@ -31,7 +35,7 @@ function poolStub(options: {
           rowCount: options.marker ? 1 : 0,
         };
       }
-      if (sql.includes("status = 'SUSPENDED_QUOTA'") && sql.includes('SELECT')) {
+      if (sql.includes("status = 'SUSPENDED_QUOTA'") && sql.trimStart().startsWith('SELECT')) {
         const rows = options.suspended ?? [];
         return { rows, rowCount: rows.length };
       }
@@ -128,6 +132,37 @@ describe('P1-12 quota day rollover', () => {
     );
 
     expect(resumed).toBe(1);
+  });
+
+  it('releases an agent stuck in SUSPENDED_QUOTA without a suspended task', async () => {
+    const query = vi.fn(async (_sql: string, _values?: unknown[]) => ({
+      rows: [{ agent_id: 'mayor' }],
+      rowCount: 1,
+    }));
+    const released = await releaseStaleQuotaSuspendedAgents({ query } as never);
+
+    expect(released).toBe(1);
+    const sql = String(query.mock.calls[0]?.[0] ?? '');
+    expect(sql).toContain("lifecycle_state = 'SUSPENDED_QUOTA'");
+    expect(sql).toContain("NOT EXISTS");
+    expect(sql).toContain("status = 'SUSPENDED_QUOTA'");
+    // Clearing the stale pointer is what lets the roster see the agent as free.
+    expect(sql).toContain('active_task_id = NULL');
+  });
+
+  it('sweeps stale suspended agents even when today\'s marker is already written', async () => {
+    const calls: Call[] = [];
+    const resumed = await resumeQuotaOnDayRoll(
+      poolStub({ calls, marker: '2026-12-10', suspended: [] }),
+      'Asia/Shanghai',
+      async () => undefined,
+      new Date('2026-12-10T20:00:00+08:00'),
+    );
+
+    expect(resumed).toBe(0);
+    expect(calls.some((c) => c.sql.includes('UPDATE agents a'))).toBe(true);
+    // Same-day calls must not rewrite the marker or re-dispatch anything.
+    expect(calls.some((c) => c.sql.includes('INSERT INTO system_configs'))).toBe(false);
   });
 });
 

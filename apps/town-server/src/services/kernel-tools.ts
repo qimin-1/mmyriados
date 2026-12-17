@@ -6,6 +6,7 @@
  * small and stable: it is the prefix the upstream cache hashes.
  */
 import type { ToolDefinition } from '@ai-town/model-router';
+import { V72_KERNEL_TOOL_DEFINITIONS } from './kernel-tools-v72.js';
 
 export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
   {
@@ -273,15 +274,19 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
        * middle. Without the declaration the guard would produce output the model has
        * no way to read.
        */
-      description: 'Read a page from a large tool output that was stored in the depot.',
+      description:
+        'Page a large tool output by callId, or inspect a Depot artifact by artifactUri / sha256 / linkId (metadata only: bytes, sha256, magic bytes, image header, duplicates).',
       parameters: {
         type: 'object',
         properties: {
           callId: { type: 'string' },
-          offset: { type: 'number' },
-          limit: { type: 'number' },
+          artifactUri: { type: 'string' },
+          sha256: { type: 'string' },
+          linkId: { type: 'string' },
+          keyword: { type: 'string' },
+          page: { type: 'number' },
+          pageSize: { type: 'number' },
         },
-        required: ['callId'],
       },
     },
   },
@@ -293,7 +298,7 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
       parameters: {
         type: 'object',
         properties: {
-          triggerMode: { type: 'string', enum: ['DELAY_ONCE', 'CRON_RECURRING'] },
+          triggerMode: { type: 'string', enum: ['DELAY_ONCE', 'CRON_REPEAT'] },
           delayMinutes: { type: 'number' },
           cronExpr: { type: 'string' },
           wakeReason: { type: 'string' },
@@ -360,4 +365,5 @@ export const KERNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  ...V72_KERNEL_TOOL_DEFINITIONS,
 ];

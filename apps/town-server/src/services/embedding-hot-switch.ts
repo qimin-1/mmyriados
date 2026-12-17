@@ -1,3 +1,4 @@
+import { recordEmbeddingItemV72 } from './v72-engine-hooks.js';
 /**
  * Embedding-dimension hot switch (spec §3.2).
  *
@@ -138,6 +139,7 @@ export async function backfillMemoryEmbeddings(
         'UPDATE memories SET embedding = $2::vector, embedding_dim = $3 WHERE memory_id = $1',
         [row.id, toVectorLiteral(vector), activeDim],
       );
+      await recordEmbeddingItemV72(pool, { collection: 'memories', modelId: 'active-embedder', dimension: activeDim, objectRef: `memory:${row.id}` });
       embedded += 1;
     }
   }
@@ -202,6 +204,7 @@ export async function backfillPlaybookEmbeddings(
         'UPDATE experience_playbooks SET embedding = $2::vector, embedding_dim = $3 WHERE playbook_id = $1::uuid',
         [row.id, toVectorLiteral(vector), activeDim],
       );
+      await recordEmbeddingItemV72(pool, { collection: 'playbooks', modelId: 'active-embedder', dimension: activeDim, objectRef: `playbook:${row.id}` });
       embedded += 1;
     }
   }

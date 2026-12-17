@@ -23,6 +23,7 @@ import {
 import { ingestAttachments } from '../services/chat-attachments.js';
 import { rememberFromConversation } from '../services/memory-routing.js';
 import { queueSidebandDirective } from '../services/sideband-directive.js';
+import { enqueueAgentInbox } from '../services/agent-inbox-service.js';
 import { produceSidebandReply } from '../services/sideband-reply.js';
 import { runChatActionMode } from '../services/chat-action-modes.js';
 
@@ -40,7 +41,11 @@ const PostAgentMessageSchema = z.object({
   clientMsgId: z.string().trim().min(1).max(128).optional(),
   conversationId: z.string().uuid().optional(),
   taskId: z.string().uuid().optional(),
-  expectedVersion: z.number().int().positive().optional(),
+  // bigint task versions arrive as strings from the list API; accept numeric strings.
+  expectedVersion: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v),
+    z.number().int().positive().optional(),
+  ),
 });
 
 export function registerAgentMessageRoutes(
@@ -79,7 +84,13 @@ export function registerAgentMessageRoutes(
         );
 
     const hasMore = res.rows.length > limit;
-    const pageRows = res.rows.slice(0, limit).reverse();
+    const pageRows = res.rows.slice(0, limit).reverse().map((row): Record<string, unknown> => ({
+      ...row,
+      bookmarked:
+        Boolean(row['bookmarked']) ||
+        (Array.isArray(row['attachments_json']) &&
+          row['attachments_json'].some((x) => x && typeof x === 'object' && (x as Record<string, unknown>)['_bookmark'] === true)),
+    }));
     const firstRow = pageRows[0];
     const nextBeforeSeq = firstRow ? Number(firstRow['message_seq']) : null;
 
@@ -186,7 +197,12 @@ export function registerAgentMessageRoutes(
      * is written. It used to be stored as base64 in `attachments_json`: up to 8MB per
      * message, never a file, never visible to the model.
      */
-    const ingested = await ingestAttachments(ctx.depot, parsed.data.attachments, String(agent['current_zone_id'] ?? 'zone.depot'));
+    const ingested = await ingestAttachments(
+      ctx.depot,
+      parsed.data.attachments,
+      String(agent['current_zone_id'] ?? 'zone.depot'),
+      { pool: ctx.pool },
+    );
     if (!ingested.ok) {
       return reply.code(400).send({ error: 'ATTACHMENT_REJECTED', message: ingested.reason });
     }
@@ -259,6 +275,7 @@ export function registerAgentMessageRoutes(
           signal: sidebandSignal,
           publishVisual: (type, payload) => ctx.wsHub.publishVisual(type, payload),
         });
+        if (queuedDirective) await enqueueAgentInbox(ctx.pool, { agentId: id, taskId: activeTaskId, sourceKey: `msg:${Number(userMessage['message_seq'])}`, kind: 'DIRECTIVE', bodyRef: scrubbedInput }).catch(() => undefined);
       }
 
       const [taskAndCheckpoint, historyRes, memoryRes, zoneRes] = await Promise.all([

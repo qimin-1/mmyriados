@@ -1,0 +1,62 @@
+{
+  "schema": "1.0",
+  "zoneId": "ext.line-count",
+  "tools": [
+    {
+      "id": "count_lines",
+      "capability": "text.count",
+      "plane": "ACTION",
+      "input": {
+        "type": "object",
+        "required": [
+          "artifact"
+        ],
+        "properties": {
+          "artifact": {
+            "type": "string",
+            "format": "depot-uri"
+          }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "required": [
+          "lines"
+        ],
+        "properties": {
+          "lines": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "binding": {
+        "kind": "PROCESS",
+        "entryRef": "manifest.entry",
+        "args": [
+          {
+            "from": "artifact",
+            "as": "assigned-file"
+          }
+        ],
+        "response": "JSON"
+      },
+      "effect": "WORKSPACE",
+      "retry": "IDEMPOTENT",
+      "timeoutSec": 30,
+      "async": false,
+      "probes": [
+        "verify_count"
+      ],
+      "emits": [
+        "COUNT_READY"
+      ],
+      "errors": [
+        "INVALID_INPUT",
+        "READ_FAILED"
+      ]
+    }
+  ]
+}

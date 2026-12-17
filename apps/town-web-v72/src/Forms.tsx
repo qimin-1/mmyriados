@@ -48,7 +48,21 @@ export function Login() {
         wait(true)
         try {
           await request('/auth/' + (health.setup ? 'setup' : 'login'), 'POST', data)
-          location.reload()
+          town().set({
+            connected: false,
+            health: { setup: false, login: false, checked: false },
+            data: {},
+            logs: [],
+            selected: '',
+            screen: [],
+          })
+          const bootFn = (window as any).__townBoot
+          if (typeof bootFn === 'function') {
+            bootFn()
+            wait(false)
+          } else {
+            location.reload()
+          }
         } catch (e: any) {
           fail(e.message)
           wait(false)
@@ -234,7 +248,17 @@ export function Form({ c, done }: { c: Command; done: () => void }) {
       wait(true)
       const res = await dispatch(c, body, key)
       receipt(res)
-      if (k === 'auth' && a.includes('logout')) location.reload()
+      if (k === 'auth' && a.includes('logout')) {
+        town().set({
+          connected: false,
+          health: { setup: false, login: true, checked: true },
+          data: {},
+          weather: {},
+          logs: [],
+          selected: '',
+          screen: [],
+        })
+      }
     } catch (e: any) {
       fail(e.message || String(e))
     } finally {
@@ -313,7 +337,7 @@ export function Form({ c, done }: { c: Command; done: () => void }) {
             </>
           ) : (
             <>
-              {schema[k]?.description && <small>{schema[k].description.split('→')[0]}</small>}
+              {schema[k]?.description && !/\b(GET|POST|PATCH|DELETE|D\d{2})\b/.test(schema[k].description) && <small>{schema[k].description.split('→')[0]}</small>}
               {keys(c).map((f) => {
                 const n = f.replace('!', ''),
                   required = f.endsWith('!') && a !== 'edit',
@@ -326,10 +350,59 @@ export function Form({ c, done }: { c: Command; done: () => void }) {
                         ]
                       : n === 'mode' && k === 'schedules'
                         ? [
-                            { id: 'CRON', title: '重复' },
-                            { id: 'ONCE', title: '单次' },
+                            { id: 'CRON', title: '重复 (Cron)' },
+                            { id: 'ONCE', title: '单次执行' },
                           ]
-                        : null
+                        : n === 'protocol' && k === 'endpoints'
+                          ? [
+                              { id: 'OPENAI_COMPAT', title: 'OpenAI 兼容 (OPENAI_COMPAT)' },
+                              { id: 'OPENAI_RESPONSES', title: 'OpenAI Responses' },
+                              { id: 'ANTHROPIC', title: 'Anthropic Claude' },
+                              { id: 'GEMINI', title: 'Google Gemini' },
+                            ]
+                          : n === 'kind' && k === 'models'
+                            ? [
+                                { id: 'CHAT', title: '对话模型 (CHAT)' },
+                                { id: 'EMBEDDING', title: '向量模型 (EMBEDDING)' },
+                              ]
+                            : n === 'mode' && k === 'spend-mandates'
+                              ? [
+                                  { id: 'STANDING', title: '持续有效 (STANDING)' },
+                                  { id: 'ONCE', title: '单次授权 (ONCE)' },
+                                ]
+                              : n === 'kind' && k === 'privacy'
+                                ? [
+                                    { id: 'EXPORT', title: '导出数据 (EXPORT)' },
+                                    { id: 'DELETE', title: '删除数据 (DELETE)' },
+                                    { id: 'ANONYMIZE', title: '匿名化 (ANONYMIZE)' },
+                                  ]
+                                : n === 'kind' && k === 'concierge'
+                                  ? [
+                                      { id: 'REMINDER', title: '生活提醒' },
+                                      { id: 'ERRAND', title: '待办事项' },
+                                      { id: 'BILL', title: '账单缴费' },
+                                      { id: 'HABIT', title: '日常习惯' },
+                                    ]
+                                  : n === 'observedState'
+                                    ? [
+                                        { id: 'CONFIRMED', title: '确认存在' },
+                                        { id: 'PROVEN_ABSENT', title: '确认不存在' },
+                                        { id: 'UNKNOWN', title: '仍未知' },
+                                        { id: 'CANCELLED', title: '已取消' },
+                                      ]
+                                    : n === 'outcome'
+                                      ? [
+                                          { id: 'DELIVERED', title: '已送达' },
+                                          { id: 'FAILED', title: '已失败' },
+                                          { id: 'UNKNOWN', title: '仍未知' },
+                                        ]
+                                      : n === 'probeType'
+                                        ? [
+                                            { id: 'inspect_state_probe', title: '状态探测' },
+                                            { id: 'inspect_workspace_diff', title: '工作区差异' },
+                                            { id: 'inspect_terminal_tail', title: '终端末尾' },
+                                          ]
+                                        : null
                 const p = {
                   value: values[n],
                   onChange: (e: any) => changeValue(n, e.target.value),
@@ -451,20 +524,33 @@ export function Uploader({ done }: { done: () => void }) {
       }
       if (!job.current.uploadId) {
         const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
-        job.current = await request('/depot/uploads', 'POST', {
-          name: file.name,
-          size: file.size,
-          contentType: file.type,
-          sha256: [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, '0')).join(''),
+        // V7.2 chunked-upload contract: fileName / expectedBytes / expectedSha256,
+        // and the server wraps the session row as { upload }.
+        const created: Row = await request('/depot/uploads', 'POST', {
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          expectedBytes: file.size,
+          expectedSha256: [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, '0')).join(''),
           purpose: 'ATTACHMENT',
         })
+        const up: Row = created?.upload ?? created ?? {}
+        const uploadId = String(up.uploadId ?? up.upload_id ?? '')
+        const partBytes = Number(up.partBytes ?? up.part_bytes ?? 0)
+        if (!uploadId || !(partBytes > 0)) throw Error('服务未返回上传编号或分片大小')
+        job.current = { uploadId, partBytes }
       }
       const { uploadId, partBytes } = job.current
       if (!uploadId || !(partBytes > 0)) throw Error('服务未返回上传编号或分片大小')
-      const path = '/depot/uploads/' + enc(uploadId),
-        loaded = await request(path)
+      const path = '/depot/uploads/' + enc(uploadId)
+      const status: Row = await request(path)
+      const loaded: Row = status?.upload ?? status ?? {}
+      const have = Array.isArray(loaded.receivedParts)
+        ? loaded.receivedParts
+        : Array.isArray(loaded.received_parts)
+          ? loaded.received_parts
+          : []
       for (let i = 0; i * partBytes < file.size; i++) {
-        if (!(loaded.receivedParts || []).includes(i + 1))
+        if (!have.map(Number).includes(i + 1))
           await request(
             path + '/parts/' + (i + 1),
             'PUT',

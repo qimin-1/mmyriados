@@ -78,6 +78,7 @@ export const WsChannelSchema = z.enum([
   'town.cyberpulse.stream',
   'town.chat.stream',
   'town.alert.stream',
+  'town.work.stream',
   'town.screen.stream',
 ]);
 export type WsChannel = z.infer<typeof WsChannelSchema>;
@@ -91,8 +92,17 @@ export const WsEnvelopeSchema = z.object({
 });
 export type WsEnvelope = z.infer<typeof WsEnvelopeSchema>;
 
+const edgeEnvelopeFields = {
+  v: z.number().int().optional(),
+  instanceId: z.string().optional(),
+  bootId: z.string().optional(),
+  seq: z.number().int().nonnegative().optional(),
+  eventKey: z.string().optional(),
+};
+
 export const EdgeFrameSchema = z.discriminatedUnion('type', [
   z.object({
+    ...edgeEnvelopeFields,
     type: z.literal('EDGE_HELLO'),
     deviceId: z.string(),
     deviceType: z.enum(['ANDROID_PIXEL_APP', 'LINUX_DAEMON', 'WIN_DAEMON', 'HOME_ASSISTANT']),
@@ -101,6 +111,7 @@ export const EdgeFrameSchema = z.discriminatedUnion('type', [
     permissionHealth: z.record(z.boolean()).optional(),
   }),
   z.object({
+    ...edgeEnvelopeFields,
     type: z.literal('EDGE_TELEMETRY'),
     deviceId: z.string(),
     cpuPercent: z.number().optional(),
@@ -110,19 +121,45 @@ export const EdgeFrameSchema = z.discriminatedUnion('type', [
     occurredAt: z.string(),
   }),
   z.object({
+    ...edgeEnvelopeFields,
     type: z.literal('EDGE_EVENT'),
+    deviceId: z.string().optional(),
     idempotencyId: z.string(),
-    category: z.enum(['SMS', 'APP_NOTIFY', 'SENSOR']),
+    category: z.enum(['SMS', 'SMS_NOTICE', 'APP_NOTIFY', 'SENSOR', 'LOCAL_STATUS']),
     sender: z.string(),
     text: z.string(),
     occurredAt: z.string(),
   }),
   z.object({
+    ...edgeEnvelopeFields,
     type: z.literal('EDGE_CMD_RES'),
     requestId: z.string(),
     ok: z.boolean(),
     output: z.unknown().optional(),
     error: z.string().optional(),
+  }),
+  z.object({
+    ...edgeEnvelopeFields,
+    type: z.literal('EDGE_JOB_PROGRESS'),
+    commandId: z.string().optional(),
+    requestId: z.string().optional(),
+    progress: z.number().min(0).max(100),
+    stage: z.string().optional(),
+  }),
+  z.object({
+    ...edgeEnvelopeFields,
+    type: z.literal('ASSIST_REQUEST'),
+    handoffId: z.string().optional(),
+    taskId: z.string().optional(),
+    reason: z.string(),
+  }),
+  z.object({
+    ...edgeEnvelopeFields,
+    type: z.literal('ASSIST_RESULT'),
+    handoffId: z.string().optional(),
+    taskId: z.string().optional(),
+    outcome: z.string(),
+    approved: z.boolean().optional(),
   }),
 ]);
 export type EdgeFrame = z.infer<typeof EdgeFrameSchema>;

@@ -1,3 +1,4 @@
+import { upsertZoneInstance } from './runtime-leases-service.js';
 /**
  * Resolves the vault secrets a zone is allowed to see, for injection into its
  * subprocess environment.
@@ -140,11 +141,15 @@ export function createZoneRuntimeBridge(deps: {
       const resolved = await resolveZoneSecrets(deps.pool, deps.vaultSecrets, input.zoneId).catch(
         () => ({ secrets: {} as Record<string, string>, skipped: [] }),
       );
-      return deps.wakeZone({
+      const awake = await deps.wakeZone({
         zoneId: input.zoneId,
         taskId: input.taskId,
         secrets: resolved.secrets,
       });
+      if (awake.ok) {
+        await upsertZoneInstance(deps.pool, { zoneId: input.zoneId, status: 'READY', baseUrl: awake.baseUrl });
+      }
+      return awake;
     },
     invokeHttp: deps.invokeHttp,
   };

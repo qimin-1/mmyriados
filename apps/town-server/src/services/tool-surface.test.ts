@@ -47,10 +47,15 @@ describe('P1-13 tool declarations', () => {
     }
   });
 
-  it('read_log_slice is declared with a callId, so the overflow is readable', () => {
+  it('read_log_slice is declared for both callId and Depot artifact references', () => {
     const def = defs.find((d) => d.function.name === 'read_log_slice');
     expect(def).toBeDefined();
-    expect(def!.function.parameters.required).toContain('callId');
+    const params = def!.function.parameters as unknown as {
+      properties?: Record<string, unknown>;
+    };
+    expect(params.properties?.['callId']).toBeDefined();
+    expect(params.properties?.['artifactUri']).toBeDefined();
+    expect(params.properties?.['sha256']).toBeDefined();
   });
 });
 
@@ -169,5 +174,19 @@ describe('P1-13 read_log_slice routing', () => {
       {},
     );
     expect(result.content).toContain('callId is required');
+  });
+});
+
+describe('V7.2 Ch. 17.3 meta-tools', () => {
+  it('declares all 19 V7.2 kernel meta-tools', () => {
+    for (const name of [
+      'update_agent_schedule', 'request_reserve_quota', 'open_war_room', 'spawn_tidal_clones',
+      'update_strategic_horizon', 'request_capability', 'list_capability_waiters', 'update_town_config',
+      'report_sensor_event', 'submit_playbook', 'propose_skill', 'preview_dependency_change',
+      'request_maintenance', 'propose_adapter', 'build_trial', 'run_acceptance',
+      'get_goal_readiness', 'get_handover_status', 'request_wait_recheck',
+    ]) {
+      expect(declaredNames.has(name), `${name} must be declared`).toBe(true);
+    }
   });
 });

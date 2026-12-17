@@ -1,3 +1,4 @@
+import { recordMaterialUsage } from './runtime-leases-service.js';
 /**
  * Repository for memory, messaging and skill access used by the tool dispatcher.
  *
@@ -104,6 +105,9 @@ export async function recordInjectedPlaybooks(
       [taskId, [...playbookIds]],
     )
     .catch(() => undefined);
+  for (const pid of playbookIds) {
+    await recordMaterialUsage(pool, { taskId, materialRef: `playbook:${pid}`, injected: true });
+  }
 }
 
 /** Reads the playbook ids recorded for a task; empty when none were injected. */
@@ -190,4 +194,5 @@ export async function recordBorrowedSkill(
     "INSERT INTO task_checkpoints (task_id, step_seq, last_step_idempotency, borrowed_skill_ids) VALUES ($1, 0, gen_random_uuid(), jsonb_build_array($2)) ON CONFLICT (task_id) DO UPDATE SET borrowed_skill_ids = CASE WHEN task_checkpoints.borrowed_skill_ids @> jsonb_build_array($2) THEN task_checkpoints.borrowed_skill_ids ELSE task_checkpoints.borrowed_skill_ids || jsonb_build_array($2) END, updated_at = NOW()",
     [taskId, skillId],
   );
+  await recordMaterialUsage(pool, { taskId, materialRef: `skill:${skillId}`, injected: true, applied: true });
 }

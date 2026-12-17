@@ -42,7 +42,7 @@ const options: Row = {
     fallbackModelId: ['备用模型编号'],
   },
   'models/probe': { authorizationScope: ['诊断授权', 'SINGLE/单次许可', 'BATCH/整组检查'] },
-  'depot/share': { recipientId: ['接收者'], expiresAt: ['授权到期时间'] },
+  'depot/share': { expiresAt: ['授权到期时间'] },
   'depot/revoke-share': { recipientId: ['收回哪位接收者的权限'] },
   'concierge/edit': { seriesScope: ['修改范围', 'THIS/仅这一次', 'FUTURE/这次及未来', 'ALL/整组系列'] },
   'concierge/done': { cancelPending: ['未开始的提醒', 'YES/撤回', 'NO/保留'] },

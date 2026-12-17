@@ -213,7 +213,16 @@ export class PiRpcCodingDriver implements CodingDriverPort {
 
       const unsubscribe = this.onStreamEvent((ev) => {
         if (ev.text) chunks.push(ev.text);
-        if (ev.type === 'agent_end' || ev.type === 'turn_end') {
+        /*
+         * T41 / F20 contract alignment with `foundry-author.ts`:
+         *   * `agent_end` / `turn_end` are intermediate turn boundaries — never declare the
+         *     session finished before `agent_settled` arrives.
+         *   * `{ type: 'response', data: { disposition: 'handled' } }` means no run started;
+         *     fail immediately instead of waiting for the full timeout.
+         */
+        if (ev.type === 'response' && ev.data?.['disposition'] === 'handled') {
+          finish(false, 'agent reported handled without starting a run');
+        } else if (ev.type === 'agent_settled') {
           finish(true, chunks.join('').trim() || 'Completed');
         } else if (ev.type === 'error') {
           finish(false, ev.text ?? JSON.stringify(ev.data ?? {}));

@@ -138,7 +138,16 @@ async function run(): Promise<void> {
     onAck: (idempotencyId, duplicate) => {
       console.log(`acked ${idempotencyId}${duplicate ? ' (duplicate)' : ''}`);
     },
+    onAssistRequest: (assist) => {
+      client.send({
+        type: 'ASSIST_RESULT',
+        ...(assist.handoffId ? { handoffId: assist.handoffId } : {}),
+        ...(assist.taskId ? { taskId: assist.taskId } : {}),
+        outcome: 'DELEGATED_TO_LOCAL_HOST',
+      });
+    },
     onCommand: (request) => {
+      client.send({ type: 'EDGE_JOB_PROGRESS', requestId: request.requestId, progress: 10, stage: request.command });
       // Every command runs through the whitelist; an unknown name is refused by
       // the executor rather than being forwarded anywhere.
       void executor.execute({ command: request.command, args: request.args }).then((result) => {
@@ -149,6 +158,7 @@ async function run(): Promise<void> {
           ...(result.output !== undefined ? { output: result.output } : {}),
           ...(result.error !== undefined ? { error: result.error } : {}),
         };
+        client.send({ type: 'EDGE_JOB_PROGRESS', requestId: request.requestId, progress: 100, stage: result.ok ? 'done' : 'failed' });
         client.send(frame);
         console.log(
           `cmd ${request.command} -> ${result.ok ? 'ok' : 'refused/failed'}` +

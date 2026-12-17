@@ -229,4 +229,42 @@ describe('municipal tool executor', () => {
     expect(result.content).toContain('version 1');
     expect(result.content).toContain('mayor');
   });
+
+  it('explains an empty pre-task playbook search with a reason code and counts', async () => {
+    const deps = makeDeps();
+    (deps.pool as unknown as { query: ReturnType<typeof vi.fn> }).query.mockImplementation(
+      async (sql: string) => {
+        if (sql.includes('GROUP BY status')) {
+          return { rows: [{ status: 'ACTIVE', n: 0 }, { status: 'DRAFT', n: 2 }], rowCount: 2 };
+        }
+        if (sql.includes('status <> \'ACTIVE\'')) {
+          return { rows: [{ playbook_id: 'p1', status: 'DRAFT', scope_zone_id: 'zone.archives' }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    );
+
+    const result = await executeMunicipalTool(
+      deps,
+      'select_pre_task_playbooks',
+      { scopeZoneId: 'zone.archives', queryText: '光桥' },
+      AGENT,
+    );
+
+    const parsed = JSON.parse(result.content);
+    expect(parsed.matches).toEqual([]);
+    expect(parsed.reason).toBe('STATUS_FILTERED');
+    expect(parsed.statusCounts).toMatchObject({ ACTIVE: 0, DRAFT: 2 });
+    expect(parsed.inactiveSamples).toHaveLength(1);
+  });
+
+  it('reports NO_CARD when the zone shelf has no playbooks at all', async () => {
+    const result = await executeMunicipalTool(
+      makeDeps(),
+      'select_pre_task_playbooks',
+      { scopeZoneId: 'zone.empty', queryText: 'x' },
+      AGENT,
+    );
+    expect(JSON.parse(result.content)).toMatchObject({ matches: [], reason: 'NO_CARD' });
+  });
 });

@@ -19,6 +19,9 @@ const CreateAgentSchema = z.object({
 
 const PatchAgentSchema = z.object({
   display_name: z.string().min(1).max(64).optional(),
+  role: AgentRoleSchema.optional(),
+  home_zone_id: z.string().min(1).max(64).optional(),
+  supervisor_id: z.string().min(1).max(64).nullable().optional(),
   routing_tag: z.string().max(32).optional(),
   preferred_model_id: z.string().max(96).nullable().optional(),
   pinned_zone_id: z.string().max(64).nullable().optional(),

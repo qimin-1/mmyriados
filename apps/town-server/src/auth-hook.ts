@@ -50,6 +50,7 @@ const EXEMPT_EXACT_PATHS = new Set<string>([
   // Pairing is the one call an unpaired device must be able to make: it has no
   // session by definition. The short code plus IP rate limiting is the guard.
   '/api/edge/pair',
+  '/api/devices/exchange',
 ]);
 
 export function extractSessionToken(request: FastifyRequest): string | null {

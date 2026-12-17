@@ -26,6 +26,13 @@ export interface ApprovalContextSlice {
       taskId: string,
     ): Promise<{ ok: boolean; zoneId?: string; reason?: string }>;
   };
+  readonly homeAssistant?: {
+    executeServiceCall(input: {
+      readonly domain: string;
+      readonly service: string;
+      readonly entityId: string;
+    }): Promise<{ ok: boolean; response?: string; error?: string; message?: string }>;
+  };
 }
 
 /**
@@ -60,6 +67,16 @@ export function approvalDeps(
       ? {
           publishStagedZone: ({ zoneSlug, stagedDir, title, taskId }) =>
             ctx.foundryOrchestrator!.publishZone(zoneSlug, stagedDir, title, taskId),
+        }
+      : {}),
+    /*
+     * A guarded Home Assistant service call parked on approval; granting it from
+     * the console, IM or Telegram must actually perform the call, not just flip
+     * the approval row to APPROVED.
+     */
+    ...(ctx.homeAssistant
+      ? {
+          executeHaServiceCall: (call) => ctx.homeAssistant!.executeServiceCall(call),
         }
       : {}),
   };

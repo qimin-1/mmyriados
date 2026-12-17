@@ -218,6 +218,30 @@ export const labels: Record<string, string> = {
   MISSING: '遗漏',
   HEALTHY: '正常',
   AWAITING_APPROVAL: '待审批',
+  PAUSED_BUDGET: '预算暂停',
+  UPCOMING: '即将到来',
+  DONE: '已完成',
+  PREVIEWED: '已预演',
+  CREATED: '已创建',
+  DRILLED: '已演练',
+  STANDING: '持续有效',
+  ONCE: '单次',
+  VOID: '已作废',
+  OWNER: '镇长',
+  WITHDRAWN: '已撤回',
+  STOPPED: '已急停',
+  SUSPENDED: '已挂起',
+  DISMISSED: '已忽略',
+  SNOOZED: '已推迟',
+  DELEGATED: '已委托',
+  QUARANTINED: '已隔离',
+  SAFE: '安全',
+}
+export function fmtTime(v: any): string {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(v)) return v == null ? '—' : String(v)
+  const d = new Date(v)
+  if (!Number.isFinite(d.getTime())) return v
+  return d.toLocaleString('sv-SE', { timeZone: config.timezone || 'Asia/Shanghai' }).slice(0, 16)
 }
 export const stateLabel = (s: string) => labels[s] || s || '待同步'
 export const severity = (s: string) =>
@@ -237,20 +261,20 @@ export const active = (r: Row) =>
 export const short = (v: number) =>
   Number.isFinite(v) ? (v >= 1e4 ? (v / 1e4).toFixed(1) + '万' : v.toLocaleString('zh-CN')) : '—'
 export function pretty(v: any): string {
-  return v === null || v === undefined
-    ? '—'
-    : typeof v === 'object'
-      ? JSON.stringify(v, null, 2)
-      : typeof v === 'boolean'
-        ? v
-          ? '是'
-          : '否'
-        : String(v)
+  if (v === null || v === undefined) return '—'
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) return fmtTime(v)
+  return typeof v === 'object'
+    ? JSON.stringify(v, null, 2)
+    : typeof v === 'boolean'
+      ? v
+        ? '是'
+        : '否'
+      : String(v)
 }
 export const safe = (v: any) =>
   JSON.parse(
     JSON.stringify(v ?? {}, (k, v) =>
-      /password|^secret$|^valuePlain$|secretValue|api[_-]?key|token$|ticket$|cookie|bearer|private[_-]?key|base64|cipher|frozen[_-]?call[_-]?args/i.test(
+      /password|^secret$|^valuePlain$|secretValue|api[_-]?key(?!_vault_ref|VaultRef)|token$|ticket$|cookie|bearer|private[_-]?key|base64|cipher|frozen[_-]?call[_-]?args/i.test(
         k,
       )
         ? undefined

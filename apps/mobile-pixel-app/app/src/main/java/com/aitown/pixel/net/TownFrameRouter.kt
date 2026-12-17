@@ -127,6 +127,39 @@ object TownFrameRouter {
                 if (line.isNullOrBlank()) null else TownClient.State.CyberPulse(kind, line)
             }
 
+            "ZONE_UPDATED", "ZONE_RETIRED" -> TownClient.State.WorkEvent(
+                type = envelope.type,
+                resourceRef = payload.text("zoneId") ?: "zone",
+                state = envelope.type,
+                reason = payload.text("displayName"),
+            )
+
+            "CHAT_INTERRUPTED", "APPROVAL_DECIDED", "TOWN_STOPPED",
+            "PROGRESS_OVERDUE", "OBSERVER_GAP", "SPEND_AUTH_REQUIRED",
+            "RECOVERY_GAP_DETECTED", "REVIEW_OVERDUE" -> TownClient.State.AlertEvent(
+                type = envelope.type,
+                reason = payload.text("reason") ?: payload.text("title") ?: envelope.type,
+            )
+
+            "CONTROL_CHANGED", "SCREEN_CLOSED" -> TownClient.State.WorkEvent(
+                type = envelope.type,
+                resourceRef = payload.text("handoffId") ?: "screen",
+                state = payload.text("outcome") ?: envelope.type,
+                reason = payload.text("deviceId"),
+            )
+
+            "TASK_CHANGED", "JOB_PROGRESS", "GOAL_REVIEW_DUE", "BUILD_CHANGED",
+            "CHANGE_UPDATED", "DEVICE_CHANGED", "BACKUP_PROGRESS", "INTAKE_CHANGED",
+            "CAPABILITY_WAIT_CHANGED", "INTENT_CHANGED", "DELIVERY_CHANGED",
+            "RESTORE_SCOPE_CHANGED", "DECISION_CHANGED", "READINESS_CHANGED",
+            "INPUT_FROZEN", "HANDOVER_CHANGED", "EXPECTED_RUN_CHANGED", "CONFLICT_CHANGED" ->
+                TownClient.State.WorkEvent(
+                    type = envelope.type,
+                    resourceRef = payload.text("resourceRef") ?: payload.text("taskId") ?: envelope.type,
+                    state = payload.text("state") ?: "UPDATED",
+                    reason = payload.text("reason"),
+                )
+
             else -> null
         }
     }

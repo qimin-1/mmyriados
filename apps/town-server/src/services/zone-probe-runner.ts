@@ -329,3 +329,5 @@ export async function runZoneProbes(
   if (skipped > 0) lines.push(`- (${String(skipped)} more probe(s) not run: cap ${String(maxProbes)})`);
   return lines.join('\n');
 }
+
+export { countLfLines, verifyLineCountReference } from './zone-reference-checkers.js';

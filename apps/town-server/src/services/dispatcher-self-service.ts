@@ -38,7 +38,14 @@ export async function createAgentSchedule(
   args: Record<string, unknown>,
   agent: { agentId: string },
 ): Promise<SelfServiceResult> {
-  const triggerMode = args['triggerMode'] === 'CRON_REPEAT' ? 'CRON_REPEAT' : 'DELAY_ONCE';
+  /*
+   * The tool schema used to advertise CRON_RECURRING while this handler and the
+   * kernel both use CRON_REPEAT, so a model following the schema created a
+   * one-shot timer instead of a recurring schedule. Accept both spellings.
+   */
+  const rawMode = String(args['triggerMode'] ?? '');
+  const triggerMode =
+    rawMode === 'CRON_REPEAT' || rawMode === 'CRON_RECURRING' ? 'CRON_REPEAT' : 'DELAY_ONCE';
   const now = new Date();
   const cronExpr = args['cronExpr'] ? String(args['cronExpr']) : null;
   const delayMinutes = Number(args['delayMinutes'] ?? 30);

@@ -1,0 +1,12 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "zone.manifest.json": "be93db72360ef750e53dc287806cd02fcba12720844c25c9601e6aab024f88cc",
+    "adapters/tools.map.json": "ad978239d44a879bbe465a520577a0507e494cc713bce90e825a53d326835ff7",
+    "adapters/inspect.probes.json": "97ab1b481fc94b872643147cafda7f16ce320ba845dab350ce2f501fa08b904e",
+    "zone.ui.schema.json": "ab51486049efa228fa3707029fccb2e4954c29a4a64cad9e3ac7105d12692da6",
+    "src/counter": "ad9b027ead9f9efa7222446d768ce91feef50aad0137328125c6843e33004569",
+    "LICENSES/fixture.txt": "3d70c1a3175aa8bd400c150abf6952d54dd5aa5057571d58e367e10609c179da",
+    "README.zone.md": "86c97572364625df1eb2fc766af2f8110c2bbc5065c56b2252c4f6b6ccb501ff"
+  }
+}

@@ -304,10 +304,14 @@ function Detail({ k, id, cmd }: { k: string; id: string; cmd: (c: Command) => vo
           .map((n) => {
             const t = linked[n],
               v = t ? data[t]?.find((x) => x.id === r[n]) : null
+            const rawVal = n === 'acceptance' && (!r[n] || (typeof r[n] === 'object' && !Array.isArray(r[n]) && !Object.keys(r[n]).length))
+              ? (r.objectiveSpec?.acceptance ?? r[n])
+              : r[n]
+            const showVal = rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal) && !Object.keys(rawVal).length ? '—' : rawVal
             return (
               <div className="pair" key={n}>
                 <dt>{labels[n]}</dt>
-                <dd>{v ? <button onClick={() => go(t, v.id)}>{v.title} ›</button> : pretty(r[n])}</dd>
+                <dd>{v ? <button onClick={() => go(t, v.id)}>{v.title} ›</button> : pretty(showVal)}</dd>
               </div>
             )
           })}
@@ -363,13 +367,23 @@ function Visual({ k, rows }: { k: string; rows: Row[] }) {
   if (['nexus', 'handover-receipts'].includes(k))
     return (
       <div className="links">
-        {rows.slice(0, 6).map((x) => (
-          <button key={x.id} onClick={() => go(k, x.id)}>
-            <b>{zoneName(x.upstream || x.fromZoneId, data.zones)}</b>
-            <i />
-            <b>{zoneName(x.downstream || x.toZoneId, data.zones)}</b>
-          </button>
-        ))}
+        {rows.slice(0, 6).map((x) => {
+          const left =
+            k === 'nexus'
+              ? String(x.sourceNodeId || x.upstream || x.nodeType || x.title)
+              : zoneName(x.upstream || x.fromZoneId, data.zones)
+          const right =
+            k === 'nexus'
+              ? String(x.targetNodeId || x.downstream || x.refId || stateLabel(x.state) || x.desc || '节点')
+              : zoneName(x.downstream || x.toZoneId, data.zones)
+          return (
+            <button key={x.id} onClick={() => go(k, x.id)}>
+              <b>{left}</b>
+              <i />
+              <b>{right}</b>
+            </button>
+          )
+        })}
       </div>
     )
   if (['devices', 'library/memories', 'skills', 'agents', 'zones', 'telemetry'].includes(k)) {
@@ -378,12 +392,14 @@ function Visual({ k, rows }: { k: string; rows: Row[] }) {
         <div className="radar smallMap">
           {rows.slice(0, 10).map((x, i) => {
             const a = i * 2.4,
-              rad = (i ? 25 + 11 * (i % 2) : 0) * scale
+              rad = (i ? 22 + 9 * (i % 2) : 0) * scale,
+              lx = Math.max(18, Math.min(82, 50 + Math.cos(a) * rad)),
+              ty = Math.max(16, Math.min(84, 50 + Math.sin(a) * rad))
             return (
               <button
                 key={x.id}
                 onClick={() => go(k, x.id)}
-                style={{ left: 50 + Math.cos(a) * rad + '%', top: 50 + Math.sin(a) * rad + '%' }}
+                style={{ left: lx + '%', top: ty + '%' }}
               >
                 <i className={'dot ' + severity(x.state)} />
                 {x.title}

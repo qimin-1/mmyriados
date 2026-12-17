@@ -53,6 +53,8 @@ class EdgeUploaderService : Service() {
 
     private var socket: WebSocket? = null
     private var deviceId: String = ""
+    /** Credential the current socket was opened with; changes mean a re-pair. */
+    private var activeCredential: String? = null
 
     /**
      * The single telemetry/heartbeat loop.
@@ -74,6 +76,8 @@ class EdgeUploaderService : Service() {
 
     /** Reconnect delay, doubling per failure up to [MAX_BACKOFF_MS]. */
     private var nextDelayMs = BACKOFF_BASE_MS
+    private val bootId = java.util.UUID.randomUUID().toString()
+    private val frameSeq = java.util.concurrent.atomic.AtomicLong(1L)
 
     /**
      * Set when the server rejects the credential (4001/4003).
@@ -95,6 +99,28 @@ class EdgeUploaderService : Service() {
          * reconnect problem, not a crash that takes the queue with it.
          */
         ensureForeground()
+
+        /*
+         * A re-pair writes a new server/credential while this service may still be
+         * running with the old socket. `onStartCommand` only called connect() when
+         * socket == null, so pairing a new server left the uploader attached to the
+         * previous town and `fatalAuth` from an old revoked credential blocked any
+         * retry. Notice the change, drop the old socket (its callbacks are ignored
+         * by the identity guards below), and connect with the new credential.
+         */
+        val storedCredential = CredentialStore(applicationContext).credential
+        if (activeCredential != null && storedCredential != activeCredential) {
+            fatalAuth = false
+            attempt = 0
+            nextDelayMs = BACKOFF_BASE_MS
+            telemetryJob?.cancel()
+            telemetryJob = null
+            val old = socket
+            socket = null
+            connected.set(false)
+            activeCredential = null
+            old?.close(1000, "credential changed")
+        }
 
         if (intent?.action == ACTION_DRAIN) {
             /*
@@ -201,6 +227,7 @@ class EdgeUploaderService : Service() {
             return
         }
         deviceId = device
+        activeCredential = credential
 
         val wsUrl = serverUrl.replaceFirst("http", "ws") + "/ws/edge"
         val request = Request.Builder()
@@ -210,6 +237,10 @@ class EdgeUploaderService : Service() {
 
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (socket !== webSocket) {
+                    webSocket.close(1000, "superseded")
+                    return
+                }
                 /*
                  * The upgrade says nothing about the credential — the server sends
                  * 101 before it validates. The backoff is reset on the first frame
@@ -218,6 +249,9 @@ class EdgeUploaderService : Service() {
                 connected.set(true)
                 webSocket.send(
                     JSONObject()
+                        .put("v", 1)
+                        .put("bootId", bootId)
+                        .put("seq", frameSeq.getAndIncrement())
                         .put("type", "EDGE_HELLO")
                         .put("deviceId", deviceId)
                         .put("deviceType", "ANDROID_PIXEL_APP")
@@ -230,16 +264,43 @@ class EdgeUploaderService : Service() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (socket !== webSocket) return
                 // A frame from the server is proof the handshake passed validation.
                 attempt = 0
                 nextDelayMs = BACKOFF_BASE_MS
                 val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
                 when (frame.optString("type")) {
+                    "EDGE_WELCOME", "EDGE_POLICY_CHANGED" -> {
+                        scope.launch { drainOnce() }
+                    }
+                    "EDGE_NACK" -> {
+                        val retryable = frame.optBoolean("retryable", true)
+                        val eventKey = frame.optString("eventKey")
+                        if (!retryable && eventKey.isNotBlank()) {
+                            scope.launch { TownDatabaseProvider.get(applicationContext).pendingEvents().ack(eventKey) }
+                        }
+                    }
+                    "EDGE_REVOKED" -> {
+                        fatalAuth = true
+                        telemetryJob?.cancel()
+                        telemetryJob = null
+                        webSocket.close(1000, "device revoked")
+                    }
+                    "ASSIST_REQUEST" -> {
+                        val reply = JSONObject()
+                            .put("v", 1)
+                            .put("type", "ASSIST_RESULT")
+                            .put("handoffId", frame.optString("handoffId"))
+                            .put("taskId", frame.optString("taskId"))
+                            .put("outcome", "ACKED_BY_PIXEL")
+                        runCatching { webSocket.send(reply.toString()) }
+                    }
                     "EDGE_ACK" -> {
                         val id = frame.optString("idempotencyId")
                         if (id.isNotBlank()) {
                             scope.launch {
                                 TownDatabaseProvider.get(applicationContext).pendingEvents().ack(id)
+                                drainOnce()
                             }
                         }
                     }
@@ -304,6 +365,7 @@ class EdgeUploaderService : Service() {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (socket !== webSocket) return
                 connected.set(false)
                 socket = null
                 attempt += 1
@@ -311,6 +373,7 @@ class EdgeUploaderService : Service() {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (socket !== webSocket) return
                 connected.set(false)
                 socket = null
                 /*
@@ -420,6 +483,10 @@ class EdgeUploaderService : Service() {
 
     private fun toFrame(event: PendingEvent): String =
         JSONObject()
+            .put("v", 1)
+            .put("bootId", bootId)
+            .put("seq", frameSeq.getAndIncrement())
+            .put("eventKey", event.idempotencyId)
             .put("type", "EDGE_EVENT")
             .put("deviceId", deviceId)
             .put("idempotencyId", event.idempotencyId)

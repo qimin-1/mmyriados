@@ -10,3 +10,4 @@ export * from './router.js';
 export * from './internal-proxy.js';
 export * from './streaming.js';
 export * from './normalize-base-url.js';
+export * from './credential-pool.js';

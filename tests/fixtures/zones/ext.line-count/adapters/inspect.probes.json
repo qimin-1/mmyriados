@@ -1,0 +1,27 @@
+{
+  "schema": "1.0",
+  "zoneId": "ext.line-count",
+  "probes": [
+    {
+      "id": "ready",
+      "kind": "PACKAGE_READY",
+      "plane": "INSPECTION",
+      "timeoutSec": 3,
+      "expect": {
+        "eq": true
+      }
+    },
+    {
+      "id": "verify_count",
+      "kind": "REFERENCE_CHECK",
+      "plane": "INSPECTION",
+      "checker": "builtin.line_count_v1",
+      "source": "input.artifact",
+      "actual": "result.lines",
+      "timeoutSec": 5,
+      "expect": {
+        "compare": "EQUAL"
+      }
+    }
+  ]
+}

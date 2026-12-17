@@ -152,3 +152,43 @@ test('blank dismissal clears all overlays without requesting a camera reset', ()
   dismiss()
   assert.equal(town().screen.length, 0)
 })
+
+test('V7.2 normalize keeps real IDs (no row-0) and human titles across resources', () => {
+  const { normalize } = boot('v72')
+  const c = normalize('concierge', { item_id: 'itm-1', title: '交水电费', status: 'UPCOMING' }, 0)
+  assert.equal(c.id, 'itm-1')
+  assert.equal(c.noRef, false)
+  const s = normalize('vault/secrets', { secret_alias: 'openai-main', display_name: 'OpenAI Key' }, 0)
+  assert.equal(s.id, 'openai-main')
+  assert.equal(s.noRef, false)
+  const d = normalize('library/docs', { document_id: 'doc-9', title: '手册' }, 0)
+  assert.equal(d.id, 'doc-9')
+  assert.equal(d.noRef, false)
+  const sc = normalize('schedules', { schedule_id: 'sch-1', wake_reason: '夜间巡检', enabled: false, version: 2 }, 0)
+  assert.equal(sc.id, 'sch-1')
+  assert.equal(sc.title, '夜间巡检')
+  assert.equal(sc.state, 'PAUSED')
+  assert.equal(sc.version, 2)
+  const q = normalize('quota', { scope_type: 'MAYOR_RESERVE_POOL', scope_id: 'RESERVE', ledger_date: '2026-12-16' }, 0)
+  assert.equal(q.noRef, false)
+})
+
+test('V7.2 defaults pre-fills edit forms from normalized snake_case/nested entities', () => {
+  const { defaults } = boot('v72')
+  const td = defaults({
+    k: 'tasks',
+    a: 'edit',
+    r: { title: 'T1', targetZoneId: 'zone.citadel', objectiveSpec: { objective: 'Do X', capability: 'shell', acceptance: ['OK'] } },
+  })
+  assert.equal(td.objective, 'Do X')
+  assert.equal(td.capability, 'shell')
+  assert.equal(td.acceptance, 'OK')
+  const sd = defaults({
+    k: 'schedules',
+    a: 'edit',
+    r: { wakeReason: 'Patrol', cronExpr: '0 */2 * * *', targetAgentId: 'mayor', perRunTokenBudget: 50000 },
+  })
+  assert.equal(sd.title, 'Patrol')
+  assert.equal(sd.expression, '0 */2 * * *')
+  assert.equal(sd.targetRef, 'mayor')
+})

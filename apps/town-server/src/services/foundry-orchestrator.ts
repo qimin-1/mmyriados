@@ -1,3 +1,4 @@
+import { syncFoundryZoneOutcome } from './v72-engine-hooks.js';
 /**
  * zone.foundry orchestrator: wish -> validated, hot-mounted zone.
  *
@@ -309,7 +310,7 @@ export class FoundryOrchestrator {
         );
 
         // ---- 5. publish ------------------------------------------------
-        const published = await this.publishZone(task.zoneSlug, zoneDir, task.title, task.taskId);
+        const published = await this.publishZone(task.zoneSlug, zoneDir, task.title, task.taskId, round);
         if (!published.ok) {
           // A parked registration is not a failed round: the caller keeps the task
           // waiting on the approval instead of feeding it to the heal ladder.
@@ -397,6 +398,7 @@ export class FoundryOrchestrator {
     zoneDir: string,
     title: string,
     taskId: string,
+    round?: number,
   ): Promise<{ ok: boolean; zoneId?: string; reason?: string; pendingApprovalId?: string }> {
     const zoneId = `zone-ext-${zoneSlug}`;
     const zonesRoot = path.join(this.deps.dataDir, 'zones');
@@ -640,6 +642,22 @@ export class FoundryOrchestrator {
       ...(zoneRow ? { zone: zoneRow } : {}),
     });
 
+    await syncFoundryZoneOutcome(this.deps.pool, this.deps.wsHub, {
+      taskId,
+      zoneId,
+      title,
+      success: true,
+      ...(round !== undefined ? { rounds: round } : {}),
+      report: {
+        kind: 'LIVE_BUILD',
+        status: 'READY',
+        rounds: round ?? null,
+        zoneId,
+        taskId,
+        title,
+        smokePassed: true,
+      },
+    });
     return { ok: true, zoneId };
   }
 

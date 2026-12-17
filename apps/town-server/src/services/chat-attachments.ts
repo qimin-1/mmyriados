@@ -13,6 +13,15 @@
 import crypto from 'node:crypto';
 
 import type { DepotService } from '@ai-town/zone-gateway';
+import { parseImageMeta } from './depot-probe.js';
+
+/** Minimal DB surface for duplicate detection; optional so tests need no database. */
+export interface AttachmentPool {
+  query(
+    sql: string,
+    values?: unknown[],
+  ): Promise<{ rows: Array<Record<string, unknown>> }>;
+}
 
 /** Uploaded attachment, as it appears in the prompt. */
 export interface ResolvedAttachment {
@@ -21,6 +30,7 @@ export interface ResolvedAttachment {
   readonly bytes: number;
   readonly uri: string;
   readonly sha256: string;
+  readonly warnings?: readonly string[];
 }
 
 /** The subset of an inbound attachment this module understands. */
@@ -54,7 +64,7 @@ export function sha256FromDepotUri(uri: string): string | null {
 export async function storeAttachment(
   depot: DepotService,
   input: InboundAttachment,
-  context: { readonly zoneId: string; readonly taskId?: string },
+  context: { readonly zoneId: string; readonly taskId?: string; readonly pool?: AttachmentPool },
 ): Promise<{ ok: true; attachment: ResolvedAttachment } | { ok: false; reason: string }> {
   const name = typeof input.name === 'string' && input.name.length > 0 ? input.name : 'attachment';
   const mime =
@@ -102,6 +112,28 @@ export async function storeAttachment(
       ...(context.taskId ? { producerTaskId: context.taskId } : {}),
       buffer,
     });
+    const sha256 =
+      artifact.sha256Hash ?? crypto.createHash('sha256').update(buffer).digest('hex');
+    const warnings: string[] = [];
+    const image = parseImageMeta(buffer);
+    if (
+      image &&
+      image.width !== undefined &&
+      image.height !== undefined &&
+      ((image.width <= 2 && image.height <= 2) || buffer.byteLength <= 200)
+    ) {
+      warnings.push(`疑似占位图（${String(image.width)}×${String(image.height)}，${String(buffer.byteLength)} 字节）`);
+    }
+    if (context.pool) {
+      const dup = await context.pool
+        .query(
+          'SELECT COUNT(*)::int AS n FROM depot_artifacts WHERE sha256_hash = $1 AND artifact_uri <> $2',
+          [sha256, artifact.artifactUri],
+        )
+        .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
+      const count = Number(dup.rows[0]?.['n'] ?? 0);
+      if (count > 0) warnings.push(`与另外 ${String(count)} 个已入库文件哈希相同`);
+    }
     return {
       ok: true,
       attachment: {
@@ -109,7 +141,8 @@ export async function storeAttachment(
         mime,
         bytes: buffer.byteLength,
         uri: artifact.artifactUri,
-        sha256: artifact.sha256Hash ?? crypto.createHash('sha256').update(buffer).digest('hex'),
+        sha256,
+        ...(warnings.length > 0 ? { warnings } : {}),
       },
     };
   } catch (err) {
@@ -133,7 +166,8 @@ export function attachmentsPromptBlock(attachments: readonly ResolvedAttachment[
   const lines = attachments.map(
     (a) =>
       `- ${a.name}（${a.mime}${a.bytes > 0 ? `, ${String(a.bytes)} 字节` : ''}）` +
-      `：${a.uri}`,
+      `：${a.uri}` +
+      (a.warnings && a.warnings.length > 0 ? `（${a.warnings.join('；')}）` : ''),
   );
   return (
     '\n主人本轮附带了以下文件，已经存入 Depot（内容寻址、只读）：\n' +
@@ -148,6 +182,7 @@ export interface StoredAttachmentRow {
   readonly mime: string;
   readonly uri: string;
   readonly bytes: number;
+  readonly warnings?: readonly string[];
 }
 
 /**
@@ -161,6 +196,7 @@ export async function ingestAttachments(
   depot: DepotService,
   raw: readonly unknown[],
   zoneId: string,
+  options: { readonly pool?: AttachmentPool } = {},
 ): Promise<
   | { ok: true; rows: StoredAttachmentRow[]; promptBlock: string }
   | { ok: false; reason: string }
@@ -168,7 +204,10 @@ export async function ingestAttachments(
   const rows: StoredAttachmentRow[] = [];
   const resolved: ResolvedAttachment[] = [];
   for (const item of raw) {
-    const stored = await storeAttachment(depot, item as InboundAttachment, { zoneId });
+    const stored = await storeAttachment(depot, item as InboundAttachment, {
+      zoneId,
+      ...(options.pool ? { pool: options.pool } : {}),
+    });
     if (!stored.ok) return { ok: false, reason: stored.reason };
     resolved.push(stored.attachment);
     rows.push({
@@ -176,6 +215,7 @@ export async function ingestAttachments(
       mime: stored.attachment.mime,
       uri: stored.attachment.uri,
       bytes: stored.attachment.bytes,
+      ...(stored.attachment.warnings ? { warnings: stored.attachment.warnings } : {}),
     });
   }
   return { ok: true, rows, promptBlock: attachmentsPromptBlock(resolved) };

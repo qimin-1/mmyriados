@@ -21,6 +21,7 @@ import {
   parkTaskForModel,
   releaseAgentForModel,
 } from './model-park.js';
+import { recordFoundryTaskTokens, recordTaskStartV72 } from './v72-engine-hooks.js';
 
 /**
  * Parks a task and its worker in `SUSPENDED_QUOTA`.
@@ -292,6 +293,7 @@ export class TaskExecutor {
         return;
       }
       await enterZone(this.deps.pool, agent.agent_id, task.target_zone_id, task.task_id);
+      await recordTaskStartV72(this.deps.pool, { taskId: task.task_id, agentId: agent.agent_id, zoneId: task.target_zone_id, attempt: (task as { attempt?: number }).attempt ?? 1 }).catch(() => undefined);
       this.deps.wsHub.publishVisual('SESSION_CONNECTING', {
         agentId: agent.agent_id,
         fromZoneId: agent.current_zone_id,
@@ -520,6 +522,9 @@ export class TaskExecutor {
         kind,
         ...(repoUrl ? { repoUrl } : {}),
       });
+      // The author's model calls are metered to this task through the proxy;
+      // mirror that settled spend onto the task row before settling it.
+      await recordFoundryTaskTokens(this.deps.pool, task.task_id).catch(() => 0);
       if (result.ok) {
         await completeTask(this.deps.pool, task.task_id);
         await releaseAgent(this.deps.pool, agent.agent_id);

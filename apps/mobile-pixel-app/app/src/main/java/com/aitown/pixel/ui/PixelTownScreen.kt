@@ -77,6 +77,9 @@ fun PixelTownScreen() {
     var agents by remember { mutableStateOf(emptyList<AgentDto>()) }
     var connLabel by remember { mutableStateOf("离线") }
     var paired by remember { mutableStateOf(store.isPaired) }
+    // Observable credential: re-pairing without restarting the process must
+    // reconnect both websockets, not keep streaming with the old server's secret.
+    var credential by remember { mutableStateOf(store.credential) }
 
     var permissionItems by remember { mutableStateOf(PermissionInspector.items(context)) }
     var approvalRefresh by remember { mutableIntStateOf(0) }
@@ -129,7 +132,6 @@ fun PixelTownScreen() {
             }
     }
 
-    val credential = store.credential
     /*
      * `drawerOpen` is part of the key on purpose: the pulse rate rides in the
      * websocket URL, so switching from 500ms to 150ms is a reconnect. The effect
@@ -137,12 +139,13 @@ fun PixelTownScreen() {
      * would keep the idle cadence and the 150ms control would be a no-op.
      */
     LaunchedEffect(credential, paired, drawerOpen) {
-        if (!paired || credential.isNullOrBlank()) {
+        val activeCredential = credential
+        if (!paired || activeCredential.isNullOrBlank()) {
             connLabel = "未配对"
             return@LaunchedEffect
         }
         val rate = if (drawerOpen) TownClient.PulseRate.DRAWER else TownClient.PulseRate.MOBILE
-        TownClient(context).stream(credential, rate).collect { state ->
+        TownClient(context).stream(activeCredential, rate).collect { state ->
             when (state) {
                 is TownClient.State.Live -> {
                     zones = state.snapshot.zones
@@ -190,6 +193,14 @@ fun PixelTownScreen() {
                 }
                 is TownClient.State.CyberPulse -> {
                     matrixLines = (matrixLines + state.text).takeLast(40)
+                }
+                is TownClient.State.WorkEvent -> {
+                    matrixLines = (matrixLines + "[${state.type}] ${state.resourceRef} -> ${state.state}").takeLast(40)
+                }
+                is TownClient.State.AlertEvent -> {
+                    matrixLines = (matrixLines + "[ALERT:${state.type}] ${state.reason}").takeLast(40)
+                    if (state.type == "APPROVAL_DECIDED") approvalRefresh += 1
+                    if (state.type == "TOWN_STOPPED") connLabel = "全镇急停"
                 }
             }
         }
@@ -264,10 +275,14 @@ fun PixelTownScreen() {
                     paired = paired,
                     store = store,
                     onPaired = {
+                        credential = store.credential
                         paired = true
                         EdgeUploaderService.start(context)
                     },
-                    onUnpaired = { paired = false },
+                    onUnpaired = {
+                        credential = null
+                        paired = false
+                    },
                 )
                 5 -> Column(
                     modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -520,7 +535,10 @@ private fun PairingPanel(
             busy = false
             result.onSuccess { response ->
                 store.save(
-                    serverUrl = serverUrl,
+                    // Persist the normalised base, not the raw typed string: a
+                    // trailing slash or pasted `/api` path would otherwise make
+                    // the edge socket URL `ws://host//ws/edge` or `.../api/ws/edge`.
+                    serverUrl = runCatching { PairingApi.normalizeBase(serverUrl) }.getOrDefault(serverUrl),
                     deviceId = response.deviceId,
                     clientSecret = response.clientSecret,
                     credential = response.credential,

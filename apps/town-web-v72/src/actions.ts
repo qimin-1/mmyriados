@@ -48,7 +48,7 @@ export interface Command {
   seed?: Row
 }
 const fields: Row = {
-  tasks: 'title! objective! zoneId! capability! acceptance! agentId campaignId tokenLimit deadline inputs',
+  tasks: 'title! objective! zoneId! capability! acceptance! agentId! campaignId tokenLimit deadline inputs',
   campaigns: 'title! rawGoal! ownerAgentId! scope! trigger! metrics! stopRule! reviewAt! budget! notify!',
   schedules: 'title! timezone! mode! expression runAt targetRef! misfire! zoneId tokenLimit kind!',
   intakes: 'sourceRef! goal! acceptance! capabilityHint inputs deadline',
@@ -100,6 +100,37 @@ const fields: Row = {
   'config/save': 'key! value!',
   'config/preview': 'key! value!',
   'auth/change-password': 'oldPassword! newPassword!',
+  'library/playbooks/correct-score': 'delta! reason',
+  'endpoints/clone': 'newEndpointId! displayName!',
+  'models/clone': 'targetEndpointId! newModelId!',
+  'quota/reserve-grant': 'scopeType! scopeId! amount!',
+  'quota/import-statement': 'entries!',
+  'quota/reconcile': 'entries!',
+  'tasks/inspect': 'reviewerAgentId! zoneId! probeType',
+  'campaigns/validate': 'graph!',
+  'campaigns/publish-plan': 'graph!',
+  'campaigns/merge-preview': 'sourceCampaignId!',
+  'campaigns/merge': 'sourceCampaignId! previewDigest reason',
+  'business-intents/reconcile': 'observedState! reason',
+  'deliveries/reconcile': 'outcome! reason',
+  'library/docs/upload': 'title! content! category',
+  'skills/ignore-until': 'until!',
+  'archives/correction': 'correctionOf! content! reason',
+  'nexus/preview-blast': 'nodeId! maxDepth',
+  'nexus/confirm-relation': 'edgeId!',
+  'nexus/mark-unrelated': 'edgeId!',
+  'nexus/diagnose': 'targetRef',
+  'changes/verify': 'previewDigest!',
+  'devices/pair': 'deviceType',
+  'input-snapshots/correction-preview': 'candidates!',
+  'input-snapshots/correct': 'candidates! reason!',
+  'resource-conflicts/resolve': 'selectedAction! currentFactRev! reason',
+  'config/restore': 'targetRev!',
+  'foundry/import-package': 'wishKey! packageDigest! sourceRef!',
+  'zones/upgrade': 'releaseId!',
+  'releases/trial': 'trialRef! capability',
+  'depot/share': 'recipientRef!',
+  'incidents/create': 'fingerprint! severity ownerAgentId deadline impact',
 }
 const shared: Row = {
   move: 'gridX! gridZ!',
@@ -116,7 +147,7 @@ const shared: Row = {
   'confirm-pair': 'pairId! confirmationRef!',
   'resume-preview': 'scope!',
   snooze: 'runAt!',
-  price: 'currency! value!',
+  price: 'currency! input! output!',
   reschedule: 'runAt!',
   select: 'candidateId!',
   'import-package': 'sourceRef!',
@@ -269,56 +300,141 @@ export const fieldNames: Row = {
   order: '排序后的编号',
   oldPassword: '原密码',
   newPassword: '新密码',
+  delta: '评分调整幅度（如 -0.2）',
+  newEndpointId: '新渠道编号',
+  targetEndpointId: '目标渠道',
+  newModelId: '新模型编号',
+  reviewerAgentId: '验收镇民',
+  probeType: '检查类型',
+  graph: '流程计划',
+  sourceCampaignId: '源目标',
+  observedState: '观察结论',
+  outcome: '核实结果',
+  until: '忽略至',
+  correctionOf: '被更正事件',
+  nodeId: '节点',
+  maxDepth: '深度',
+  edgeId: '关联边',
+  candidates: '候选材料',
+  selectedAction: '选定处理',
+  currentFactRev: '当前事实版本',
+  targetRev: '目标版本',
+  releaseId: '目标版本',
+  wishKey: '造区标识',
+  packageDigest: '包摘要',
+  fingerprint: '指纹',
+  severity: '级别',
+  recipientRef: '接收方',
+  input: '输入单价',
+  output: '输出单价',
+  category: '分类',
+  deviceType: '设备类型',
 }
 export const refs: Row = {
   agentId: 'agents',
   newAgentId: 'agents',
   supervisorId: 'agents',
   ownerAgentId: 'agents',
+  reviewerAgentId: 'agents',
   zoneId: 'zones',
   modelId: 'models',
   endpointId: 'endpoints',
+  targetEndpointId: 'endpoints',
   campaignId: 'campaigns',
+  sourceCampaignId: 'campaigns',
   deviceId: 'devices',
   backupId: 'backups',
 }
 export const numbers =
-  'budget priority tokenLimit maxActionSlots perCall perDay duration amount decisionRev expectedVersion gridX gridZ diagnosticBudget'.split(
+  'delta budget priority tokenLimit maxActionSlots perCall perDay duration amount decisionRev expectedVersion gridX gridZ diagnosticBudget maxDepth targetRev correctionOf'.split(
     ' ',
   )
-export const dates = 'deadline reviewAt runAt validTo expiresAt'.split(' ')
+export const dates = 'deadline reviewAt runAt validTo expiresAt until'.split(' ')
 export const arrays =
   'acceptance metrics participants tests purposes inputs tags evidenceRefs answers requiredCapabilities order'.split(
     ' ',
   )
-export const jsons = ['changes', 'limits', 'batchPlan']
+export const jsons = ['changes', 'limits', 'batchPlan', 'entries', 'candidates', 'graph', 'selectedAction']
+function toLocalInput(v: any): string {
+  if (typeof v !== 'string' || !v) return ''
+  const d = new Date(v)
+  if (!Number.isFinite(d.getTime())) return ''
+  return d.toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' }).replace(' ', 'T').slice(0, 16)
+}
+function editFieldVal(k: string, n: string, r?: Row): any {
+  if (!r) return undefined
+  if (k === 'campaigns' && (n === 'scope' || n === 'stopRule') && r[n] != null) {
+    let obj = r[n]
+    for (let i = 0; i < 3; i += 1) {
+      if (typeof obj === 'string' && obj.trim().startsWith('{')) {
+        try { obj = JSON.parse(obj) } catch { break }
+      } else if (obj && typeof obj === 'object') {
+        obj = n === 'scope' ? (obj.note ?? obj.target ?? '') : (obj.rule ?? '')
+      } else break
+    }
+    return obj
+  }
+  if (r[n] !== undefined && r[n] !== null) {
+    if (dates.includes(n)) return toLocalInput(r[n])
+    if (k === 'endpoints' && n === 'name' && r.displayName) return r.displayName
+    if (k === 'library/playbooks' && n === 'title' && r.pitfallWarning) return r.pitfallWarning
+    if (k === 'skills' && n === 'title' && r.displayName) return r.displayName
+    if (k === 'schedules' && n === 'title' && r.wakeReason) return r.wakeReason
+    return r[n]
+  }
+  const spec = r.objectiveSpec && typeof r.objectiveSpec === 'object' ? r.objectiveSpec : {}
+  const map: Row = {
+    tasks: { objective: spec.objective, capability: spec.capability, acceptance: spec.acceptance, zoneId: r.targetZoneId, tokenLimit: r.virtualTokenLimit, deadline: toLocalInput(r.deadline ?? spec.deadline) },
+    campaigns: {
+      rawGoal: r.userRawGoal,
+      trigger: typeof r.triggerSpec === 'object' ? (r.triggerSpec.expression ?? '') : r.triggerSpec,
+      metrics: r.outcomeMetricsJson?.metrics ?? r.outcomeMetricsJson,
+      stopRule: typeof r.stopRule === 'object' ? (r.stopRule.rule ?? '') : r.stopRule,
+      reviewAt: toLocalInput(r.reviewAt),
+      budget: r.dailyTokenBudget,
+      notify: typeof r.notification === 'object' ? (r.notification.channel ?? '') : r.notification,
+      scope: typeof r.scope === 'object' ? (r.scope.note ?? '') : r.scope,
+    },
+    schedules: { title: r.wakeReason, mode: r.cronExpr ? 'CRON' : (r.mode ?? 'ONCE'), expression: r.cronExpr, targetRef: r.targetAgentId, tokenLimit: r.perRunTokenBudget, misfire: r.misfire },
+    endpoints: { name: r.displayName, protocol: r.protocolType, baseUrl: r.baseUrl, secretRef: r.apiKeyVaultRef },
+    models: { name: r.modelName, kind: r.modelKind, priority: r.priorityWeight, tags: r.routingTags },
+    'library/playbooks': { title: r.pitfallWarning, problem: r.whenScenario, solution: r.provenSolution ?? r.doRule },
+    skills: { title: r.displayName, sourceRef: r.fullSkillMarkdown, scope: r.domainCategory },
+    prompts: { content: r.activePromptText ?? r.content ?? r.text ?? r.templateBody },
+    'sensor-rules': { condition: r.conditions?.expression ?? r.conditions, duration: r.durationSec, quiet: r.silenceSec, scope: r.scope?.target ?? r.scope },
+    concierge: { kind: r.category, trigger: toLocalInput(r.nextDueAt) },
+    devices: { name: r.label },
+    incidents: { ownerAgentId: r.ownerRef, deadline: toLocalInput(r.dueAt) },
+  }
+  return map[k]?.[n]
+}
 export function defaults(cmd: Command) {
   const { k, r, a, seed } = cmd
   const init: Row = {
     timezone: 'Asia/Shanghai',
     currency: 'CNY',
-    mode: k === 'schedules' ? 'CRON' : '',
-    kind: k === 'schedules' ? 'USER_CUSTOM' : '',
+    mode: k === 'schedules' ? 'CRON' : k === 'spend-mandates' ? 'STANDING' : '',
+    kind: k === 'schedules' ? 'USER_CUSTOM' : k === 'models' ? 'CHAT' : k === 'concierge' ? 'REMINDER' : k === 'privacy' ? 'EXPORT' : '',
+    protocol: k === 'endpoints' ? 'OPENAI_COMPAT' : '',
     expression: k === 'schedules' ? '0 8 * * *' : '',
     misfire: 'SKIP',
     handoverPolicy: 'WAIT',
     limits: '{}',
     notify: 'INBOX',
     ledgerDate: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
-    scopeType: 'TOWN',
+    scopeType: k === 'quota' ? 'ZONE' : 'TOWN',
+    deviceType: k === 'devices' ? 'ANDROID_PIXEL_APP' : '',
     validTo: '',
     verdict: '',
     reason: '',
+    delta: '-0.2',
   }
   const out: Row = {}
   for (const key of keys(cmd)) {
     const n = key.replace('!', '')
-    const val =
-      seed?.[n] ??
-      (a === 'edit' || ['factsDigest', 'decisionRev', 'evidenceRefs'].includes(n) ? r?.[n] : undefined) ??
-      init[n] ??
-      ''
-    out[n] = Array.isArray(val) ? val.join('\n') : typeof val === 'object' ? JSON.stringify(val) : val
+    const fromRow = a === 'edit' ? editFieldVal(k, n, r) : ['factsDigest', 'decisionRev', 'evidenceRefs'].includes(n) ? r?.[n] : undefined
+    const val = seed?.[n] ?? fromRow ?? init[n] ?? ''
+    out[n] = val == null ? '' : Array.isArray(val) ? val.join('\n') : typeof val === 'object' ? (Object.keys(val).length ? JSON.stringify(val) : '') : val
   }
   return out
 }
@@ -627,7 +743,7 @@ export async function dispatch(c: Command, b: Row, key: string) {
     a === 'edit' || a === 'save' ? 'PATCH' : a === 'delete' ? 'DELETE' : 'POST',
     b,
     key,
-    legacy ? undefined : r?.version,
+    legacy ? undefined : (r?.version ?? (k === 'config' && a === 'save' ? town().data.config?.[0]?.version : undefined)),
   )
   town().record('[ACK] ' + k + '.' + a + '  ' + (res.state || 'received'))
   if (k !== 'auth') void loadRows(k)

@@ -49,7 +49,26 @@ export async function inspectProbeTool(
     };
   }
   const workspaceRoot = path.resolve(deps.workspaceRoot);
-  const workspace = path.resolve(workspaceRoot, agent.zoneId, 'tasks', targetTaskId);
+  /*
+   * A cross-zone query names another task: the workspace lives under the task's
+   * target zone, not the asker's current zone. Looking under the asker's zone
+   * answered "empty or absent" for every colleague's task, which is what left
+   * Sentinel and Nexus unable to verify work done in another zone.
+   */
+  let workspaceZoneId = agent.zoneId;
+  if (toolName === 'inspect_workspace_diff' || toolName === 'inspect_terminal_tail') {
+    try {
+      const owner = await deps.pool.query<{ target_zone_id: string | null }>(
+        'SELECT target_zone_id FROM tasks WHERE task_id = $1 LIMIT 1',
+        [targetTaskId],
+      );
+      const zone = owner.rows[0]?.target_zone_id;
+      if (typeof zone === 'string' && zone.length > 0) workspaceZoneId = zone;
+    } catch {
+      // Invalid id or missing row: fall back to the caller's zone below.
+    }
+  }
+  const workspace = path.resolve(workspaceRoot, workspaceZoneId, 'tasks', targetTaskId);
 
   // The task id can arrive from the model, so the probe must not read outside
   // the workspace root it was given.

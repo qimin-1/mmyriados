@@ -48,6 +48,16 @@ export interface DecideApprovalInput {
     readonly title: string;
     readonly taskId: string;
   }) => Promise<{ ok: boolean; zoneId?: string; reason?: string }>;
+  /**
+   * Executes a Home Assistant service call once its parked approval is granted.
+   * The route that created the approval did not perform anything; without this
+   * hook an owner's APPROVED verdict on a guarded service call was a no-op.
+   */
+  readonly executeHaServiceCall?: (input: {
+    readonly domain: string;
+    readonly service: string;
+    readonly entityId: string;
+  }) => Promise<{ ok: boolean; response?: string; error?: string; message?: string }>;
 }
 
 export interface DecideApprovalResult {
@@ -61,6 +71,11 @@ export interface DecideApprovalResult {
     readonly agentDispatched?: string;
     /** Set when the approval published a parked zone package. */
     readonly zonePublished?: string;
+    /** Decision item closed because its linked approval was decided. */
+    readonly decisionClosed?: string;
+    /** Set when an approved HA_SERVICE_CALL really reached Home Assistant. */
+    readonly haServiceCalled?: string;
+    readonly haServiceCallError?: string;
   };
 }
 
@@ -237,7 +252,35 @@ export async function decideApprovalTx(
     taskResumed?: string;
     agentDispatched?: string;
     zonePublished?: string;
+    decisionClosed?: string;
+    haServiceCalled?: string;
+    haServiceCallError?: string;
   } = {};
+
+  /*
+   * Close the long-lived decision item whose approval just got a verdict.
+   *
+   * checkAndOpen moved the item to APPROVAL_PENDING and pointed approval_id at
+   * this row, but nothing on the approval side ever moved it back: after the
+   * owner approved or rejected, the item stayed APPROVAL_PENDING and kept
+   * appearing as an open decision forever. Both verdicts close it here, inside
+   * the same transaction as the approval update.
+   */
+  const closedDecision = await tx.query<{ decision_id: string }>(
+    `UPDATE decision_items
+        SET status = 'CLOSED',
+            source_ref = source_ref || jsonb_build_object(
+              'approvalDecision', $2::text,
+              'closedBy', 'approval-decision',
+              'closedAt', NOW()::text
+            ),
+            revision = revision + 1,
+            updated_at = NOW()
+      WHERE approval_id = $1 AND status = 'APPROVAL_PENDING'
+      RETURNING decision_id`,
+    [input.approvalId, input.decision],
+  );
+  if (closedDecision.rows[0]) effects.decisionClosed = closedDecision.rows[0].decision_id;
 
   if (input.decision === 'APPROVED') {
     const frozen = (approval['frozen_call_args'] as Record<string, unknown>) ?? {};
@@ -281,6 +324,33 @@ export async function decideApprovalTx(
         // A refused publish falls through to the resume path, which retries the
         // build: the operator approved, so the work continues rather than stalling.
         effects.zonePublished = undefined;
+      }
+    }
+
+    if (
+      frozen['action'] === 'HA_SERVICE_CALL' &&
+      typeof frozen['domain'] === 'string' &&
+      typeof frozen['service'] === 'string' &&
+      typeof frozen['entityId'] === 'string' &&
+      input.executeHaServiceCall
+    ) {
+      const call: { ok: boolean; response?: string; error?: string; message?: string } = await input
+        .executeHaServiceCall({
+          domain: frozen['domain'],
+          service: frozen['service'],
+          entityId: frozen['entityId'],
+        })
+        .catch((err: unknown) => ({
+          ok: false,
+          error: 'HA_CALL_EXCEPTION',
+          message: err instanceof Error ? err.message : String(err),
+        }));
+      if (call.ok) {
+        effects.haServiceCalled = `${frozen['domain']}.${frozen['service']}:${frozen['entityId']}`;
+      } else {
+        effects.haServiceCallError = `${call.error ?? 'HA_CALL_FAILED'}${
+          call.message ? ': ' + call.message : ''
+        }`.slice(0, 400);
       }
     }
 

@@ -28,6 +28,23 @@ import {
   parkHaServiceCall,
   upsertHaEntityState,
 } from './home-assistant-repo.js';
+import { checkConfiguredUrl } from './configured-url-guard.js';
+
+export interface HaServiceCallInput {
+  readonly domain: string;
+  readonly service: string;
+  readonly entityId: string;
+}
+
+export type HaServiceCallResult =
+  | { readonly ok: true; readonly response: string }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly error: string;
+      readonly message?: string;
+      readonly upstreamStatus?: number;
+    };
 
 /** Autonomy modes in which an actuating call needs approval first. */
 function needsApproval(mode: string): boolean {
@@ -160,6 +177,69 @@ export class HomeAssistantService {
   /** The rows the perception panel shows; newest reading first. */
   async listEntities(): Promise<Array<Record<string, unknown>>> {
     return listHaEntities(this.deps.pool);
+  }
+
+  /**
+   * Performs one Home Assistant service call with the vault token.
+   *
+   * Shared by the direct HTTP route and the approval path so an approved guarded
+   * call actually reaches Home Assistant: the parked branch used to record an
+   * APPROVED approval that nothing ever executed. The token is resolved at call
+   * time and never returned; the bridge URL is re-checked even for stored config.
+   */
+  async executeServiceCall(input: HaServiceCallInput): Promise<HaServiceCallResult> {
+    const config = await this.readConfig();
+    if (!config.url) {
+      return { ok: false, status: 400, error: 'HA_NOT_CONFIGURED', message: 'Home Assistant 地址为空' };
+    }
+    const token = this.deps.vaultCipher.readAll()[config.tokenAlias];
+    if (!token) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'NO_TOKEN',
+        message: `vault 中没有 ${config.tokenAlias}`,
+      };
+    }
+    // HA's REST surface is http(s) while the bridge URL is ws(s).
+    const httpBase = config.url.replace(/^ws/, 'http').replace(/\/api\/websocket\/?$/, '');
+    const callCheck = checkConfiguredUrl(httpBase);
+    if (!callCheck.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'UNSAFE_BRIDGE_URL',
+        message: callCheck.reason ?? 'invalid bridge URL',
+      };
+    }
+    const target = `${httpBase}/api/services/${input.domain}/${input.service}`;
+    try {
+      const res = await fetch(target, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ entity_id: input.entityId }),
+        // A reachable-but-silent bridge must not hold the caller open forever.
+        signal: AbortSignal.timeout(15_000),
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: 502,
+          error: 'HA_REJECTED',
+          upstreamStatus: res.status,
+          message: this.deps.scrubber.scrub(text).slice(0, 400),
+        };
+      }
+      return { ok: true, response: this.deps.scrubber.scrub(text).slice(0, 800) };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'HA_UNREACHABLE',
+        message: this.deps.scrubber.scrub(err instanceof Error ? err.message : String(err)),
+      };
+    }
   }
 
   private async applyState(event: HaStateEvent): Promise<void> {

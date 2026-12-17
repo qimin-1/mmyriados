@@ -26,6 +26,21 @@ import {
   recoverExpectedRun,
   syncExpectedRuns,
 } from '../services/expected-runs.js';
+import {
+  cancelCampaignMerge,
+  mergeCampaigns,
+  previewCampaignMerge,
+  startCampaign,
+  validateCampaignPlanGraph,
+} from '../services/campaign-actions-service.js';
+import {
+  cancelRun,
+  listRunNodes,
+  listRunOutcomes,
+  listRuns,
+  pauseRun,
+  resumeRun,
+} from '../services/workflow-run-controls.js';
 import { eventQueueDispatch, startRun, syncRun, type DispatchPort } from '../services/workflow-runner.js';
 
 const CreateCampaignSchema = z.object({
@@ -158,6 +173,78 @@ export function registerCampaignRoutes(app: FastifyInstance, ctx: TownServerCont
     return { tasks };
   });
 
+
+  app.post('/api/campaigns/:id/validate', async (request, reply) => {
+    const parsed = PlanSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    const check = validateCampaignPlanGraph(parsed.data.graph);
+    if (!check.ok) return reply.code(422).send({ ok: false, issues: check.issues });
+    return { ok: true, order: check.plan.order, depth: check.plan.depth, ends: check.plan.ends };
+  });
+
+  app.post('/api/campaigns/:id/publish-plan', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = PlanSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    try {
+      const result = await publishPlan(ctx.pool, id, parsed.data.graph, parsed.data.publishedBy ?? 'owner');
+      return reply.code(201).send(result);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post('/api/campaigns/:id/start', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = ActionSchema.safeParse(request.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    try {
+      const campaign = await startCampaign(ctx.pool, id, parsed.data.expectedVersion);
+      return { campaign };
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post('/api/campaigns/:id/merge-preview', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z.object({ sourceCampaignId: z.string().uuid() }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    try {
+      return await previewCampaignMerge(ctx.pool, id, parsed.data.sourceCampaignId);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post('/api/campaigns/:id/merge', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = z.object({
+      sourceCampaignId: z.string().uuid(),
+      previewDigest: z.string().optional(),
+      expectedVersion: z.number().int().positive().optional(),
+    }).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
+    try {
+      return await mergeCampaigns(ctx.pool, id, {
+        sourceCampaignId: parsed.data.sourceCampaignId,
+        ...(parsed.data.previewDigest !== undefined ? { previewDigest: parsed.data.previewDigest } : {}),
+        ...(parsed.data.expectedVersion !== undefined ? { expectedVersion: parsed.data.expectedVersion } : {}),
+      });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post('/api/campaigns/:id/cancel-merge', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await cancelCampaignMerge(ctx.pool, id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
   app.post('/api/campaigns/:id/plan', async (request, reply) => {
     const { id } = request.params as { id: string };
     const parsed = PlanSchema.safeParse(request.body);
@@ -234,11 +321,66 @@ export function registerCampaignRoutes(app: FastifyInstance, ctx: TownServerCont
   });
 
   // ---- runs --------------------------------------------------------------
+  app.get('/api/runs', async (request) => {
+    const q = request.query as { campaignId?: string; status?: string; limit?: string };
+    return {
+      runs: await listRuns(ctx.pool, {
+        ...(q.campaignId ? { campaignId: q.campaignId } : {}),
+        ...(q.status ? { status: q.status } : {}),
+        ...(q.limit ? { limit: Number(q.limit) } : {}),
+      }),
+    };
+  });
+
   app.get('/api/runs/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
     const result = await syncRun({ pool: ctx.pool, dispatch }, id);
     if (!result) return reply.code(404).send({ error: 'NOT_FOUND' });
     return result;
+  });
+
+
+  app.post('/api/runs/:id/pause', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { reason?: string };
+    try {
+      return { run: await pauseRun(ctx.pool, id, body.reason) };
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post('/api/runs/:id/resume', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await resumeRun({ pool: ctx.pool, dispatch }, id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.post('/api/runs/:id/cancel', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = (request.body ?? {}) as { reason?: string };
+    try {
+      return { run: await cancelRun(ctx.pool, id, body.reason) };
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  app.get('/api/runs/:id/nodes', async (request) => {
+    const { id } = request.params as { id: string };
+    return { nodes: await listRunNodes(ctx.pool, id) };
+  });
+
+  app.get('/api/runs/:id/outcomes', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      return await listRunOutcomes(ctx.pool, id);
+    } catch (err) {
+      return sendError(reply, err);
+    }
   });
 
   // ---- expected runs (duty list) -----------------------------------------

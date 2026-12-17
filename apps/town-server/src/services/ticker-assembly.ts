@@ -19,6 +19,9 @@ import { sweepOrphanedAsyncParents } from './async-parent-wake.js';
 import { redispatchStrandedQueuedTasks } from './queued-redispatch.js';
 import { syncOpenRuns, type DispatchPort } from './workflow-runner.js';
 import { syncExpectedRuns } from './expected-runs.js';
+import { scanDueWaits } from './autonomy-coordination-service.js';
+import { runV72RuntimeMaintenanceTick } from './v72-engine-hooks.js';
+import { scanUnreconciledDeliveries } from './delivery-intent-service.js';
 import { expireDecisionItems } from './decision-service.js';
 import type { ModelParkQueue } from './model-park.js';
 
@@ -89,6 +92,12 @@ export function createMaintenanceTicker(deps: TickerAssemblyDeps): MaintenanceTi
     },
     // §02.5: an expired item stops being open even if nobody looks at it.
     expireDecisionItems: () => expireDecisionItems(deps.pool),
+    scanDueWaits: async () => {
+      const n = await scanDueWaits(deps.pool);
+      await runV72RuntimeMaintenanceTick(deps.pool, deps.wsHub as never);
+      return n;
+    },
+    scanUnreconciledDeliveries: () => scanUnreconciledDeliveries(deps.pool),
     // Spec 6.3 / 11: the 04:00 sweep and the depot prune were both manual-only.
     runAuditSweep: () => deps.selfHealing.auditSweep(),
     pruneDepot: () => deps.depot.pruneTemporaryArtifacts(7),

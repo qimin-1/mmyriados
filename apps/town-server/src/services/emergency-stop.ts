@@ -93,6 +93,21 @@ export async function writeEmergencyStop(
            updated_at = NOW()`,
       [EMERGENCY_STOP_KEY, JSON.stringify(next), by],
     );
+    const reg = await client.query<{ reg: string | null }>(`SELECT to_regclass('town_control')::text AS reg`);
+    if (reg.rows[0]?.reg) {
+      await client.query(
+        `INSERT INTO town_control (town_id, global_rev, epoch, stop_state, stopped_by, stop_at, updated_at)
+         VALUES ('default', 1, $1, $2, $3, CASE WHEN $4 THEN NOW() ELSE NULL END, NOW())
+         ON CONFLICT (town_id) DO UPDATE SET
+           global_rev = town_control.global_rev + 1,
+           epoch = EXCLUDED.epoch,
+           stop_state = EXCLUDED.stop_state,
+           stopped_by = EXCLUDED.stopped_by,
+           stop_at = CASE WHEN $4 THEN NOW() ELSE town_control.stop_at END,
+           updated_at = NOW()`,
+        [next.epoch, stopped ? 'STOPPED' : 'RUNNING', by, stopped],
+      );
+    }
     await client.query('COMMIT');
     return next;
   } catch (err) {

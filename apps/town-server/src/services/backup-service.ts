@@ -1,3 +1,4 @@
+import { recordBackupExportV72 } from './v72-engine-hooks.js';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -289,6 +290,7 @@ export async function exportTownBackup(
 
     const archiveBuf = await fs.readFile(archivePath);
     const sha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+    await recordBackupExportV72(ctx.pool, ctx.wsHub, archivePath, archiveBuf.byteLength);
 
     return {
       ok: true,

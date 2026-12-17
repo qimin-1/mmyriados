@@ -245,8 +245,18 @@ export async function runToolLoop(
    * such a zone failed with no hint about the cause. The kernel's definition wins:
    * it is the one whose schema the dispatcher's kernel branch actually implements.
    */
+  /*
+   * Zone manifests declare every tool the zone can host, not what this role may
+   * call. Offering the forbidden ones made the model waste hops discovering the
+   * RBAC refusal (measured: a WORKER_NPC on a citadel task called
+   * `upsert_life_concierge_item` and `list_my_schedules` and got refused). Filter
+   * the zone set through the same matrix the dispatcher enforces.
+   */
+  const roleAllowedZoneTools = zoneTools.filter((tool) =>
+    canCallTool(agent.role as AgentRole, tool.function.name),
+  );
   const byName = new Map<string, ToolDefinition>();
-  for (const tool of [...zoneTools, ...kernel]) {
+  for (const tool of [...roleAllowedZoneTools, ...kernel]) {
     byName.set(tool.function.name, tool);
   }
   const tools: ToolDefinition[] = [...byName.values()].sort((a, b) =>

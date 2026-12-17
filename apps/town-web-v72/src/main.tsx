@@ -491,7 +491,7 @@ function App() {
             <Icon size={19} />
             <span>
               {pref.weather === 'auto' && (!weather.weather || sky.isOld)
-                ? '未同步'
+                ? '实景待接'
                 : weathers[sky.weather]}
               {pref.weather === 'auto' && !sky.isOld && weather.temperatureC != null
                 ? ' ' + weather.temperatureC + '°'

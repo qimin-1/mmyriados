@@ -13,6 +13,8 @@ import { classifyPerceptionMessage, toConciergeCategory } from '@ai-town/municip
 import { upsertLifeConciergeItem } from '@ai-town/municipal-zones';
 import type { TownServerContext } from '../context.js';
 import { IpFailureRateLimiter, clientIpFor } from '../services/rate-limiter.js';
+import { clampPulseMs, handleTownClientMessage, projectWorldEvent, scrubRecord, stripSensorWrapper } from './town-hub-projection.js';
+import { handleEdgeV72ControlFrame, recordEdgeEventTx, sendEdgeNack, sendEdgePolicyChanged, sendEdgeRevoked, sendEdgeWelcome } from './edge-protocol-v72.js';
 
 export type TownClientKind = 'web3d' | 'mobile_pixel';
 
@@ -47,22 +49,6 @@ const MOBILE_CYBERPULSE_MS = 500;
  * just mean a stale picture. A request outside the range is clamped rather than refused:
  * a tablet asking for 50ms wants "as fast as possible", not an error.
  */
-const MIN_PULSE_MS = 100;
-const MAX_PULSE_MS = 2000;
-
-function clampPulseMs(raw: unknown, fallback: number): number {
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
-  return Math.min(MAX_PULSE_MS, Math.max(MIN_PULSE_MS, Math.round(parsed)));
-}
-
-const SENSOR_WRAPPER_RE = /<\/?UNTRUSTED_SENSOR_DATA>/g;
-
-/** Removes the model-facing untrusted marker from text shown to the owner. */
-function stripSensorWrapper(value: string): string {
-  return value.replace(SENSOR_WRAPPER_RE, '').trim();
-}
-
 /**
  * Per-address failures allowed on `/ws/edge` before the upgrade is refused. The
  * client fixes stop a current daemon from looping; an old binary still gets gated.
@@ -82,7 +68,23 @@ export class TownWebSocketHub {
 
   /** Drops a paired device's live socket; revoking the row alone left it flowing. */
   disconnectDevice(deviceId: string): boolean {
-    return this.edgeSockets.drop(deviceId);
+    const sock = this.edgeSockets.get(deviceId);
+    if (sock) sendEdgeRevoked(sock, deviceId, 'revoked');
+    const dropped = this.edgeSockets.drop(deviceId);
+    if (dropped) {
+      void this.ctx.pool
+        .query(
+          `UPDATE perception_hot_states SET online_status = 'OFFLINE' WHERE device_id = $1`,
+          [deviceId],
+        )
+        .catch(() => undefined);
+    }
+    return dropped;
+  }
+
+  pushPolicyToEdgeDevice(deviceId: string, policies: Record<string, unknown>): void {
+    const sock = this.edgeSockets.get(deviceId);
+    if (sock) sendEdgePolicyChanged(sock, deviceId, policies);
   }
 
   /** The live socket for one paired device, if it is connected right now. */
@@ -177,29 +179,8 @@ export class TownWebSocketHub {
       type,
       ts: new Date().toISOString(),
       seq: this.seqCounter,
-      payload: this.scrubRecord(payload),
+      payload: scrubRecord(this.ctx.scrubber, payload),
     };
-  }
-
-  private scrubValue(val: unknown): unknown {
-    if (typeof val === 'string') {
-      return this.ctx.scrubber.scrub(val);
-    }
-    if (Array.isArray(val)) {
-      return val.map((item) => this.scrubValue(item));
-    }
-    if (val && typeof val === 'object') {
-      return this.scrubRecord(val as Record<string, unknown>);
-    }
-    return val;
-  }
-
-  private scrubRecord(obj: Record<string, unknown>): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      out[k] = this.scrubValue(v);
-    }
-    return out;
   }
 
   private broadcastEnvelope(envelope: WsEnvelope, filterKind?: TownClientKind): void {
@@ -213,7 +194,15 @@ export class TownWebSocketHub {
   }
 
   publishVisual(type: string, payload: Record<string, unknown>): void {
-    this.broadcastEnvelope(this.nextEnvelope('town.visual.stream', type, payload));
+    const env = this.nextEnvelope('town.visual.stream', type, payload);
+    this.broadcastEnvelope(env);
+    projectWorldEvent(this.ctx.pool, 'town.visual.stream', env);
+  }
+
+  publishWork(type: string, payload: Record<string, unknown>): void {
+    const env = this.nextEnvelope('town.work.stream', type, payload);
+    this.broadcastEnvelope(env);
+    projectWorldEvent(this.ctx.pool, 'town.work.stream', env);
   }
 
   publishChat(type: string, payload: Record<string, unknown>): void {
@@ -221,7 +210,9 @@ export class TownWebSocketHub {
   }
 
   publishAlert(type: string, payload: Record<string, unknown>): void {
-    this.broadcastEnvelope(this.nextEnvelope('town.alert.stream', type, payload));
+    const env = this.nextEnvelope('town.alert.stream', type, payload);
+    this.broadcastEnvelope(env);
+    projectWorldEvent(this.ctx.pool, 'town.alert.stream', env);
   }
 
   publishScreen(type: string, payload: Record<string, unknown>): void {
@@ -231,7 +222,7 @@ export class TownWebSocketHub {
   pushCyberPulse(item: CyberPulseItem): void {
     const scrubbed: CyberPulseItem = {
       kind: item.kind,
-      data: this.scrubRecord(item.data),
+      data: scrubRecord(this.ctx.scrubber, item.data),
     };
     this.pulseSeq += 1;
     for (const kind of ['web3d', 'mobile_pixel'] as const) {
@@ -480,16 +471,13 @@ export class TownWebSocketHub {
       }
 
       socket.on('message', (rawData) => {
-        try {
-          const parsed = JSON.parse(rawData.toString()) as { type?: string };
-          if (parsed.type === 'PING') {
-            socket.send(
-              JSON.stringify(this.nextEnvelope('town.visual.stream', 'PONG', {})),
-            );
-          }
-        } catch {
-          // ignore malformed client frames
-        }
+        void handleTownClientMessage(
+          this.ctx.pool,
+          socket,
+          (ch, t, p) => this.nextEnvelope(ch, t, p),
+          () => this.buildWorldSnapshot(),
+          rawData.toString(),
+        ).catch(() => undefined);
       });
 
       socket.on('close', () => {
@@ -550,21 +538,23 @@ export class TownWebSocketHub {
       // Success clears the failure history.
       this.edgeAuthLimiter.recordSuccess(sourceIp);
       this.edgeSockets.set(deviceId, socket);
+      sendEdgeWelcome(socket, deviceId);
 
       socket.on('message', async (rawData) => {
         try {
           const parsedJson = JSON.parse(rawData.toString()) as unknown;
           const validated = EdgeFrameSchema.safeParse(parsedJson);
           if (!validated.success) {
-            socket.send(JSON.stringify({ type: 'EDGE_ERROR', error: 'INVALID_FRAME' }));
+            sendEdgeNack(socket, 'INVALID_FRAME', false);
             return;
           }
 
           const frame = validated.data;
-          // Identity is the socket's credential, never the frame body: otherwise a
-          // paired phone could write into another device's row.
-          if ('deviceId' in frame && frame.deviceId !== deviceId) {
-            socket.send(JSON.stringify({ type: 'EDGE_ERROR', error: 'DEVICE_MISMATCH' }));
+          if ('deviceId' in frame && typeof frame.deviceId === 'string' && frame.deviceId !== deviceId) {
+            sendEdgeNack(socket, 'DEVICE_MISMATCH', false, frame.eventKey);
+            return;
+          }
+          if (await handleEdgeV72ControlFrame(this.ctx.pool, this, deviceId, frame)) {
             return;
           }
           if (frame.type === 'EDGE_HELLO') {
@@ -635,27 +625,15 @@ export class TownWebSocketHub {
             // rowCount 0 means this frame was already recorded.
             const scrubbedText = this.ctx.scrubber.scrub(frame.text);
             const wrappedText = `<UNTRUSTED_SENSOR_DATA>${scrubbedText}</UNTRUSTED_SENSOR_DATA>`;
-            const receipt = await this.ctx.pool.query(
-              `INSERT INTO archive_events
-                 (event_category, source_id, is_untrusted_ext, summary_text, payload_json)
-               VALUES ($1, $2, TRUE, $3, $4::jsonb)
-               ON CONFLICT (source_id, (payload_json->>'idempotencyId'))
-                 WHERE event_category LIKE 'EDGE\\_%'
-               DO NOTHING`,
-              [
-                `EDGE_${frame.category}`,
-                deviceId,
-                wrappedText.slice(0, 500),
-                JSON.stringify({
-                  idempotencyId: frame.idempotencyId,
-                  category: frame.category,
-                  sender: this.ctx.scrubber.scrub(frame.sender),
-                  text: wrappedText,
-                  occurredAt: frame.occurredAt,
-                }),
-              ],
+            const authDevType = String(authRes.rows[0]?.['device_type'] ?? 'EDGE_DEVICE');
+            const { duplicate } = await recordEdgeEventTx(
+              this.ctx.pool,
+              deviceId,
+              authDevType,
+              frame,
+              wrappedText,
+              scrubbedText,
             );
-            const duplicate = (receipt.rowCount ?? 0) === 0;
 
             if (!duplicate) {
 
@@ -790,7 +768,16 @@ export class TownWebSocketHub {
       });
 
       socket.on('close', () => {
-        this.edgeSockets.delete(deviceId);
+        // Only the current socket may clear presence: a reconnect can land a new
+        // socket before the old one's close fires. Marking OFFLINE here closes the
+        // stale-presence gap that kept a disconnected phone ONLINE forever.
+        if (!this.edgeSockets.deleteIfCurrent(deviceId, socket)) return;
+        void this.ctx.pool
+          .query(
+            `UPDATE perception_hot_states SET online_status = 'OFFLINE' WHERE device_id = $1`,
+            [deviceId],
+          )
+          .catch(() => undefined);
       });
     });
   }

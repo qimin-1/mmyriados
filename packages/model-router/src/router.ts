@@ -15,6 +15,7 @@ import {
   type StreamDeltaEvent,
 } from './streaming.js';
 import { QuotaLedgerService } from './quota-ledger.js';
+import { releasePooledIdentity, selectPooledSecret } from './credential-pool.js';
 import { ModelRouterStore, clampToPhysicalContextWindow } from './router-store.js';
 import {
   downgradeThinkingGear,
@@ -46,12 +47,26 @@ export class NoHealthyModelError extends Error {
   }
 }
 
+export interface RequestAccountingPort {
+  reserve(input: {
+    modelId: string;
+    endpointId: string;
+    agentId?: string | null;
+    zoneId?: string | null;
+    taskId?: string | null;
+    campaignId?: string | null;
+    reservedTokens: number;
+  }): Promise<string | null>;
+  settle(requestId: string, input: { actualTokens: number; usage?: Record<string, unknown>; voided?: boolean }): Promise<void>;
+}
+
 export interface ModelRouterOptions {
   pool: Pool;
   getSecret: SecretProviderPort;
   quotaLedger?: QuotaLedgerService;
   ownerTimezone?: string;
   sleepFn?: SleepFn;
+  accounting?: RequestAccountingPort;
 }
 
 export class ModelRouter {
@@ -61,6 +76,7 @@ export class ModelRouter {
   readonly semaphores = new EndpointSemaphorePool();
   private readonly getSecret: SecretProviderPort;
   private readonly sleepFn?: SleepFn;
+  private readonly accounting?: RequestAccountingPort;
 
   constructor(options: ModelRouterOptions) {
     this.pool = options.pool;
@@ -73,6 +89,11 @@ export class ModelRouter {
         ownerTimezone: options.ownerTimezone,
       });
     this.sleepFn = options.sleepFn;
+    this.accounting = options.accounting;
+  }
+
+  private resolvePooledKey(aliasRef: string) {
+    return selectPooledSecret(this.pool, aliasRef, this.getSecret);
   }
 
   // ==================== Endpoint & Model CRUD ====================
@@ -157,13 +178,9 @@ export class ModelRouter {
   async fetchUpstreamModels(endpointId: string, timeoutMs?: number): Promise<UpstreamModelInfo[]> {
     const endpoint = await this.store.getEndpoint(endpointId);
     if (!endpoint) throw new Error(`Endpoint not found: ${endpointId}`);
-    const apiKey = await this.getSecret(endpoint.api_key_vault_ref);
-    const models = await executeListModels({
-      endpoint,
-      apiKey,
-      timeoutMs,
-      semaphores: this.semaphores,
-    });
+    const { apiKey, identityRef } = await this.resolvePooledKey(endpoint.api_key_vault_ref);
+    let models: UpstreamModelInfo[];
+    try { models = await executeListModels({ endpoint, apiKey, timeoutMs, semaphores: this.semaphores }); } finally { releasePooledIdentity(identityRef); }
     await this.store.updateModelsCache(endpointId, models);
     return models;
   }
@@ -173,14 +190,9 @@ export class ModelRouter {
     if (!model) throw new Error(`Model not found: ${modelId}`);
     const endpoint = await this.store.getEndpoint(model.endpoint_id);
     if (!endpoint) throw new Error(`Endpoint not found: ${model.endpoint_id}`);
-    const apiKey = await this.getSecret(endpoint.api_key_vault_ref);
-    const result = await executeToolProbe({
-      endpoint,
-      model,
-      apiKey,
-      timeoutMs,
-      semaphores: this.semaphores,
-    });
+    const { apiKey, identityRef } = await this.resolvePooledKey(endpoint.api_key_vault_ref);
+    let result: ProbeResult;
+    try { result = await executeToolProbe({ endpoint, model, apiKey, timeoutMs, semaphores: this.semaphores }); } finally { releasePooledIdentity(identityRef); }
     if (result.ok) {
       await this.store.recordProbeMetrics({
         modelId: model.model_id,
@@ -308,7 +320,7 @@ export class ModelRouter {
 
     for (let i = 0; i < candidates.length; i++) {
       const { model, endpoint } = candidates[i]!;
-      const apiKey = await this.getSecret(endpoint.api_key_vault_ref);
+      const { apiKey, identityRef } = await this.resolvePooledKey(endpoint.api_key_vault_ref);
 
       const clamped = clampToPhysicalContextWindow({
         messages: request.messages,
@@ -335,6 +347,17 @@ export class ModelRouter {
         model.preserve_reasoning_field,
       );
 
+      const accId = this.accounting
+        ? await this.accounting.reserve({
+            modelId: model.model_id,
+            endpointId: endpoint.endpoint_id,
+            agentId: request.quotaContext?.agentId ?? null,
+            zoneId: request.quotaContext?.zoneId ?? null,
+            taskId: request.quotaContext?.taskId ?? null,
+            campaignId: request.quotaContext?.campaignId ?? null,
+            reservedTokens: clamped.maxTokens ?? 0,
+          }).catch(() => null)
+        : null;
       try {
         const res = await executeChatCompletion({
           endpoint,
@@ -357,6 +380,12 @@ export class ModelRouter {
         });
 
         await this.recordChatSuccess(endpoint, model, res, request.quotaContext);
+        if (accId && this.accounting) {
+          await this.accounting.settle(accId, {
+            actualTokens: res.usage.totalTokens,
+            usage: { promptTokens: res.usage.promptTokens, completionTokens: res.usage.completionTokens },
+          }).catch(() => undefined);
+        }
         await this.releaseReservation(
           reservation,
           res.usage.totalTokens,
@@ -416,10 +445,13 @@ export class ModelRouter {
           continue;
         }
 
+        if (accId && this.accounting) {
+          await this.accounting.settle(accId, { actualTokens: 0, voided: true }).catch(() => undefined);
+        }
         // The call produced nothing billable, so the reservation goes back.
         await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
         throw err;
-      }
+      } finally { releasePooledIdentity(identityRef); }
     }
 
     await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
@@ -469,7 +501,7 @@ export class ModelRouter {
 
     for (let i = 0; i < candidates.length; i++) {
       const { model, endpoint } = candidates[i]!;
-      const apiKey = await this.getSecret(endpoint.api_key_vault_ref);
+      const { apiKey, identityRef } = await this.resolvePooledKey(endpoint.api_key_vault_ref);
 
       const clamped = clampToPhysicalContextWindow({
         messages: request.messages,
@@ -496,6 +528,17 @@ export class ModelRouter {
         model.preserve_reasoning_field,
       );
 
+      const accId = this.accounting
+        ? await this.accounting.reserve({
+            modelId: model.model_id,
+            endpointId: endpoint.endpoint_id,
+            agentId: request.quotaContext?.agentId ?? null,
+            zoneId: request.quotaContext?.zoneId ?? null,
+            taskId: request.quotaContext?.taskId ?? null,
+            campaignId: request.quotaContext?.campaignId ?? null,
+            reservedTokens: clamped.maxTokens ?? 0,
+          }).catch(() => null)
+        : null;
       try {
         const streamed = await executeChatCompletionStream({
           endpoint,
@@ -533,6 +576,12 @@ export class ModelRouter {
           latencyMs: streamed.latencyMs,
           tokensPerSec: streamed.tokensPerSec,
         });
+        if (accId && this.accounting) {
+          await this.accounting.settle(accId, {
+            actualTokens: streamed.usage.totalTokens,
+            usage: { promptTokens: streamed.usage.promptTokens, completionTokens: streamed.usage.completionTokens },
+          }).catch(() => undefined);
+        }
         await this.releaseReservation(
           reservation,
           streamed.usage.totalTokens,
@@ -551,10 +600,13 @@ export class ModelRouter {
           lastError = err;
           continue;
         }
+        if (accId && this.accounting) {
+          await this.accounting.settle(accId, { actualTokens: 0, voided: true }).catch(() => undefined);
+        }
         // Nothing was billed on this attempt, so the reservation goes back.
         await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
         throw err;
-      }
+      } finally { releasePooledIdentity(identityRef); }
     }
 
     await this.releaseReservation(reservation, 0, request.quotaContext?.ownerTimezone);
@@ -674,7 +726,7 @@ export class ModelRouter {
 
     let lastError: unknown = null;
     for (const { model, endpoint } of candidates) {
-      const apiKey = await this.getSecret(endpoint.api_key_vault_ref);
+      const { apiKey, identityRef } = await this.resolvePooledKey(endpoint.api_key_vault_ref);
       try {
         const result = await executeEmbeddings({
           endpoint,
@@ -716,7 +768,7 @@ export class ModelRouter {
           continue;
         }
         throw err;
-      }
+      } finally { releasePooledIdentity(identityRef); }
     }
 
     if (lastError) throw lastError;

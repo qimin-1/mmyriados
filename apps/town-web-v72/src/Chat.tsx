@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { Bookmark, Check, ChevronDown, Forward, Paperclip, Send, Search } from 'lucide-react'
-import { Row, demo, legacy, now, safe, uid, stateLabel } from './domain'
+import { fmtTime, Row, demo, legacy, now, safe, uid, stateLabel } from './domain'
 import { town, useTown } from './store'
 import { newOrder } from './Quick'
 import { Portrait } from './Art'
@@ -140,7 +140,7 @@ export function Chat({ id }: { id: string }) {
               content: text,
               attachmentIds: file ? [file] : [],
               ...(mode === 'DIRECTIVE'
-                ? { taskId: task, expectedVersion: t!.version, directiveScope: scope }
+                ? { taskId: task, expectedVersion: Number(t!.version), directiveScope: scope }
                 : {}),
             }
         const v = await request(path, 'POST', body, mid)
@@ -205,6 +205,20 @@ export function Chat({ id }: { id: string }) {
           targetAgentId: target || undefined,
           expectedVersion: r.version,
         })
+        if (verb === 'bookmark' || verb === 'unbookmark' || verb === 'withdraw') {
+          update(
+            k,
+            messages.map((x) =>
+              x === r
+                ? {
+                    ...x,
+                    ...(verb === 'bookmark' || verb === 'unbookmark' ? { bookmarked: verb === 'bookmark', is_bookmarked: verb === 'bookmark' } : {}),
+                    ...(verb === 'withdraw' ? { status: 'WITHDRAWN', content: '[已撤回] ' + String(x.content || '') } : {}),
+                  }
+                : x,
+            ),
+          )
+        }
         await fetchMessages()
       }
       choose(undefined)
@@ -273,10 +287,11 @@ export function Chat({ id }: { id: string }) {
               onClick={() => choose(action === r ? undefined : r)}
             >
               <small>
-                {r.bookmarked ? '★ ' : ''}
-                {r.time || r.createdAt} {modes[r.mode || r.chatMode]}
+                {(r.bookmarked || r.isBookmarked || r.is_bookmarked || (Array.isArray(r.attachmentsJson) && r.attachmentsJson.some((a: any) => a?._bookmark))) ? '★ ' : ''}
+                {fmtTime(r.time || r.createdAt)} {modes[r.mode || r.chatMode]}
+                {r.status === 'WITHDRAWN' ? ' · 已撤回' : ''}
               </small>
-              {r.content}
+              {r.status === 'WITHDRAWN' ? '[消息已撤回]' : r.content}
               {r.attachment && <small>附件 · {r.attachment}</small>}
             </button>
           ))}

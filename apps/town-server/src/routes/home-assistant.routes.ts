@@ -106,47 +106,16 @@ export function registerHomeAssistantRoutes(
       return reply.code(202).send(decision);
     }
 
-    const config = await haService.readConfig();
-    const token = ctx.vaultCipher.readAll()[config.tokenAlias];
-    if (!token) {
-      return reply.code(400).send({ error: 'NO_TOKEN', message: `vault 中没有 ${config.tokenAlias}` });
-    }
-    // HA's REST surface is http(s) while the bridge URL is ws(s).
-    const httpBase = config.url.replace(/^ws/, 'http').replace(/\/api\/websocket\/?$/, '');
-    /*
-     * Re-checked even though the save path validates: a row written before this
-     * guard existed is still in the database, and the target is built from it.
-     */
-    const callCheck = checkConfiguredUrl(httpBase);
-    if (!callCheck.ok) {
-      return reply.code(400).send({
-        error: 'UNSAFE_BRIDGE_URL',
-        message: callCheck.reason ?? 'invalid bridge URL',
+    const executed = await haService.executeServiceCall(parsed.data);
+    if (!executed.ok) {
+      return reply.code(executed.status).send({
+        error: executed.error,
+        ...(executed.status === 502 || executed.error === 'HA_REJECTED'
+          ? { status: executed.upstreamStatus }
+          : {}),
+        ...(executed.message ? { message: executed.message } : {}),
       });
     }
-    const target = `${httpBase}/api/services/${parsed.data.domain}/${parsed.data.service}`;
-    try {
-      const res = await fetch(target, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ entity_id: parsed.data.entityId }),
-        // A reachable-but-silent bridge must not hold the Fastify handler open forever.
-        signal: AbortSignal.timeout(15_000),
-      });
-      const text = await res.text();
-      if (!res.ok) {
-        return reply.code(502).send({
-          error: 'HA_REJECTED',
-          status: res.status,
-          message: ctx.scrubber.scrub(text).slice(0, 400),
-        });
-      }
-      return { ok: true, outcome: decision.outcome, response: ctx.scrubber.scrub(text).slice(0, 800) };
-    } catch (err) {
-      return reply.code(502).send({
-        error: 'HA_UNREACHABLE',
-        message: ctx.scrubber.scrub(err instanceof Error ? err.message : String(err)),
-      });
-    }
+    return { ok: true, outcome: decision.outcome, response: executed.response };
   });
 }

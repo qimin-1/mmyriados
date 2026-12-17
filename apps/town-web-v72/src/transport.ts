@@ -1,4 +1,4 @@
-import { config, demo, legacy, now, Row, safe, uid, zones } from './domain'
+import { config, demo, fmtTime, legacy, now, Row, safe, uid, zones } from './domain'
 import { town } from './store'
 import catalog from './catalog.json'
 export const base = legacy ? '/api' : (config.base || '/api/v1').replace(/\/$/, '')
@@ -150,7 +150,7 @@ const singular: Row = {
   incidents: 'incident',
   'restore-cases': 'restore',
   'library/memories': 'memory',
-  'library/docs': 'doc',
+  'library/docs': 'document',
   'library/playbooks': 'playbook',
   'expected-runs': 'expectedRun',
   'handover-receipts': 'receipt',
@@ -161,6 +161,16 @@ const singular: Row = {
   'sensor-rules': 'rule',
   'input-snapshots': 'snapshot',
   'resource-conflicts': 'conflict',
+  concierge: 'item',
+  'vault/secrets': 'secret',
+  blackboard: 'entry',
+  quota: 'ledger',
+  nexus: 'node',
+  changes: 'change',
+  prompts: 'prompt',
+  sessions: 'session',
+  backups: 'backup',
+  privacy: 'privacy',
 }
 export function normalize(k: string, o: Row, i = 0): Row {
   const a: Row = Object.fromEntries(
@@ -168,11 +178,27 @@ export function normalize(k: string, o: Row, i = 0): Row {
   )
   const stem = singular[k] || k.replace(/s$/, '').replace(/-([a-z])/g, (_, s) => s.toUpperCase())
   let raw =
+    (k === 'blackboard' ? a.entryKey ?? a.blackboardId : null) ??
     a.id ??
-    (k === 'depot' ? a.linkId : null) ??
+    (k === 'expected-runs' ? a.expectedId : null) ??
+    (k === 'permissions' ? a.grantId : null) ??
+    (k === 'depot' ? a.linkId ?? a.artifactUri : null) ??
+    (k === 'library/docs' ? a.documentId ?? a.docId : null) ??
     a[stem + 'Id'] ??
+    a.secretAlias ??
+    a.actionId ??
+    a.requestId ??
     a.decisionId ??
     a.templateKey ??
+    (k === 'quota' && a.scopeType && a.scopeId
+      ? `${a.ledgerDate ? String(a.ledgerDate).slice(0, 10) + ':' : ''}${a.scopeType}:${a.scopeId}`
+      : null) ??
+    (k === 'nexus'
+      ? a.nodeId ?? a.edgeId ?? (a.sourceNodeId && a.targetNodeId ? `${a.sourceNodeId}->${a.targetNodeId}` : null)
+      : null) ??
+    (k === 'telemetry' ? a.metricKey ?? a.runtimeStatus ?? a.lifecycleState ?? (a.totals || a.totalTasks != null ? 'overview' : null) : null) ??
+    (k === 'observation' ? a.checkId ?? (a.status || a.observedAt ? 'summary' : null) : null) ??
+    (k === 'bootstrap' ? a.step ?? (a.hasOwner != null ? 'status' : a.checks || a.allGreen != null ? 'host-doctor' : null) : null) ??
     a.key ??
     a.ref ??
     a.eventId
@@ -183,40 +209,98 @@ export function normalize(k: string, o: Row, i = 0): Row {
             (z) => z.id === id || z.key === id || z.key === a.adapterType || z.title === a.displayName,
           )
         : undefined
+  const edge = k === 'nexus' && (a.upstreamNodeId || a.downstreamNodeId)
+  const edgeTitle = edge ? `${String(a.upstreamNodeId ?? '?')} → ${String(a.downstreamNodeId ?? '?')}` : ''
+  const title = String(
+    edgeTitle ||
+      a.title ||
+      a.displayName ||
+      a.name ||
+      a.wakeReason ||
+      a.entryKey ||
+      a.pitfallWarning ||
+      a.whenScenario ||
+      a.secretAlias ||
+      a.aliasRef ||
+      a.subject ||
+      (typeof a.summary === 'string' ? a.summary : '') ||
+      (k === 'permissions' && a.principal
+        ? `${String(a.principal)} · ${String(a.resource ?? '')}`.trim()
+        : '') ||
+      (k === 'expected-runs' && a.periodKey
+        ? `${String(a.streamKey ?? '')} · ${String(a.periodKey)}`.trim()
+        : '') ||
+      a.fileName ||
+      a.modelName ||
+      a.topic ||
+      a.label ||
+      (a.proposedAction && typeof a.proposedAction === 'object'
+        ? String((a.proposedAction as Row).actionSummary ?? '')
+        : '') ||
+      (k === 'decision-items' && a.purpose ? String(a.purpose) : '') ||
+      (a.payloadJson && typeof a.payloadJson === 'object'
+        ? String((a.payloadJson as Row).fileName ?? '')
+        : '') ||
+      (a.messageKey ? String(a.messageKey) : '') ||
+      (a.businessKey ? String(a.businessKey) : '') ||
+      (k === 'library/memories' && typeof a.content === 'string'
+        ? a.content.split('\n')[0].slice(0, 80)
+        : '') ||
+      (k === 'foundry' && a.zoneId ? String(a.zoneId) : '') ||
+      (k === 'privacy'
+        ? `${a.action ? String(a.action) + ' · ' : ''}${
+            typeof a.subjectRef === 'string'
+              ? a.subjectRef
+              : a.subjectRef
+                ? JSON.stringify(a.subjectRef).slice(0, 60)
+                : ''
+          }`.trim()
+        : '') ||
+      (k === 'preferences' && a.key ? String(a.key) : '') ||
+      ((a.scopeType && a.scopeId ? `${a.scopeType} · ${a.scopeId}` : '') as string) ||
+      (k === 'telemetry' ? '系统运行遥测总览' : k === 'observation' ? '独立观察检查总览' : k === 'bootstrap' ? '主机运行环境体检' : '') ||
+      (a.backupId ? `备份 ${String(a.backupId).slice(0, 8)}` : '') ||
+      z?.title ||
+      id,
+  )
+  const rawDesc =
+    (typeof a.desc === 'string' ? a.desc : '') ||
+    (typeof a.description === 'string' ? a.description : '') ||
+    (typeof a.role === 'string' ? a.role : '') ||
+    (typeof a.message === 'string' ? a.message : '') ||
+    (typeof a.summary === 'string' ? a.summary : '') ||
+    (typeof a.contentJson?.text === 'string' ? a.contentJson.text : '') ||
+    (edge ? String(a.relationType ?? a.bindingMode ?? '') : '') ||
+    (a.cronExpr ? `${a.cronExpr}` : '') ||
+    (typeof a.lastScoutBrief === 'string' ? a.lastScoutBrief : '') ||
+    z?.desc ||
+    (a.createdAt ? fmtTime(a.createdAt) : '') ||
+    ''
+  const rawVersion = a.version ?? a.revision ?? a.versionNum ?? a.version_num
+  const version =
+    rawVersion != null && rawVersion !== '' && Number.isFinite(Number(rawVersion))
+      ? Number(rawVersion)
+      : rawVersion
   return {
     ...z,
     ...a,
+    ...(edge ? { upstream: a.upstream ?? a.upstreamNodeId, downstream: a.downstream ?? a.downstreamNodeId } : {}),
     id,
     noRef: raw == null,
     key: z?.key || a.key || id,
-    title: String(
-      a.title ||
-        a.displayName ||
-        a.name ||
-        a.subject ||
-        a.summary ||
-        a.fileName ||
-        a.modelName ||
-        a.label ||
-        /* Scoped records (四视野) have no name of their own; their scope is the name. */
-        ((a.scopeType && a.scopeId ? `${a.scopeType} · ${a.scopeId}` : '') as string) ||
-        z?.title ||
-        id,
-    ),
-    desc: String(
-      a.desc ||
-        a.description ||
-        a.role ||
-        a.message ||
-        a.summary ||
-        a.lastScoutBrief ||
-        z?.desc ||
-        a.createdAt ||
+    title,
+    desc: String(rawDesc === title ? '' : rawDesc),
+    state: String(
+      a.state ||
+        a.status ||
+        a.runtimeStatus ||
+        a.lifecycleState ||
+        (k === 'schedules' && typeof a.enabled === 'boolean' ? (a.enabled ? 'ACTIVE' : 'PAUSED') : '') ||
         '',
     ),
-    state: String(a.state || a.status || a.runtimeStatus || a.lifecycleState || ''),
     zoneId: a.currentZoneId || a.zoneId || a.targetZoneId || a.homeZoneId,
     agentId: a.agentId || a.assignedAgentId,
+    version,
   }
 }
 function list(k: string, v: any) {
@@ -237,6 +321,53 @@ function list(k: string, v: any) {
         v.exceptions,
         v.nodes,
         v.results,
+        v.mandates,
+        v.intents,
+        v.deliveries,
+        v.waits,
+        v.handovers,
+        v.snapshots,
+        v.conflicts,
+        v.rules,
+        v.builds,
+        v.readiness,
+        v.releases,
+        v.backups,
+        v.restoreCases,
+        v.privacyActions,
+        v.preferences,
+        v.warRooms,
+        v.horizons,
+        v.prompts,
+        v.conversations,
+        v.docs,
+        v.candidates,
+        v.devices,
+        v.channels,
+        v.handoffs,
+        v.changes,
+        v.incidents,
+        v.expected,
+        v.decisions,
+        v.intakes,
+        v.campaigns,
+        v.runs,
+        v.jobs,
+        v.permissions,
+        v.sessions,
+        v.secrets,
+        v.requests,
+        v.playbooks,
+        v.memories,
+        v.skills,
+        v.tasks,
+        v.schedules,
+        v.approvals,
+        v.zones,
+        v.agents,
+        v.models,
+        v.endpoints,
+        v.tree,
       ].find(Array.isArray)
   return (arr || [v]).map((x: Row, i: number) => normalize(k, x, i))
 }
@@ -260,10 +391,20 @@ export async function loadRows(k: string, query = '', append = false) {
     if (revisions[k] === rev) town().set({ errors: { ...town().errors, [k]: e.message } })
   }
 }
+const entityKeys = [
+  'task', 'campaign', 'schedule', 'endpoint', 'model', 'playbook', 'skill', 'prompt', 'plan',
+  'item', 'entry', 'mandate', 'agent', 'zone', 'approval', 'incident', 'device', 'rule',
+  'doc', 'memory', 'candidate', 'backup', 'restoreCase', 'horizon', 'warRoom', 'intake',
+  'decision', 'run', 'intent', 'handoff', 'delivery', 'receipt', 'conversation', 'secret',
+  'channel', 'release', 'build', 'event', 'artifact', 'ledger', 'session', 'permission',
+]
 export async function detail(k: string, id: string) {
   const p = k === 'archives' ? '/archives/events' : endpoint(k, true)
   const v = await request(p + '/' + enc(id))
-  return normalize(k, { ...v, id })
+  const foundKey = v && typeof v === 'object' ? entityKeys.find((ek) => v[ek] && typeof v[ek] === 'object' && !Array.isArray(v[ek])) : undefined
+  const flat = foundKey ? { ...v, ...v[foundKey] } : v
+  if (k !== 'blackboard' && flat.id == null) flat.id = id
+  return normalize(k, flat)
 }
 export function ingest(v: Row) {
   const { set, data } = town(),
@@ -404,6 +545,15 @@ export function connect() {
         const p = e.payload || {},
           kind = String(e.type || e.eventType || 'EVENT'),
           ch = e.channel || 'world'
+        if (kind === 'HELLO_ACK') {
+          if (p.epoch) epoch = String(p.epoch)
+          return
+        }
+        if (kind === 'TOWN_STOPPED') {
+          town().set({ paused: true })
+          refresh()
+        }
+        if (kind === 'APPROVAL_DECIDED') void loadRows('approvals')
         if (kind === 'PING') {
           ws?.send(JSON.stringify({ type: 'PONG' }))
           return
@@ -467,6 +617,13 @@ export function connect() {
       syncAll()
       void start()
     }
+  }
+  ;(window as any).__townBoot = () => {
+    stopped = false
+    clearTimeout(timer)
+    ws?.close()
+    ws = undefined
+    void boot()
   }
   void boot()
   const poll = setInterval(() => {

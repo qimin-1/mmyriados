@@ -23,6 +23,7 @@ export const UNIVERSAL_TOOLS = [
   'borrow_skill',
   'connect_zone',
   'disconnect_zone',
+  'list_my_schedules',
   'peek_town_context',
   'read_log_slice',
   'send_agent_message',
@@ -40,11 +41,17 @@ export const MANAGEMENT_TOOLS = [
   'inspect_state_probe',
   'inspect_terminal_tail',
   'inspect_workspace_diff',
-  'list_my_schedules',
+  'list_capability_waiters',
   'open_war_room',
+  'preview_dependency_change',
+  'propose_skill',
+  'request_capability',
+  'request_maintenance',
+  'request_reserve_quota',
   'spawn_tidal_clones',
   'update_agent_schedule',
   'update_strategic_horizon',
+  'submit_playbook',
   'update_town_config',
 ] as const;
 
@@ -54,6 +61,13 @@ export const ZONE_TOOLS = [
   'request_human_screen_assist',
   'register_async_job',
   'upsert_life_concierge_item',
+  'report_sensor_event',
+  'propose_adapter',
+  'build_trial',
+  'run_acceptance',
+  'get_goal_readiness',
+  'get_handover_status',
+  'request_wait_recheck',
 ] as const;
 
 export type KernelToolName =
@@ -114,11 +128,17 @@ export const MANAGEMENT_MATRIX: Record<string, readonly AgentRole[] | '*'> = {
     'AUDITOR_MECHANIC',
     'NEXUS_CONDUCTOR',
   ],
-  list_my_schedules: '*',
   open_war_room: ['MAYOR', 'MINISTRY_DIRECTOR', 'NEXUS_CONDUCTOR'],
   spawn_tidal_clones: ['MAYOR', 'MINISTRY_DIRECTOR'],
   update_agent_schedule: ['MAYOR', 'MINISTRY_DIRECTOR', 'ZONE_MANAGER'],
   update_strategic_horizon: ['MAYOR', 'MINISTRY_DIRECTOR'],
+  list_capability_waiters: '*',
+  preview_dependency_change: ['NEXUS_CONDUCTOR'],
+  propose_skill: ['SKILL_HUNTER'],
+  request_capability: '*',
+  request_maintenance: ['AUDITOR_MECHANIC'],
+  request_reserve_quota: ['MAYOR', 'MINISTRY_DIRECTOR', 'ZONE_MANAGER'],
+  submit_playbook: ['CURATOR'],
   update_town_config: ['MAYOR'],
 };
 
@@ -136,6 +156,13 @@ export const ZONE_TOOL_MATRIX: Record<string, readonly AgentRole[] | '*'> = {
   // Registering a long-running job is ordinary zone work.
   register_async_job: '*',
   upsert_life_concierge_item: ['MAYOR', 'ZONE_MANAGER', 'CURATOR'],
+  report_sensor_event: ['SENTINEL'],
+  propose_adapter: ['WORKER_NPC', 'ZONE_MANAGER', 'MAYOR'],
+  build_trial: ['WORKER_NPC', 'ZONE_MANAGER', 'MAYOR'],
+  run_acceptance: ['WORKER_NPC', 'ZONE_MANAGER', 'MAYOR', 'AUDITOR_MECHANIC'],
+  get_goal_readiness: ['MAYOR', 'MINISTRY_DIRECTOR', 'ZONE_MANAGER', 'WORKER_NPC', 'NEXUS_CONDUCTOR'],
+  get_handover_status: ['MAYOR', 'MINISTRY_DIRECTOR', 'ZONE_MANAGER', 'WORKER_NPC'],
+  request_wait_recheck: ['MAYOR', 'MINISTRY_DIRECTOR', 'ZONE_MANAGER', 'WORKER_NPC'],
 };
 
 /**

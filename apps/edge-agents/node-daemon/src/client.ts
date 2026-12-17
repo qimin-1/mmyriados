@@ -7,7 +7,20 @@
  */
 import WebSocket from 'ws';
 import { randomInt } from 'node:crypto';
-import { isCmdRequest, type EdgeCmdRequest, type UpstreamFrame } from './protocol.js';
+import {
+  isAssistRequest,
+  isCmdRequest,
+  isNack,
+  isPolicyChanged,
+  isRevoked,
+  isWelcome,
+  type AssistRequest,
+  type EdgeCmdRequest,
+  type EdgeNack,
+  type EdgePolicyChanged,
+  type EdgeWelcome,
+  type UpstreamFrame,
+} from './protocol.js';
 
 export interface EdgeClientOptions {
   serverUrl: string;
@@ -19,6 +32,11 @@ export interface EdgeClientOptions {
   onAck: (idempotencyId: string, duplicate: boolean) => void;
   onCommand: (request: EdgeCmdRequest) => void;
   onClose: (code: number, reason: string) => void;
+  onWelcome?: (frame: EdgeWelcome) => void;
+  onNack?: (frame: EdgeNack) => void;
+  onPolicyChanged?: (frame: EdgePolicyChanged) => void;
+  onRevoked?: (reason: string) => void;
+  onAssistRequest?: (frame: AssistRequest) => void;
 }
 
 /**
@@ -105,6 +123,17 @@ export class EdgeClient {
         return;
       }
 
+      if (isWelcome(parsed)) { this.options.onWelcome?.(parsed); return; }
+      if (isNack(parsed)) { this.options.onNack?.(parsed); return; }
+      if (isPolicyChanged(parsed)) { this.options.onPolicyChanged?.(parsed); return; }
+      if (isRevoked(parsed)) {
+        const why = parsed.reason || 'revoked';
+        this.fatalReason = `edge revoked (${why}); automatic reconnect disabled`;
+        this.options.onRevoked?.(why);
+        this.close();
+        return;
+      }
+      if (isAssistRequest(parsed)) { this.options.onAssistRequest?.(parsed); return; }
       if (isCmdRequest(parsed)) {
         this.options.onCommand(parsed);
       }

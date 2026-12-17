@@ -12,6 +12,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { TownServerContext } from '../context.js';
 import { exportTownBackup, restoreTownBackup } from '../services/backup-service.js';
+import { syncOccurrenceForItem } from '../services/concierge-v72-service.js';
 
 const CreatePlaybookSchema = z.object({
   scopeZoneId: z.string().min(1).max(64),
@@ -118,19 +119,30 @@ export function registerKnowledgeBackupRoutes(
       do_rule?: string;
       provenSolution?: string;
       proven_solution?: string;
+      solution?: string;
+      title?: string;
+      pitfallWarning?: string;
+      problem?: string;
+      whenScenario?: string;
     };
     const pinned =
       body.isPinnedIronLaw !== undefined ? body.isPinnedIronLaw : body.is_pinned_iron_law;
-    const rule = body.provenSolution ?? body.proven_solution ?? body.doRule ?? body.do_rule;
+    const rule =
+      body.provenSolution ?? body.proven_solution ?? body.doRule ?? body.do_rule ?? body.solution;
+    const warning = body.pitfallWarning ?? body.title;
+    const scenario = body.whenScenario ?? body.problem;
     const res = await ctx.pool.query(
       `UPDATE experience_playbooks
        SET status = COALESCE($2, status),
            is_pinned_iron_law = COALESCE($3, is_pinned_iron_law),
            proven_solution = COALESCE($4, proven_solution),
+           pitfall_warning = COALESCE($5, pitfall_warning),
+           when_scenario = COALESCE($6, when_scenario),
+           revision = revision + 1,
            updated_at = NOW()
        WHERE playbook_id = $1
        RETURNING *, proven_solution AS do_rule`,
-      [id, body.status ?? null, pinned ?? null, rule ?? null],
+      [id, body.status ?? null, pinned ?? null, rule ?? null, warning ?? null, scenario ?? null],
     );
     if (res.rowCount === 0) return reply.code(404).send({ error: 'NOT_FOUND' });
     return { playbook: res.rows[0] };
@@ -452,15 +464,25 @@ export function registerKnowledgeBackupRoutes(
     if (!parsed.success) return reply.code(400).send({ error: 'INVALID_INPUT', issues: parsed.error.issues });
     const ownerTz = await ctx.configStore.getValue('global.owner_timezone').catch(() => 'Asia/Shanghai');
     const item = await upsertLifeConciergeItem(ctx.pool, ownerTz, parsed.data);
+    await syncOccurrenceForItem(ctx.pool, item as never).catch(() => undefined);
     return reply.code(201).send({ item });
   });
 
   app.patch('/api/concierge/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
-    const body = (request.body ?? {}) as { status?: string };
+    const body = (request.body ?? {}) as { status?: string; title?: string; category?: string; kind?: string; nextDueAt?: string };
+    const due = body.nextDueAt && Number.isFinite(new Date(body.nextDueAt).getTime()) ? new Date(body.nextDueAt).toISOString() : null;
+    const cat = body.category ?? body.kind ?? null;
     const res = await ctx.pool.query(
-      `UPDATE life_concierge_items SET status = COALESCE($2, status), updated_at = NOW() WHERE item_id = $1 RETURNING *`,
-      [id, body.status ?? null],
+      `UPDATE life_concierge_items
+       SET status = COALESCE($2, status),
+           title = COALESCE($3, title),
+           category = COALESCE($4, category),
+           next_due_at = COALESCE($5::timestamptz, next_due_at),
+           version = version + 1,
+           updated_at = NOW()
+       WHERE item_id = $1 RETURNING *`,
+      [id, body.status ?? null, body.title ?? null, cat, due],
     );
     if (res.rowCount === 0) return reply.code(404).send({ error: 'NOT_FOUND' });
     return { item: res.rows[0] };
@@ -468,7 +490,26 @@ export function registerKnowledgeBackupRoutes(
 
   // Depot & Telemetry
   app.get('/api/depot', async () => {
-    const res = await ctx.pool.query(`SELECT * FROM depot_artifacts ORDER BY created_at DESC LIMIT 200`);
+    const res = await ctx.pool.query(
+      `SELECT d.*,
+              l.link_id AS "linkId",
+              COALESCE(l.file_name, d.file_name) AS file_name,
+              (d.is_pinned OR COALESCE(l.pinned, FALSE)) AS is_pinned,
+              l.owner_ref AS link_owner_ref,
+              l.recipient_ref,
+              l.pinned AS link_pinned,
+              l.expires_at AS link_expires_at
+         FROM depot_artifacts d
+         LEFT JOIN LATERAL (
+           SELECT link_id, file_name, pinned, owner_ref, recipient_ref, expires_at
+             FROM artifact_links
+            WHERE artifact_uri = d.artifact_uri AND revoked_at IS NULL
+            ORDER BY created_at DESC
+            LIMIT 1
+         ) l ON TRUE
+        ORDER BY d.created_at DESC
+        LIMIT 200`,
+    );
     return { artifacts: res.rows };
   });
 

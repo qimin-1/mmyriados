@@ -7,6 +7,7 @@ import fastifyWebsocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerAuthHook } from './auth-hook.js';
 import { registerConsoleBodyAliases } from './services/console-body-alias.js';
+import { registerV72HttpProtocol } from './services/v72-http-protocol.js';
 import { REDACT_PATHS, serializeRequest } from './services/log-redaction.js';
 import type { TownServerContext } from './context.js';
 import { registerAgentsChatRoutes } from './routes/agents-chat.routes.js';
@@ -22,8 +23,21 @@ import { registerOperationsRoutes } from './routes/operations.routes.js';
 import { registerZonesFoundryRoutes } from './routes/zones-foundry.routes.js';
 import { registerWorldRoutes } from './routes/world.routes.js';
 import { registerHomeAssistantRoutes } from './routes/home-assistant.routes.js';
+import { registerAutonomyRoutes } from './routes/autonomy.routes.js';
 import { registerCampaignRoutes } from './routes/campaign.routes.js';
+import { registerFinanceRoutes } from './routes/finance.routes.js';
+import { registerDepotLibraryV72Routes } from './routes/depot-library-v72.routes.js';
+import { registerGovernanceRoutes } from './routes/governance.routes.js';
+import { registerOpsV72Routes } from './routes/ops-v72.routes.js';
+import { registerReleasesFoundryRoutes } from './routes/releases-foundry.routes.js';
+import { registerReplayBackupV72Routes } from './routes/replay-backup-v72.routes.js';
+import { registerV72IdentityModelsRoutes } from './routes/v72-identity-models-actions.routes.js';
+import { registerV72OrgWorkRoutes } from './routes/v72-org-work-actions.routes.js';
+import { registerV72TasksSchedulesZonesRoutes } from './routes/v72-tasks-schedules-zones-actions.routes.js';
+import { registerV72KnowledgeNexusRoutes } from './routes/v72-knowledge-nexus-actions.routes.js';
+import { registerV72DevicesOpsRoutes } from './routes/v72-devices-ops-actions.routes.js';
 import { rewriteApiVersionUrl } from './services/api-version-alias.js';
+import { registerWorkStreamBridge } from './ws/work-stream-emitter.js';
 import { registerIntakeRoutes } from './routes/intake.routes.js';
 import { registerBlackboardRoutes } from './routes/blackboard.routes.js';
 import { registerInspectRoutes } from './routes/inspect.routes.js';
@@ -125,7 +139,13 @@ export async function buildTownApp(
      * of a second copy of thirteen route files. The unversioned path stays as the
      * compatibility period the spec allows.
      */
-    rewriteUrl: (request) => rewriteApiVersionUrl(request.url ?? '/'),
+    rewriteUrl: (request) => {
+      const raw = request.url ?? '/';
+      const rewritten = rewriteApiVersionUrl(raw);
+      if (rewritten !== raw) request.headers['x-v72-api-version'] = 'v1';
+      else delete request.headers['x-v72-api-version'];
+      return rewritten;
+    },
   });
 
   await app.register(fastifyCookie, {
@@ -176,8 +196,10 @@ export async function buildTownApp(
     app.get('/town/*', async (_request, reply) => reply.redirect('/'));
   }
 
+  registerWorkStreamBridge(app, ctx.wsHub);
   registerConsoleBodyAliases(app);
   registerAuthHook(app, ctx);
+  registerV72HttpProtocol(app, ctx);
   registerAuthBootstrapRoutes(app, ctx);
   registerModelsVaultRoutes(app, ctx);
   registerImRoutes(app, ctx);
@@ -188,6 +210,18 @@ export async function buildTownApp(
   registerOperationsRoutes(app, ctx);
   registerStrategyRoutes(app, ctx);
   registerCampaignRoutes(app, ctx);
+  registerAutonomyRoutes(app, ctx);
+  registerGovernanceRoutes(app, ctx);
+  registerFinanceRoutes(app, ctx);
+  registerReleasesFoundryRoutes(app, ctx);
+  registerDepotLibraryV72Routes(app, ctx);
+  registerOpsV72Routes(app, ctx);
+  registerReplayBackupV72Routes(app, ctx);
+  registerV72IdentityModelsRoutes(app, ctx);
+  registerV72OrgWorkRoutes(app, ctx);
+  registerV72TasksSchedulesZonesRoutes(app, ctx);
+  registerV72KnowledgeNexusRoutes(app, ctx);
+  registerV72DevicesOpsRoutes(app, ctx);
   registerIntakeRoutes(app, ctx);
   registerBlackboardRoutes(app, ctx);
   registerInspectRoutes(app, ctx);

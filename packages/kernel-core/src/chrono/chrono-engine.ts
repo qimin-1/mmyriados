@@ -28,11 +28,13 @@ interface ScheduleRow {
   max_runs: number | null;
   runs_completed: number;
   per_run_token_budget: string | number;
+  misfire?: string;
   paused_by_zone: boolean;
   enabled: boolean;
   next_run_at: Date | string;
   last_run_at: Date | string | null;
   created_at: Date | string;
+  version?: number | string;
 }
 
 function toDate(val: Date | string): Date {
@@ -55,11 +57,13 @@ function mapScheduleRow(row: ScheduleRow): AgentScheduleRecord {
     maxRuns: row.max_runs !== null ? Number(row.max_runs) : null,
     runsCompleted: Number(row.runs_completed),
     perRunTokenBudget: Number(row.per_run_token_budget),
+    misfire: row.misfire ?? 'RUN_LATEST',
     pausedByZone: Boolean(row.paused_by_zone),
     enabled: Boolean(row.enabled),
     nextRunAt: toDate(row.next_run_at),
     lastRunAt: row.last_run_at ? toDate(row.last_run_at) : null,
     createdAt: toDate(row.created_at),
+    version: row.version != null ? Number(row.version) : 1,
   };
 }
 
@@ -130,8 +134,8 @@ export class AutonomousChronoEngine {
       `INSERT INTO agent_schedules (
          schedule_kind, creator_agent_id, target_agent_id, zone_id,
          trigger_mode, cron_expr, base_interval_sec, wake_reason,
-         max_runs, per_run_token_budget, next_run_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         max_runs, per_run_token_budget, next_run_at, misfire
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        RETURNING *`,
       [
         scheduleKind,
@@ -145,6 +149,7 @@ export class AutonomousChronoEngine {
         input.maxRuns ?? null,
         input.perRunTokenBudget ?? 50_000,
         nextRunAt,
+        input.misfire ?? 'RUN_LATEST',
       ],
     );
 

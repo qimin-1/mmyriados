@@ -22,6 +22,18 @@ export class EdgeSocketRegistry {
     this.sockets.delete(deviceId);
   }
 
+  /**
+   * Removes the entry only when it is still this socket.
+   *
+   * A reconnect overwrites the map with the new socket; the old socket's close
+   * event must not delete the replacement or mark the device offline.
+   */
+  deleteIfCurrent(deviceId: string, socket: WebSocket): boolean {
+    if (this.sockets.get(deviceId) !== socket) return false;
+    this.sockets.delete(deviceId);
+    return true;
+  }
+
   /** Drops the device's socket, if any. Returns whether one was open. */
   drop(deviceId: string): boolean {
     const socket = this.sockets.get(deviceId);

@@ -1,14 +1,12 @@
 /**
- * Wire frames for `WS /ws/edge`, matching the server's EdgeFrameSchema exactly.
- *
- * These names are not negotiable: the server validates with Zod and answers
- * INVALID_FRAME to anything else. The daemon previously sent
- * `permissionChecklist` and a nested `metrics` object, both of which the schema
- * rejects — a defect that made every real daemon silent.
+ * Wire frames for `WS /ws/edge`, matching the server's EdgeFrameSchema.
  */
 import { createHash } from 'node:crypto';
 
 export interface EdgeHello {
+  v?: number;
+  bootId?: string;
+  seq?: number;
   type: 'EDGE_HELLO';
   deviceId: string;
   deviceType: string;
@@ -19,6 +17,9 @@ export interface EdgeHello {
 }
 
 export interface EdgeTelemetryFrame {
+  v?: number;
+  bootId?: string;
+  seq?: number;
   type: 'EDGE_TELEMETRY';
   deviceId: string;
   cpuPercent?: number;
@@ -29,16 +30,20 @@ export interface EdgeTelemetryFrame {
 }
 
 export interface EdgeEventFrame {
+  v?: number;
+  bootId?: string;
+  seq?: number;
+  eventKey?: string;
   type: 'EDGE_EVENT';
   deviceId: string;
   idempotencyId: string;
-  category: 'SMS' | 'APP_NOTIFY' | 'SENSOR';
+  category: 'SMS' | 'SMS_NOTICE' | 'APP_NOTIFY' | 'SENSOR' | 'LOCAL_STATUS';
   sender: string;
   text: string;
   occurredAt: string;
 }
 
-/** Server → device: run one whitelisted command. */
+/** Server -> device: run one whitelisted command. */
 export interface EdgeCmdRequest {
   type: 'EDGE_CMD_REQ';
   requestId: string;
@@ -46,7 +51,7 @@ export interface EdgeCmdRequest {
   args?: Record<string, unknown>;
 }
 
-/** Device → server: the result of one command. */
+/** Device -> server: the result of one command. */
 export interface EdgeCmdResult {
   type: 'EDGE_CMD_RES';
   requestId: string;
@@ -55,7 +60,66 @@ export interface EdgeCmdResult {
   error?: string;
 }
 
-export type UpstreamFrame = EdgeHello | EdgeTelemetryFrame | EdgeEventFrame | EdgeCmdResult;
+export interface EdgeJobProgress {
+  v?: number;
+  type: 'EDGE_JOB_PROGRESS';
+  requestId?: string;
+  commandId?: string;
+  progress: number;
+  stage?: string;
+}
+
+export interface AssistRequest {
+  v?: number;
+  type: 'ASSIST_REQUEST';
+  handoffId?: string;
+  taskId?: string;
+  reason: string;
+}
+
+export interface AssistResult {
+  v?: number;
+  type: 'ASSIST_RESULT';
+  handoffId?: string;
+  taskId?: string;
+  outcome: string;
+  approved?: boolean;
+}
+
+export interface EdgeWelcome {
+  type: 'EDGE_WELCOME';
+  deviceId: string;
+  serverTime?: string;
+  receiveWindowSec?: number;
+}
+
+export interface EdgeNack {
+  type: 'EDGE_NACK';
+  reason: string;
+  retryable: boolean;
+  eventKey?: string;
+}
+
+export interface EdgePolicyChanged {
+  type: 'EDGE_POLICY_CHANGED';
+  deviceId: string;
+  policies: Record<string, unknown>;
+}
+
+export interface EdgeRevoked {
+  type: 'EDGE_REVOKED';
+  deviceId?: string;
+  reason?: string;
+}
+
+export type UpstreamFrame =
+  | EdgeHello
+  | EdgeTelemetryFrame
+  | EdgeEventFrame
+  | EdgeCmdResult
+  | EdgeJobProgress
+  | AssistRequest
+  | AssistResult;
 
 export interface EdgeAck {
   type: 'EDGE_ACK';
@@ -84,11 +148,50 @@ export function isCmdRequest(value: unknown): value is EdgeCmdRequest {
   );
 }
 
+export function isWelcome(value: unknown): value is EdgeWelcome {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'EDGE_WELCOME'
+  );
+}
+
+export function isNack(value: unknown): value is EdgeNack {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'EDGE_NACK' &&
+    typeof (value as { reason?: unknown }).reason === 'string'
+  );
+}
+
+export function isPolicyChanged(value: unknown): value is EdgePolicyChanged {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'EDGE_POLICY_CHANGED'
+  );
+}
+
+export function isRevoked(value: unknown): value is EdgeRevoked {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'EDGE_REVOKED'
+  );
+}
+
+export function isAssistRequest(value: unknown): value is AssistRequest {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'ASSIST_REQUEST' &&
+    typeof (value as { reason?: unknown }).reason === 'string'
+  );
+}
+
 /**
  * Builds an EDGE_EVENT frame with a stable idempotency id.
- *
- * The id is a hash of the content, so the same message observed twice (a
- * re-delivered SMS, a retried notification) collapses to one row server-side.
  */
 export function buildEvent(params: {
   deviceId: string;
@@ -110,9 +213,11 @@ export function buildEvent(params: {
     .update(occurredAt)
     .digest('hex');
   return {
+    v: 1,
     type: 'EDGE_EVENT',
     deviceId: params.deviceId,
     idempotencyId: digest,
+    eventKey: digest,
     category: params.category,
     sender: params.sender,
     text: params.text,

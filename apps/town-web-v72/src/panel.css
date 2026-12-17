@@ -76,6 +76,25 @@ select {
 select {
   width: auto;
   max-width: 100%;
+  height: 38px;
+  line-height: normal;
+  padding: 6px 10px;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+  display: inline-block;
+  flex-shrink: 0;
+  min-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+label select {
+  display: block;
+  width: 100%;
+}
+.row.nowrap input[type='search'] {
+  flex: 1;
+  width: auto;
 }
 textarea {
   min-height: 82px;
@@ -408,10 +427,11 @@ details {
   background: #fff;
   border-radius: 8px;
   font-size: 11px;
-  padding: 5px 7px;
+  padding: 4px 7px;
   white-space: nowrap;
-  max-width: 100px;
+  max-width: 118px;
   overflow: hidden;
+  text-overflow: ellipsis;
   border-bottom: 2px solid #249d9e;
   box-shadow: 0 2px 5px #18526927;
 }
@@ -576,10 +596,19 @@ details {
   }
 }
 @media (max-width: 740px) {
-  .panel {
+  @keyframes panelIn {
+    from {
+      opacity: 0.05;
+      translate: 0 12px;
+    }
+  }
+  .panel,
+  .panel.glass {
     top: 67px;
+    left: 8px;
     right: 8px;
-    width: calc(100% - 16px);
+    width: auto;
+    max-width: calc(100vw - 16px);
     max-height: calc(100dvh - 79px);
     border-radius: 19px;
   }

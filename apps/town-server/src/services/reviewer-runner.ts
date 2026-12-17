@@ -24,6 +24,7 @@ import type { Pool } from 'pg';
 import { releaseAgent } from './task-executor-repo.js';
 import { readZoneProbeDeclarations, type ZoneProbeDeclaration } from './zone-probe-declarations.js';
 import { runZoneProbes } from './zone-probe-runner.js';
+import { recordTaskSettlementV72 } from './v72-engine-hooks.js';
 
 /**
  * Phrases that mean the worker itself said the task did not succeed.
@@ -72,6 +73,7 @@ export interface ReviewerRunnerDeps {
   scrubber: { scrub(input: string): string };
   wsHub: {
     publishVisual(type: string, payload: Record<string, unknown>): void;
+    publishWork?(type: string, payload: Record<string, unknown>): void;
     pushCyberPulse(payload: Record<string, unknown>): void;
   };
   /** Ingest a rework reason as a sanitized playbook (chain feed). */
@@ -203,10 +205,28 @@ export class ReviewerRunner {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       // A probe failure is not a rejection: the reviewer could not inspect.
+      /*
+       * Record why the task is still waiting, or the VERIFY_PENDING row is a silent
+       * dead end: assigning a reviewer without INSPECTION rights (measured: CURATOR
+       * on zone.citadel) left the task parked with nothing on it to read.
+       */
+      const scrubbed = this.deps.scrubber.scrub(reason).slice(0, 300);
+      await this.deps.pool
+        .query(
+          `UPDATE tasks SET block_reason = $2 WHERE task_id = $1 AND status = 'VERIFY_PENDING'`,
+          [taskId, `REVIEW_PROBE_DENIED: ${scrubbed}`],
+        )
+        .catch(() => undefined);
       this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
         agentId: reviewerId,
         lifecycleState: 'IDLE',
         note: `probe failed: ${this.deps.scrubber.scrub(reason).slice(0, 120)}`,
+      });
+      this.deps.wsHub.publishVisual('REVIEW_BLOCKED', {
+        taskId,
+        reviewerId,
+        zoneId: task.target_zone_id,
+        reason: scrubbed.slice(0, 200),
       });
       return { taskId, verdict: 'SKIPPED', status: task.status, reason: `probe failed: ${reason}` };
     }
@@ -249,6 +269,12 @@ export class ReviewerRunner {
         if (typeof (this.deps.pool as { connect?: unknown }).connect === 'function') {
           await releaseAgent(this.deps.pool, reviewerId).catch(() => undefined);
         }
+        await this.deps.pool
+          .query(
+            `UPDATE tasks SET block_reason = $2 WHERE task_id = $1 AND status = 'VERIFY_PENDING'`,
+            [taskId, `REVIEW_UNDECIDED: ${this.deps.scrubber.scrub(decision.reason).slice(0, 300)}`],
+          )
+          .catch(() => undefined);
         this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
           agentId: reviewerId,
           lifecycleState: 'IDLE',
@@ -588,6 +614,18 @@ export class ReviewerRunner {
       );
     }
 
+    await recordTaskSettlementV72(this.deps.pool, {
+      taskId: task.task_id,
+      verdict: 'PASS',
+      reviewerId,
+      summary: task.title,
+      tokens: Number(task.tokens_consumed ?? 0),
+    });
+    this.deps.wsHub.publishWork?.('TASK_CHANGED', {
+      resourceRef: `task:${task.task_id}`,
+      taskId: task.task_id,
+      state: 'COMPLETED',
+    });
     this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
       agentId: reviewerId,
       lifecycleState: 'IDLE',
@@ -651,6 +689,18 @@ export class ReviewerRunner {
       }
     }
 
+    await recordTaskSettlementV72(this.deps.pool, {
+      taskId: task.task_id,
+      verdict: 'FAIL',
+      reviewerId: task.reviewer_agent_id ?? 'mayor',
+      summary: reason,
+    });
+    this.deps.wsHub.publishWork?.('TASK_CHANGED', {
+      resourceRef: `task:${task.task_id}`,
+      taskId: task.task_id,
+      state: circuitBroken ? 'FAILED_ESCALATED' : 'QUEUED',
+      reason: reason.slice(0, 120),
+    });
     this.deps.wsHub.publishVisual('AGENT_STATE_CHANGED', {
       agentId: task.reviewer_agent_id ?? 'mayor',
       lifecycleState: 'IDLE',

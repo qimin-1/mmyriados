@@ -287,6 +287,7 @@ describe('PiRpcCodingDriver', () => {
         '  if (msg.type === "prompt") {',
         '    console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { delta: "ok:" + models.providers["town-proxy"].apiKey } }));',
         '    console.log(JSON.stringify({ type: "agent_end", hasMaster: Boolean(process.env.TOWN_MASTER_KEY) }));',
+        '    console.log(JSON.stringify({ type: "agent_settled" }));',
         '  } else if (msg.type === "abort") {',
         '    process.exit(0);',
         '  }',
@@ -334,4 +335,53 @@ describe('PiRpcCodingDriver', () => {
     expect(parsePiJsonlLine('{"type":"turn_end","text":"done"}')?.type).toBe('turn_end');
     expect(parsePiJsonlLine('   ')).toBeNull();
   });
+
+  it('waits past intermediate agent_end until agent_settled and exits immediately on handled disposition (T41)', async () => {
+    const workdir = await makeTempDir('zr-pi-t41-');
+    const shimPath = path.join(workdir, 'pi-t41-shim');
+    await fs.writeFile(
+      shimPath,
+      [
+        `#!${process.execPath}`,
+        'import readline from "node:readline";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.type === "prompt" && msg.message === "no-run") {',
+        '    console.log(JSON.stringify({ type: "response", disposition: "handled" }));',
+        '  } else if (msg.type === "prompt") {',
+        '    console.log(JSON.stringify({ type: "message_update", delta: "part1-" }));',
+        '    console.log(JSON.stringify({ type: "agent_end" }));',
+        '    setTimeout(() => {',
+        '      console.log(JSON.stringify({ type: "message_update", delta: "part2" }));',
+        '      console.log(JSON.stringify({ type: "agent_settled" }));',
+        '    }, 30);',
+        '  } else if (msg.type === "abort") {',
+        '    process.exit(0);',
+        '  }',
+        '});',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const driver = new PiRpcCodingDriver({ piBin: shimPath });
+    await driver.startSession({
+      sessionId: 'sess-t41',
+      workdir,
+      proxyBaseUrl: 'http://127.0.0.1:4100/internal/llm-proxy/v1',
+      proxyToken: 'tok_proxy_t41',
+      modelName: 'deepseek-chat',
+      env: {},
+      timeoutMs: 3000,
+    });
+    const res = await driver.sendPrompt('run-with-recovery');
+    expect(res.ok).toBe(true);
+    expect(res.summary).toBe('part1-part2');
+
+    const noRun = await driver.sendPrompt('no-run');
+    expect(noRun.ok).toBe(false);
+    expect(noRun.summary).toContain('handled without starting a run');
+    await driver.abort();
+  });
+
 });
