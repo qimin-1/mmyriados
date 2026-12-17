@@ -1,5 +1,7 @@
 # MyriadOS
 
+[English](README.en.md)
+
 > 纯 TypeScript + PostgreSQL 原生多智能体自治城镇操作系统（纯 3D 全息游戏控制台 · 无 Docker 原生沙盒 · 零行业硬编码造区母机）
 
 ## 环境前置条件
